@@ -82,7 +82,7 @@ constexpr int kPadA = 68;   // sA row stride (shorts): 136 B rows spread the MMA
 // four transposed b16 stores) and reads each pair of MMAC B fragments (js = 2jp, 2jp + 1) with one instruction:
 // the same register values, the same per-accumulator MMAC order.
 // gfx938 only: on gfx936 the same layouts measured neutral (wu 144 vs 145 us), so its production path stays as is
-#if defined(__gfx938__) && __has_builtin(__builtin_hcu_ds_read_m32x16_bf16)
+#if G2_ARCH_938P && __has_builtin(__builtin_hcu_ds_read_m32x16_bf16)
 #define G2_WU_MLS 1
 #else
 #define G2_WU_MLS 0
@@ -91,7 +91,7 @@ constexpr int kPadA = 68;   // sA row stride (shorts): 136 B rows spread the MMA
 // 18176 B) and no exp2f(g) / kg carried from phase 1 to phase 3 (phase 3 re-reads k / g, the same expressions).
 // Bandwidth for registers: wu 1.06-1.10x on gfx938, 0.86-0.95x on gfx936 (5 interleaved reps each), so gfx938 only.
 // A VGPR cap of 168 (3 CTAs per CU) spills and loses on both (0.82-0.90x).
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 #define G2_WU_LEAN 1
 #else
 #define G2_WU_LEAN 0
@@ -141,7 +141,7 @@ __device__ __forceinline__ int wu_nat(int j, int v) {
 //  tile: the 8 B granule of element e is XOR-ed with (e >> 10) & 7 (stays inside the
 //        8192-element block), spreading the B-form scalar stores (8-way -> 2-way) while
 //        the linear 8 B emit reads stay conflict-free.
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 // kra P-938bc4 (gfx938 only; layout only, bit-identical).  slab (kbT): with padded rows (PJ 68) the granule XOR takes
 // 2 ((r >> 4) & 7) instead of r >> 3, so the 16 rows of an MMAC B read share one XOR value and their row shifts alone
 // spread them (2-way -> conflict-free) while the column fill keeps its 2-way minimum; unpadded rows (L16, PJ 64) XOR

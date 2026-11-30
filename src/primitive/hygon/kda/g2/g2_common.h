@@ -31,11 +31,17 @@ __device__ __forceinline__ int c_row(int l) { return l & 15; }
 // the prototype selftest): element e of lane l sits at column (l >> 4) + 4 * e.
 __device__ __forceinline__ int c_col(int l, int e) { return (l >> 4) + 4 * e; }
 
+#if defined(__gfx938__) || (defined(__gfx946__) && !defined(G2_946_CONSERVATIVE))
+#define G2_ARCH_938P 1
+#else
+#define G2_ARCH_938P 0
+#endif
+
 __device__ __forceinline__ f4 mmac(v4bh a, v4bh b, f4 c) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
-#elif defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
-    // gfx938's native MMAC builtin with lit = lts = false: the same operation as gfx936's
+#elif (defined(__gfx938__) || defined(__gfx946__)) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
+    // gfx938/gfx946 native MMAC builtin with lit = lts = false: the same operation as gfx936's
     // v_mmac (bit-identical); the generic amdgcn builtin lowers with lit / lts set on gfx938.
     return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, false, false);
 #else
@@ -58,7 +64,7 @@ __device__ __forceinline__ v4bh ld8(const bf16* p) {  // 4 consecutive bf16 (8-b
 }
 __device__ __forceinline__ f4 ld16f(const float* p) { return *reinterpret_cast<const f4*>(p); }
 
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 #define G2_SIGFAST 1
 // kra P-938sg: the sigmoid's expf and divide without their range handling, valid where proven exhaustively on gfx938
 // (rcp_exh.hip / exp_exh.hip): expf_core == expf for every fp32 |x| <= 87 and every NaN (the ocml sequence of the
@@ -101,7 +107,7 @@ __device__ __forceinline__ float g2_sig_b1(float x) {
 // kra P-938t: gfx938 MLS as a tile copier: one wave instruction moves 32 rows x 64 B (row stride stride_b16 2-byte
 // elements) from memory into 2 KB of contiguous LDS, no VGPRs, 0.29x the TA work per byte of per-lane loads
 // (ta_forms.hip).  Tracked by vmcnt.
-#if defined(__gfx938__) && __has_builtin(__builtin_hcu_matrix_load_32x32_b16)
+#if G2_ARCH_938P && !defined(G2_946_NO_MLS) && __has_builtin(__builtin_hcu_matrix_load_32x32_b16)
 #define G2_MLS938 1
 __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void* lds) {
     typedef int v4i_t __attribute__((ext_vector_type(4)));
@@ -112,7 +118,11 @@ __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void*
     r[2] = __builtin_amdgcn_readfirstlane(stride_b16);
     r[3] = 0;
     const int so = __builtin_amdgcn_readfirstlane((int)(size_t)lds);
+#if defined(G2_MLS_HAS_BPS)
+    __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0, 0);
+#else
     __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0);
+#endif
 }
 #else
 #define G2_MLS938 0
@@ -138,7 +148,7 @@ __device__ __forceinline__ void ld16x2(const bf16* p, v4bh& a, v4bh& b) {
 }
 // RNE bf16 conversion for finite inputs, identical to __float2bfloat16.
 __device__ __forceinline__ short bf_rne(float x) {
-#if defined(__gfx938__) && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+#if G2_ARCH_938P && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
     // gfx938's v_cvt_pk_bf16_f32 rounds to nearest even and equals the integer sequence below for
     // every non-NaN fp32 input (all 2^32 inputs checked on BW1102; NaNs come out quieted): one VALU
     // instead of three.
@@ -213,12 +223,19 @@ inline long g2_env_long(const char* name, long dflt) {
 }
 // kra P-938z: is the current device a gfx938 (BW1102)?  Cached per device (host side, launch decisions only).
 inline bool g2_cur_gfx938() {
-    static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
+    static int known[64] = {};   // 0 unknown, 1 gfx938 (or gfx946 unless conservative), 2 other
     int d = 0;
     if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return false;
     if (known[d] == 0) {
         hipDeviceProp_t prop;
-        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
+        bool is938p = false;
+        if (hipGetDeviceProperties(&prop, d) == hipSuccess) {
+            is938p = strncmp(prop.gcnArchName, "gfx938", 6) == 0;
+#if !defined(G2_946_CONSERVATIVE)
+            is938p = is938p || strncmp(prop.gcnArchName, "gfx946", 6) == 0;
+#endif
+        }
+        known[d] = is938p ? 1 : 2;
     }
     return known[d] == 1;
 }

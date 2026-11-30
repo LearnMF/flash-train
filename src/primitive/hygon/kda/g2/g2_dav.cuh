@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     const int tid = threadIdx.x;
     const int wv = tid >> 6, l = tid & 63;
     const long t0 = g2_row_tok<VL>(p.ctok, i);
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     // kra P-938v: unpadded 16 KB slab (4 CTAs per CU instead of 3) with an XOR swizzle of column bits 2..5 by the
     // row's low 4 bits in place of the +4 padding: vectors stay contiguous, the 16-row operand reads stay
     // conflict-free.  Layout only -- bit-identical.
@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         const size_t vbase = ((size_t)t0 * p.H + hh) * kV;
         const size_t nblk = (size_t)(hh * p.NT + i) * 8192;       // Vn / dVn native
         const size_t nblk3 = g2_nat_blk(i, hh, p.H, p.NT, true, 8192);   // aN_do's (i*H+hh)
-#if defined(__gfx938__)
+#if G2_ARCH_938P
         // kra P-938d: every global operand of both passes issued up front (pass 1's do rows, pass 2's do tile and A^T
         // gathers): their latency hid nowhere before (SQTT: vmcnt waits 32% of dav).  Same loads, same values.
         v4bh dfa[8], dva[8], afa[4];
@@ -136,11 +136,11 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             for (int jt = 0; jt < 4; ++jt) acc[jt] = f4{0.f, 0.f, 0.f, 0.f};
             const int rdo = 16 * wv + (l & 15);
             const bool dok = g2_row_ok<M>(rdo, cl);
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             #pragma unroll
 #endif
             for (int vs = 0; vs < 8; ++vs) {                      // reduction over v
-#if defined(__gfx938__)
+#if G2_ARCH_938P
                 const v4bh df = dfa[vs];
 #else
                 const v4bh df = dok ? *reinterpret_cast<const v4bh*>(
@@ -187,7 +187,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         for (int it_ = 0; it_ < 8; ++it_) {
             const int t = tid + 256 * it_;
             const int j = t >> 5, vq = (t & 31) << 2;
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             const v4bh dv_ = dva[it_];
 #else
             const v4bh dv_ = g2_row_ok<M>(j, cl)
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         for (int it_ = 0; it_ < 8; ++it_) {
             const int t = tid + 256 * it_;
             const int j = t >> 5, vq = (t & 31) << 2;
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             const v4bh dv_ = dva[it_];
 #else
             const v4bh dv_ = g2_row_ok<M>(j, cl)
@@ -246,12 +246,12 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) acc[vt] = f4{0.f, 0.f, 0.f, 0.f};
             const int tp = 16 * wv + (l & 15);                    // this lane's t' row
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             #pragma unroll
 #endif
             for (int js = 0; js < 4; ++js) {                      // reduction over t
                 v4bh af;
-#if defined(__gfx938__)
+#if G2_ARCH_938P
                 af = afa[js];
 #else
                 #pragma unroll

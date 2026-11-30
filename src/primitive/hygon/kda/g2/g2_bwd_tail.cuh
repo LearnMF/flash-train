@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             const int d0 = 2 * l;
             auto slot = [&](int col, int b_) { return ((col >> 6) * 4 + b_) * 64 + (col & 63); };
             const float2 dtb = *reinterpret_cast<const float2*>(p.dt_bias + (size_t)hh * kK + d0);
-#if defined(__gfx938__) && G2_SIGFAST && KDA_B1_SIG
+#if G2_ARCH_938P && G2_SIGFAST && KDA_B1_SIG
             {   // kra P-938pk2: lane l's two columns (d0, d0 + 1) as ONE packed fp32 pair through the scan, the carry and
                 // the gate backward (v_pk_add / v_pk_mul / v_pk_fma_f32: one VALU op for both columns; exp2 / rcp stay per
                 // element).  Per column the same operations in the same order as the scalar path below; contraction is
@@ -186,7 +186,11 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                         const pf2 y = __builtin_elementwise_fma(bdg, gg, nC), tt = dAs + y;
                         nC = ps(y, ps(tt, dAs));  dAs = tt;
                     }
+#if __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
                     const uint32_t b2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, bdg.x, 0, bdg.y, false);  // bf_rne x2
+#else
+                    const uint32_t b2 = ((uint32_t)(uint16_t)bf_rne_int(bdg.x)) | ((uint32_t)(uint16_t)bf_rne_int(bdg.y) << 16);
+#endif
                     {   // ddt += bf2f(b16)
                         const pf2 y = ps(pf2{__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u)}, ddtC),
                                   tt = ddt + y;
@@ -213,7 +217,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 const float2 v = g2_row_ok<M>(t, cl)
                     ? *reinterpret_cast<const float2*>(at(p.dg, eo(t, d0)))
                     : float2{0.f, 0.f};
-#if defined(__gfx938__)
+#if G2_ARCH_938P
                 {   // kra P-938pk: both columns' Kahan step as packed fp32 add / sub (no fma here: bit-identical)
                     typedef float pf2 __attribute__((ext_vector_type(2)));
                     const pf2 vv = pf2{v.x, v.y}, rc = pf2{run0C, run1C}, rr = pf2{run0, run1};
@@ -312,7 +316,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             for (int b = 0; b < 4; ++b) sd += sDDt[(c * 4 + b) * 64 + l2];
             p.ddt_part[((size_t)(hh * kK + tid)) * p.NT + i] = sd;
         }
-#if defined(__gfx938__) && KDA_B2_TREE
+#if G2_ARCH_938P && KDA_B2_TREE
         if (!p.gate_none && tid < 64) {                     // kra P-938t2: fixed-order tree on wave 0
             float s = 0.f;
             #pragma unroll
@@ -332,7 +336,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
 
         // ---- Phase B: l2norm backward (one warp per row), then the beta tail
         if (!p.use_l2) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             if (p.no_cast) {} else
             // kra P-938c: the cast as 16 B loads (lane: 4 columns of one of 2 rows per instruction), all 16 of the
             // warp's loads (dq, dk x its 16 rows) issued before the first convert; 8 B stores.  Same bf_rne per element.

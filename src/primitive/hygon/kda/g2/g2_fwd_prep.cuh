@@ -68,7 +68,7 @@ __device__ __forceinline__ void gate_load(const PrepAParams& p, GRaw<GATE>& gr, 
                                           int cl) {
     const int c = threadIdx.x & 63, w = threadIdx.x >> 6;
     const int r0 = 16 * w;
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     // kra P-938ga: one wave-uniform chunk base + 32-bit unsigned lane offsets (saddr form, no per-lane 64-bit
     // address pairs); the same addresses as below
     const uint32_t step32 = (uint32_t)p.H * 128u, lo = 2u * (uint32_t)c;
@@ -104,12 +104,18 @@ __device__ __forceinline__ void gate_load(const PrepAParams& p, GRaw<GATE>& gr, 
 #endif
 }
 
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 // kra P-938pk2: packed fp32 pairs.  This backend splits a packed fsub / fneg into two scalar ops, so a - b is
 // fma(b, -1, a) (b * -1 is exact: one rounding of a - b, one v_pk_fma_f32).  bf16 pairs as one 32-bit word.
 __device__ __forceinline__ f2 pk_sub(f2 a, f2 b) { return __builtin_elementwise_fma(b, f2{-1.f, -1.f}, a); }
 __device__ __forceinline__ f2 bf2f2(uint32_t w) { return f2{__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)}; }
-__device__ __forceinline__ uint32_t bf_rne2(f2 x) { return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x.x, 0, x.y, false); }
+__device__ __forceinline__ uint32_t bf_rne2(f2 x) {
+#if __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+    return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x.x, 0, x.y, false);
+#else
+    return ((uint32_t)(uint16_t)bf_rne_int(x.x)) | ((uint32_t)(uint16_t)bf_rne_int(x.y) << 16);
+#endif
+}
 typedef uint32_t u2x __attribute__((ext_vector_type(2)));
 #endif
 #ifndef G2_PK2                                       // P-938pk2 parts (dev bisect): 1 gate scan / carry, 2 QgA / Kb / Kn, 4 P1a / P1b
@@ -134,7 +140,7 @@ __device__ __forceinline__ void gate_scan(const PrepAParams& p, const GRaw<GATE>
         const float2 d2 = *reinterpret_cast<const float2*>(p.dt_bias + hh * 128 + 2 * c);
         dt0 = d2.x; dt1 = d2.y;
     }
-#if defined(__gfx938__) && (G2_PK2 & 1)
+#if G2_ARCH_938P && (G2_PK2 & 1)
     if constexpr (GATE == 1 && KDA_B1_SIG) {          // kra P-938pk2: both columns as one packed pair, same ops / order
         const f2 dt2 = {dt0, dt1};
         f2 rn = {0.f, 0.f}, cm = {0.f, 0.f};
@@ -154,7 +160,7 @@ __device__ __forceinline__ void gate_scan(const PrepAParams& p, const GRaw<GATE>
     }
 #endif
     float2 run = float2{0.f, 0.f}, cmp = float2{0.f, 0.f};
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     // P-938sg: one wave-uniform test (all |x| <= 87 and no NaN) selects the range-free expf / divide
     bool fast = false;
     if constexpr (GATE == 1 && !KDA_B1_SIG) {   // kra P-938sd: B1 never reads the range test
@@ -180,7 +186,7 @@ __device__ __forceinline__ void gate_scan(const PrepAParams& p, const GRaw<GATE>
             gt = gr.v[u];
         }
         if constexpr (GATE == 1) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 #if KDA_B1_SIG
             if (true) {
                 gt.x = p.lower_bound * g2_sig_b1(A * gt.x);
@@ -213,7 +219,7 @@ __device__ __forceinline__ void gate_scan(const PrepAParams& p, const GRaw<GATE>
 __device__ __forceinline__ float2 gate_carry(const float2* sTot) {
     #pragma clang fp contract(off)
     const int c = threadIdx.x & 63, w = threadIdx.x >> 6;
-#if defined(__gfx938__) && (G2_PK2 & 1)
+#if G2_ARCH_938P && (G2_PK2 & 1)
     {   // kra P-938pk2: packed pair
         f2 cy = {0.f, 0.f}, cq = {0.f, 0.f};
         for (int b = 0; b < w; ++b) {
@@ -258,7 +264,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     //                       rows 16rb+8 (P1a), 4-6 = rows 16rb (P1b), 7 = row 63 (gn, Gn, clamp)
     //   T2 / R              [0, 4352) / [0, 5120)              as fwd_intra2a; R blocks 17-19 overlap
     //                       slots 0-5: a barrier precedes the P1b sp=1 RED (last REF read before it)
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     // kra P-938a16 (C4): a 16 KB arena -> 4 CTAs per CU on gfx938 (168 VGPRs still allow 4: resid_probe).  The gate
     // tile goes in 4 rounds of 16 rows (8 KB), the Kn transpose in two token halves (T2 [128][36] bf16), the R partial
     // blocks are flushed to global after P1a and after each P1b half; the REF slots stay at [3072, 4096) throughout.
@@ -446,7 +452,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             const int row = 16 * rb + m;
             const bool rok = g2_row_ok<M>(row, cl);
             const float bta = rok ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)row * (uint32_t)p.H) : 0.f;
-#if defined(__gfx938__) && (G2_PK2 & 2)
+#if G2_ARCH_938P && (G2_PK2 & 2)
             // kra P-938pk2: column pairs (s, s + 1) as packed fp32, both bf16 roundings in one cvt_pk; same ops.  Only
             // without the in-kernel l2norm: there it lifts VGPR 153 -> 229 (138 -> 167 here, still 3 CTAs per CU).
             if constexpr (!L2N) {
@@ -517,7 +523,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             #pragma unroll
             for (int kt = 0; kt < 4; ++kt) {
                 const int s0 = 2 * kt, s1 = 2 * kt + 1;
-#if defined(__gfx938__)   // kra P-938ng: gm - G == -(G - gm) in IEEE (non-NaN); the negation folds into v_exp
+#if G2_ARCH_938P   // kra P-938ng: gm - G == -(G - gm) in IEEE (non-NaN); the negation folds into v_exp
 #if G2_PK2 & 4
                 const f2 d01 = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gm[s0], gm[s1]});   // kra P-938pk2
                 const float d0 = d01.x, d1 = d01.y;
@@ -567,7 +573,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     const int s0 = 2 * kt, s1 = 2 * kt + 1;
-#if defined(__gfx938__) && (G2_PK2 & 4)   // kra P-938pk2: the exp2 arguments as packed pairs
+#if G2_ARCH_938P && (G2_PK2 & 4)   // kra P-938pk2: the exp2 arguments as packed pairs
                     const f2 dO = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gr[s0], gr[s1]});
                     const f2 eO = f2{exp2_inrange(dO.x), exp2_inrange(dO.y)};
 #else
@@ -577,7 +583,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                     const f2 Ak = f2{K(rb, s0), K(rb, s1)} * eO;
                     #pragma unroll
                     for (int cb = 0; cb < rb; ++cb) {
-#if defined(__gfx938__) && (G2_PK2 & 4)
+#if G2_ARCH_938P && (G2_PK2 & 4)
                         const f2 dBo = pk_sub(f2{gr[s0], gr[s1]}, f2{G_(cb, s0), G_(cb, s1)});
                         const f2 eBo = f2{__builtin_amdgcn_exp2f(dBo.x), __builtin_amdgcn_exp2f(dBo.y)};
 #else
@@ -632,7 +638,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
 // token's bits 2..5 XORed by the dim's low 4 bits instead of the +4 padding (4-token vectors stay contiguous, the
 // 16-dim operand reads stay conflict-free).  Layout only.
 __device__ __forceinline__ int prepb_t2i(int dim, int tok) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     return dim * 64 + (tok ^ ((dim & 15) << 2));
 #else
     return dim * fi2::kT2 + tok;
@@ -694,7 +700,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
     }
 #endif
     lds_barrier();
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     if (p.stop == 1) return;   // G2_PREPB_STOP (dev, gfx938 build only)
 #endif
 
@@ -717,7 +723,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
             *reinterpret_cast<v4bh*>(p.AqkA + nat16(nblk64 + (size_t)(cb + 4 * I) * 256 + 4 * l)) = b;
         }
     }
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     if (p.stop == 2) return;
 #endif
     f4 Ai[4];
@@ -794,14 +800,14 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         }
     }
 
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     if (p.stop == 3) return;
 #endif
     short* T2 = reinterpret_cast<short*>(smem);
     lds_barrier();
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
         if (pass == 1 && p.stop == 4) return;
 #endif
         #pragma unroll
@@ -849,7 +855,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
 
 template <bool VL>
 __global__ void __launch_bounds__(256) g2_fwd_prep_b_kernel(PrepBParams p) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     __shared__ __align__(16) float smem[4096];       // kra P-938w: 16 KB (4 CTAs per CU), T2 swizzled
 #else
     __shared__ __align__(16) float smem[4352];

@@ -830,7 +830,7 @@ struct WyS4BParams {
     int vna = 0;                        // kra P-938va: vnc already holds A-form fragments (dav re-emitted them)
 };
 
-#if defined(__gfx938__)
+#if G2_ARCH_938P
 #define G2_S4A_LEAN 1   // kra P-938a
 #else
 #define G2_S4A_LEAN 0
@@ -1162,7 +1162,7 @@ struct S4BSmem {
 // footprint are unchanged).  Bank model (§141): the b32 table stores and the b128 operand reads become conflict-free
 // (hipprof on 079f58b: 3136 conflict cycles per CTA, ~2700 of them in the 68-float tables).  Layout only.
 __device__ __forceinline__ int s4b_tix(int r, int c) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
     const int h = ((r & 1) << 2) ^ ((r >> 1) & 1) ^ (((r >> 2) & 1) << 1);
     return r * 64 + ((((c >> 2) ^ h) & 15) << 2) + (c & 3);
 #else
@@ -1456,7 +1456,7 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         }
         dbacc += (dbp[0] + dbp[1]) + (dbp[2] + dbp[3]);
         if (rok) {
-#if defined(__gfx938__)
+#if G2_ARCH_938P
             // kra P-938q: the tail's dtype cast done here (same bf_rne per element): dq / dk leave as bf16 and the
             // fp32 copies are neither written nor read back by bwd_tail
             if (p.dq_bf != nullptr) {

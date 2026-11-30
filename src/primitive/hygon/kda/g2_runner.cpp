@@ -157,6 +157,24 @@ std::uint64_t spread(std::uint64_t spacing, std::uint64_t n) noexcept {
 // kra P-61e: the kp layouts (Kn lane-permuted, natural-k recompute decays) -- same rule as the
 // kernels' launchers, including their FTRAIN_KDA_DEV gate (g2_common.h g2_getenv)
 // kra P-61e / P-938z: the kp layout rule -- the SAME rule as g2_common.h g2_kp_layout (which the kernels' launchers use):
+inline bool g2CurGfx938Or946() {
+    static int known[64] = {};   // 0 unknown, 1 gfx938 (or gfx946 unless conservative), 2 other
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) { return false; }
+    if (known[d] == 0) {
+        hipDeviceProp_t prop;
+        bool is938p = false;
+        if (hipGetDeviceProperties(&prop, d) == hipSuccess) {
+            is938p = std::strncmp(prop.gcnArchName, "gfx938", 6) == 0;
+#if !defined(G2_946_CONSERVATIVE)
+            is938p = is938p || std::strncmp(prop.gcnArchName, "gfx946", 6) == 0;
+#endif
+        }
+        known[d] = is938p ? 1 : 2;
+    }
+    return known[d] == 1;
+}
+
 // H <= 20, except on gfx938 at H <= 8 (the 16-column fwd_h slabs need the plain layout).
 inline bool g2KpLayout(long H) {
     static const bool dev = [] {
@@ -165,17 +183,7 @@ inline bool g2KpLayout(long H) {
     }();
     const char* e = dev ? std::getenv("KDA_G2_KPERM_MAX_H") : nullptr;
     if (e) { return H <= std::atol(e); }
-    if (H <= 8) {
-        static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
-        int d = 0;
-        if (hipGetDevice(&d) == hipSuccess && d >= 0 && d < 64) {
-            if (known[d] == 0) {
-                hipDeviceProp_t prop;
-                known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
-            }
-            if (known[d] == 1) { return false; }
-        }
-    }
+    if (H <= 8 && g2CurGfx938Or946()) { return false; }
     return H <= 20;
 }
 
@@ -189,15 +197,7 @@ inline bool g2S4bBf16(const Shape& shape) {
         const char* e = dev ? std::getenv("KDA_G2_S4B_BF16") : nullptr;
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
-    if (!on) { return false; }
-    static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
-    int d = 0;
-    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) { return false; }
-    if (known[d] == 0) {
-        hipDeviceProp_t prop;
-        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
-    }
-    return known[d] == 1;
+    return on && g2CurGfx938Or946();
 }
 
 // kra P-938va: gfx938 -- dav re-emits v_new in A form in place and s4b skips its C -> A transpose.
@@ -209,15 +209,7 @@ inline bool g2Vna() {
         const char* e = dev ? std::getenv("KDA_G2_VNA") : nullptr;
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
-    if (!on) { return false; }
-    static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
-    int d = 0;
-    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) { return false; }
-    if (known[d] == 0) {
-        hipDeviceProp_t prop;
-        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
-    }
-    return known[d] == 1;
+    return on && g2CurGfx938Or946();
 }
 
 // kra P-938cp2: gfx938 -- the CP backward's summary recurrence does not write the hand-offs only wy reads.
@@ -229,15 +221,7 @@ inline bool g2CpBsum() {
         const char* e = dev ? std::getenv("KDA_G2_CP_BSUM") : nullptr;
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
-    if (!on) { return false; }
-    static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
-    int d = 0;
-    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) { return false; }
-    if (known[d] == 0) {
-        hipDeviceProp_t prop;
-        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
-    }
-    return known[d] == 1;
+    return on && g2CurGfx938Or946();
 }
 
 // kra P-94: the forward runs the R4 prep also without in-kernel l2norm (bitwise the X1 chain);
@@ -550,7 +534,8 @@ bool deviceSupported(FTrainDeviceId device) noexcept {
     hipDeviceProp_t prop;
     if (hipGetDeviceProperties(&prop, device) != hipSuccess) { return false; }
     if (std::strncmp(prop.gcnArchName, "gfx936", 6) == 0) { return true; }
-    if (std::strncmp(prop.gcnArchName, "gfx938", 6) != 0) { return false; }
+    if (std::strncmp(prop.gcnArchName, "gfx938", 6) != 0 &&
+        std::strncmp(prop.gcnArchName, "gfx946", 6) != 0) { return false; }
     // gfx938 (BW1102) runs the same kernels bit-identically through its native MMAC builtins, which
     // only newer DTKs provide: ask this build's gfx938 code object once per device.
     static std::array<std::atomic<int>, 64> known{};   // 0 unknown, 1 usable, 2 not
