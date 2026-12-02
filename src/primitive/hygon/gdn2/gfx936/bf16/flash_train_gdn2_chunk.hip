@@ -917,3 +917,111 @@ extern "C" int flash_train_gdn2_chunk_forward_bf16(const uint16_t* q, const uint
     oa.scale = scale;
     return flash_train_gdn2_chunk_o_bf16(&oa, stream);
 }
+
+namespace {
+
+Ws layout_save(int B, int S, int HV, int K, int V, bool save_h, bool save_aqk, bool save_full) {
+    const std::size_t rows = static_cast<std::size_t>(B) * S * HV;
+    const std::size_t NT   = S / kC;
+    Ws l{};
+    std::size_t off = 0;
+    auto take       = [&](std::size_t bytes) {
+        std::size_t o  = off;
+        off           += align256(bytes);
+        return o;
+    };
+    if (!save_full) l.w = take(rows * K * 2);
+    l.u = take(rows * V * 2);
+    if (!save_full) {
+        l.kg = take(rows * K * 2);
+        l.qg = take(rows * K * 2);
+        l.vn = take(rows * V * 2);
+        l.gl = take(static_cast<std::size_t>(B) * NT * HV * K * 4);
+    }
+    if (!save_aqk) l.aqk = take(rows * kC * 2);
+    if (!save_h) l.h = take(static_cast<std::size_t>(B) * NT * HV * V * K * 2);
+    l.total = off;
+    return l;
+}
+
+}  // namespace
+
+extern "C" size_t flash_train_gdn2_chunk_forward_save_workspace_bytes(int B, int S, int HV, int K, int V, int save_h,
+                                                                      int save_aqk, int save_full) {
+    if (B <= 0 || S <= 0 || S % kC || HV <= 0 || !kv_ok(K, V)) return 0;
+    return layout_save(B, S, HV, K, V, save_h != 0, save_aqk != 0, save_full != 0).total;
+}
+
+extern "C" int flash_train_gdn2_chunk_forward_save_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                                                        const void* g, const void* b, const void* wg, uint16_t* out,
+                                                        uint16_t* h_out, uint16_t* aqk_out, uint16_t* akk_inv_out,
+                                                        uint16_t* vn_out, uint16_t* w_out, uint16_t* kg_out,
+                                                        uint16_t* qg_out, float* gclast_out, int B, int S, int H,
+                                                        int HV, int K, int V, float scale, int gbw_bf16,
+                                                        void* workspace, size_t workspace_bytes, void* stream) {
+    if (!q || !k || !v || !g || !b || !wg || !out || !workspace) return 1;
+    if (gbw_bf16 != 0) return 2;  // Step 2 adds native BF16 g/b/w in intra
+    if (B <= 0 || !flash_train_gdn2_chunk_shape_supported(S, H, HV, K, V)) return 2;
+    const bool save_full = vn_out && w_out && kg_out && qg_out && gclast_out;
+    const Ws l           = layout_save(B, S, HV, K, V, h_out != nullptr, aqk_out != nullptr, save_full);
+    if (workspace_bytes < l.total) return 4;
+    char* ws = static_cast<char*>(workspace);
+    auto U16 = [&](std::size_t o) { return reinterpret_cast<uint16_t*>(ws + o); };
+    auto F32 = [&](std::size_t o) { return reinterpret_cast<float*>(ws + o); };
+
+    FlashTrainGDN2IntraArgs ia{};
+    ia.q       = q;
+    ia.k       = k;
+    ia.v       = v;
+    ia.g       = static_cast<const float*>(g);
+    ia.b       = static_cast<const float*>(b);
+    ia.wg      = static_cast<const float*>(wg);
+    ia.w       = save_full ? w_out : U16(l.w);
+    ia.u       = U16(l.u);
+    ia.kg      = save_full ? kg_out : U16(l.kg);
+    ia.qg      = save_full ? qg_out : U16(l.qg);
+    ia.aqk     = aqk_out ? aqk_out : U16(l.aqk);
+    ia.gclast  = save_full ? gclast_out : F32(l.gl);
+    ia.gc      = nullptr;
+    ia.B       = B;
+    ia.S       = S;
+    ia.H       = H;
+    ia.HV      = HV;
+    ia.K       = K;
+    ia.V       = V;
+    ia.scale   = scale;
+    ia.akk_inv = akk_inv_out;
+    int rc     = flash_train_gdn2_intra_bf16(&ia, stream);
+    if (rc) return rc;
+
+    FlashTrainGDN2StateHArgs sa{};
+    sa.kg     = ia.kg;
+    sa.w      = ia.w;
+    sa.u      = ia.u;
+    sa.gclast = ia.gclast;
+    sa.h      = h_out ? h_out : U16(l.h);
+    sa.v_new  = save_full ? vn_out : U16(l.vn);
+    sa.B      = B;
+    sa.S      = S;
+    sa.H      = H;
+    sa.HV     = HV;
+    sa.K      = K;
+    sa.V      = V;
+    rc        = flash_train_gdn2_state_h_bf16(&sa, stream);
+    if (rc) return rc;
+
+    FlashTrainGDN2ChunkOArgs oa{};
+    oa.qg    = ia.qg;
+    oa.aqk   = ia.aqk;
+    oa.v_new = sa.v_new;
+    oa.h     = sa.h;
+    oa.o     = out;
+    oa.B     = B;
+    oa.S     = S;
+    oa.H     = H;
+    oa.HV    = HV;
+    oa.K     = K;
+    oa.V     = V;
+    oa.scale = scale;
+    return flash_train_gdn2_chunk_o_bf16(&oa, stream);
+}

@@ -167,6 +167,40 @@ int flash_train_gdn2_chunk_backward_bf16(const uint16_t* q, const uint16_t* k, c
                                          uint16_t* dw, float* dh0, int B, int S, int H, int HV, int K, int V,
                                          float scale, void* workspace, size_t workspace_bytes, void* stream);
 
+// ---- R_wu: chunk-parallel backward recompute from saved (h, akk_inv) ----
+typedef struct FlashTrainGDN2BwdRecomputeArgs {
+    const uint16_t* q;        // [B,S,H,K]  bf16
+    const uint16_t* k;        // [B,S,H,K]  bf16
+    const uint16_t* v;        // [B,S,HV,V] bf16
+    const void* g;            // [B,S,HV,K] fp32 or bf16 (gbw_bf16)
+    const void* b;            // [B,S,HV,K] fp32 or bf16 (gbw_bf16)
+    const void* wg;           // [B,S,HV,V] fp32 or bf16 (gbw_bf16)
+    const uint16_t* akk_inv;  // [B,S,HV,64] bf16 (saved from forward)
+    const uint16_t* h;        // [B,S/64,HV,V,K] bf16 (saved from forward)
+    uint16_t* w;              // [B,S,HV,K] bf16 (output)
+    uint16_t* kg;             // [B,S,HV,K] bf16 (output)
+    uint16_t* qg;             // [B,S,HV,K] bf16 (output)
+    uint16_t* v_new;          // [B,S,HV,V] bf16 (output)
+    float* gclast;            // [B,S/64,HV,K] fp32 (output)
+    int B, S, H, HV, K, V;
+    int gbw_bf16;
+} FlashTrainGDN2BwdRecomputeArgs;
+
+int flash_train_gdn2_bwd_recompute_wu_vnew_bf16(const FlashTrainGDN2BwdRecomputeArgs* args, void* stream);
+
+// Saved-state backward entry with dead-buffer workspace reuse:
+// - Minimal saved (201 MB @ 8k/TP1 = FLA default): h_in, aqk_in, akk_inv_in provided -> runs recompute_wu_vnew
+//   instead of R1(intra) + R2(state_h).
+// - Full saved (disable_recompute=True): also provide vn_in, w_in, kg_in, qg_in, gl_in -> skips recompute_wu_vnew.
+size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V, int full_saved);
+int flash_train_gdn2_chunk_backward_saved_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g, const void* b, const void* wg,
+    const uint16_t* do_, const float* dht, const uint16_t* h_in, const uint16_t* aqk_in, const uint16_t* akk_inv_in,
+    const uint16_t* vn_in, const uint16_t* w_in, const uint16_t* kg_in, const uint16_t* qg_in, const float* gl_in,
+    uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db, uint16_t* dw, float* dh0, int B, int S, int H,
+    int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16, void* workspace, size_t workspace_bytes,
+    void* stream);
+
 #ifdef __cplusplus
 }
 #endif

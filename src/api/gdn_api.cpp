@@ -10,6 +10,11 @@
 #include "flash_train/operation/gdn.hpp"
 #include "flash_train/trace.hpp"
 #include "flash_train/api.hpp"
+#include "flash_train/constraints.hpp"
+#ifdef FTRAIN_HAS_GFX936
+#include "../primitive/hygon/gdn2/gfx936/common/flash_train_gdn2_bwd.h"
+#include "../primitive/hygon/gdn2/gfx936/common/flash_train_gdn2_chunk.h"
+#endif
 
 namespace ftrain {
 namespace {
@@ -128,4 +133,99 @@ extern "C" FTrainStatus ftrainGdn2Backward(FTrainStorageView q, FTrainStorageVie
     ftrain::ScopedTraceRange trace_range{"ftrainGdn2Backward"};
     return ftrain::run<ftrain::OperationKind::kGdn2Backward>(
         {q, k, v, g, b, w, do_, dq, dk, dv, dg, db, dw}, scale, workspace, workspace_bytes, stream);
+}
+
+#ifdef FTRAIN_HAS_GFX936
+namespace {
+FTrainStatus mapGdn2Rc(int rc, const char* what) {
+    if (rc == 0) return FTRAIN_STATUS_SUCCESS;
+    if (rc == 1 || rc == 4) {
+        ftrain::setLastResult(FTRAIN_STATUS_INVALID_ARGUMENT, what);
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    if (rc == 2) {
+        ftrain::setLastResult(FTRAIN_STATUS_UNSUPPORTED, what);
+        return FTRAIN_STATUS_UNSUPPORTED;
+    }
+    ftrain::setLastResult(FTRAIN_STATUS_INTERNAL_ERROR, what);
+    return FTRAIN_STATUS_INTERNAL_ERROR;
+}
+}  // namespace
+#endif
+
+extern "C" FTrainStatus ftrainGdn2ForwardSavedWorkspaceBytes(const FTrainGdn2SavedForwardArgs* args,
+                                                             uint64_t* workspace_bytes) {
+    if (!args || !workspace_bytes) return FTRAIN_STATUS_INVALID_ARGUMENT;
+#ifdef FTRAIN_HAS_GFX936
+    const int save_full = (args->vn_out && args->w_out && args->kg_out && args->qg_out && args->gclast_out) ? 1 : 0;
+    const size_t bytes  = flash_train_gdn2_chunk_forward_save_workspace_bytes(
+        args->B, args->S, args->HV, args->K, args->V, args->h_out != nullptr ? 1 : 0,
+        args->aqk_out != nullptr ? 1 : 0, save_full);
+    if (bytes == 0) return mapGdn2Rc(2, "GDN2 forward saved shape unsupported");
+    *workspace_bytes = static_cast<uint64_t>(bytes);
+    return FTRAIN_STATUS_SUCCESS;
+#else
+    return FTRAIN_STATUS_UNSUPPORTED;
+#endif
+}
+
+extern "C" FTrainStatus ftrainGdn2ForwardSaved(const FTrainGdn2SavedForwardArgs* args, void* workspace,
+                                               uint64_t workspace_bytes, FTrainStream stream) {
+    if (!args) return FTRAIN_STATUS_INVALID_ARGUMENT;
+#ifdef FTRAIN_HAS_GFX936
+    const int rc = flash_train_gdn2_chunk_forward_save_bf16(
+        static_cast<const uint16_t*>(args->q), static_cast<const uint16_t*>(args->k),
+        static_cast<const uint16_t*>(args->v), args->g, args->b, args->wg, static_cast<uint16_t*>(args->out),
+        static_cast<uint16_t*>(args->h_out), static_cast<uint16_t*>(args->aqk_out),
+        static_cast<uint16_t*>(args->akk_inv_out), static_cast<uint16_t*>(args->vn_out),
+        static_cast<uint16_t*>(args->w_out), static_cast<uint16_t*>(args->kg_out),
+        static_cast<uint16_t*>(args->qg_out), static_cast<float*>(args->gclast_out), args->B, args->S, args->H,
+        args->HV, args->K, args->V, args->scale, args->gbw_bf16, workspace, static_cast<size_t>(workspace_bytes),
+        stream);
+    return mapGdn2Rc(rc, "GDN2 forward saved failed");
+#else
+    (void)workspace;
+    (void)workspace_bytes;
+    (void)stream;
+    return FTRAIN_STATUS_UNSUPPORTED;
+#endif
+}
+
+extern "C" FTrainStatus ftrainGdn2BackwardSavedWorkspaceBytes(const FTrainGdn2SavedBackwardArgs* args,
+                                                              uint64_t* workspace_bytes) {
+    if (!args || !workspace_bytes) return FTRAIN_STATUS_INVALID_ARGUMENT;
+#ifdef FTRAIN_HAS_GFX936
+    const int full_saved = (args->vn_in && args->w_in && args->kg_in && args->qg_in && args->gl_in) ? 1 : 0;
+    const size_t bytes   = flash_train_gdn2_chunk_backward_saved_workspace_bytes(
+        args->B, args->S, args->H, args->HV, args->K, args->V, full_saved);
+    if (bytes == 0) return mapGdn2Rc(2, "GDN2 backward saved shape unsupported");
+    *workspace_bytes = static_cast<uint64_t>(bytes);
+    return FTRAIN_STATUS_SUCCESS;
+#else
+    return FTRAIN_STATUS_UNSUPPORTED;
+#endif
+}
+
+extern "C" FTrainStatus ftrainGdn2BackwardSaved(const FTrainGdn2SavedBackwardArgs* args, void* workspace,
+                                                uint64_t workspace_bytes, FTrainStream stream) {
+    if (!args) return FTRAIN_STATUS_INVALID_ARGUMENT;
+#ifdef FTRAIN_HAS_GFX936
+    const int rc = flash_train_gdn2_chunk_backward_saved_bf16(
+        static_cast<const uint16_t*>(args->q), static_cast<const uint16_t*>(args->k),
+        static_cast<const uint16_t*>(args->v), args->g, args->b, args->wg, static_cast<const uint16_t*>(args->do_),
+        static_cast<const float*>(args->dht), static_cast<const uint16_t*>(args->h_in),
+        static_cast<const uint16_t*>(args->aqk_in), static_cast<const uint16_t*>(args->akk_inv_in),
+        static_cast<const uint16_t*>(args->vn_in), static_cast<const uint16_t*>(args->w_in),
+        static_cast<const uint16_t*>(args->kg_in), static_cast<const uint16_t*>(args->qg_in),
+        static_cast<const float*>(args->gl_in), static_cast<uint16_t*>(args->dq), static_cast<uint16_t*>(args->dk),
+        static_cast<uint16_t*>(args->dv), args->dg, static_cast<uint16_t*>(args->db),
+        static_cast<uint16_t*>(args->dw), static_cast<float*>(args->dh0), args->B, args->S, args->H, args->HV, args->K,
+        args->V, args->scale, args->gbw_bf16, args->dg_bf16, workspace, static_cast<size_t>(workspace_bytes), stream);
+    return mapGdn2Rc(rc, "GDN2 backward saved failed");
+#else
+    (void)workspace;
+    (void)workspace_bytes;
+    (void)stream;
+    return FTRAIN_STATUS_UNSUPPORTED;
+#endif
 }

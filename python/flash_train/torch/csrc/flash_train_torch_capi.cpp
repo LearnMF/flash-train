@@ -9,6 +9,7 @@
 
 #include <flash_train/flash_train.h>
 
+#include "gdn2_saved_bridge.h"
 #include "kda_bridge.h"
 
 namespace flash_train_torch {
@@ -1577,6 +1578,44 @@ unsigned char executeGdnPlan(void* plan, void* workspace, std::uint64_t workspac
 
 void destroyGdnPlan(void* plan) {
     if (plan) ftrainPlanDestroy(static_cast<FTrainPlan>(plan));
+}
+
+namespace {
+FTrainGdn2SavedForwardArgs toC(const Gdn2SavedFwdBridgeArgs& a) {
+    return FTrainGdn2SavedForwardArgs{a.q,         a.k,       a.v,          a.g,          a.b,       a.wg,
+                                      a.out,       a.h_out,   a.aqk_out,    a.akk_inv_out, a.vn_out,  a.w_out,
+                                      a.kg_out,    a.qg_out,  a.gclast_out, a.B,           a.S,       a.H,
+                                      a.HV,        a.K,       a.V,          a.scale,       a.gbw_bf16};
+}
+FTrainGdn2SavedBackwardArgs toC(const Gdn2SavedBwdBridgeArgs& a) {
+    return FTrainGdn2SavedBackwardArgs{a.q,          a.k,       a.v,      a.g,      a.b,     a.wg,     a.do_,
+                                       a.dht,        a.h_in,    a.aqk_in, a.akk_inv_in, a.vn_in, a.w_in, a.kg_in,
+                                       a.qg_in,      a.gl_in,   a.dq,     a.dk,     a.dv,    a.dg,     a.db,
+                                       a.dw,         a.dh0,     a.B,      a.S,      a.H,     a.HV,     a.K,
+                                       a.V,          a.scale,   a.gbw_bf16, a.dg_bf16};
+}
+}  // namespace
+
+unsigned char queryGdn2SavedForwardWorkspace(const Gdn2SavedFwdBridgeArgs* args, std::uint64_t* bytes) {
+    const auto ca = toC(*args);
+    return recordGdnStatus(ftrainGdn2ForwardSavedWorkspaceBytes(&ca, bytes));
+}
+
+unsigned char runGdn2SavedForward(const Gdn2SavedFwdBridgeArgs* args, void* workspace, std::uint64_t bytes,
+                                  void* stream) {
+    const auto ca = toC(*args);
+    return recordGdnStatus(ftrainGdn2ForwardSaved(&ca, workspace, bytes, static_cast<FTrainStream>(stream)));
+}
+
+unsigned char queryGdn2SavedBackwardWorkspace(const Gdn2SavedBwdBridgeArgs* args, std::uint64_t* bytes) {
+    const auto ca = toC(*args);
+    return recordGdnStatus(ftrainGdn2BackwardSavedWorkspaceBytes(&ca, bytes));
+}
+
+unsigned char runGdn2SavedBackward(const Gdn2SavedBwdBridgeArgs* args, void* workspace, std::uint64_t bytes,
+                                   void* stream) {
+    const auto ca = toC(*args);
+    return recordGdnStatus(ftrainGdn2BackwardSaved(&ca, workspace, bytes, static_cast<FTrainStream>(stream)));
 }
 
 namespace {

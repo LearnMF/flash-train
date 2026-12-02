@@ -229,3 +229,224 @@ extern "C" int flash_train_gdn2_chunk_backward_bf16(const uint16_t* q, const uin
     ba.K  = K;
     return flash_train_gdn2_bwd_intra_bf16(&ba, stream);
 }
+
+namespace {
+
+struct SavedWs {
+    // Region AD: Phase 1..3 (w, kg, qg, gl, dv_local) aliased with Phase 4..5 (dAkk, pdq, pdk, pdb, pdg)
+    std::size_t w, kg, qg, gl, dv_local;
+    std::size_t dAkk, pdq, pdk, pdb, pdg;
+    // Region BG: Phase 1..4 (vn, dh, dv2) aliased with Phase 5 GQA (gq, gk)
+    std::size_t vn, dh, dv2;
+    std::size_t gq, gk;
+    // Region C: Phase 2..5 (dAqk)
+    std::size_t dAqk;
+    std::size_t total;
+};
+
+SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved) {
+    const std::size_t rows = static_cast<std::size_t>(B) * S * HV;
+    const std::size_t NT   = S / kC;
+    SavedWs l{};
+    auto take_from = [](std::size_t& cur, std::size_t bytes) {
+        std::size_t o = cur;
+        cur += align256(bytes);
+        return o;
+    };
+
+    // Region AD starts at 0
+    std::size_t offA = 0;
+    if (!full_saved) {
+        l.w  = take_from(offA, rows * K * 2);
+        l.kg = take_from(offA, rows * K * 2);
+        l.qg = take_from(offA, rows * K * 2);
+        l.gl = take_from(offA, static_cast<std::size_t>(B) * NT * HV * K * 4);
+    }
+    l.dv_local = take_from(offA, rows * V * 2);
+
+    std::size_t offD = 0;
+    l.dAkk = take_from(offD, rows * kC * 4);
+    l.pdq  = take_from(offD, rows * K * 4);
+    l.pdk  = take_from(offD, rows * K * 4);
+    l.pdb  = take_from(offD, rows * K * 4);
+    l.pdg  = take_from(offD, rows * K * 4);
+
+    const std::size_t baseBG = offA > offD ? offA : offD;
+
+    // Region BG starts at baseBG
+    std::size_t offB = baseBG;
+    if (!full_saved) l.vn = take_from(offB, rows * V * 2);
+    l.dh  = take_from(offB, static_cast<std::size_t>(B) * NT * HV * V * K * 2);
+    l.dv2 = take_from(offB, rows * V * 2);
+
+    std::size_t offG = baseBG;
+    if (HV != H) {
+        l.gq = take_from(offG, rows * K * 4);
+        l.gk = take_from(offG, rows * K * 4);
+    }
+
+    const std::size_t baseC = offB > offG ? offB : offG;
+    std::size_t offC        = baseC;
+    l.dAqk                  = take_from(offC, rows * kC * 4);
+    l.total                 = offC;
+    return l;
+}
+
+}  // namespace
+
+extern "C" size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V,
+                                                                        int full_saved) {
+    if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 0;
+    return layout_saved(B, S, H, HV, K, V, full_saved != 0).total;
+}
+
+extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g, const void* b, const void* wg,
+    const uint16_t* do_, const float* dht, const uint16_t* h_in, const uint16_t* aqk_in, const uint16_t* akk_inv_in,
+    const uint16_t* vn_in, const uint16_t* w_in, const uint16_t* kg_in, const uint16_t* qg_in, const float* gl_in,
+    uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db, uint16_t* dw, float* dh0, int B, int S, int H,
+    int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16, void* workspace, size_t workspace_bytes,
+    void* stream) {
+    if (!q || !k || !v || !g || !b || !wg || !do_ || !h_in || !aqk_in || !akk_inv_in || !dq || !dk || !dv || !dg ||
+        !db || !dw || !workspace)
+        return 1;
+    if (gbw_bf16 != 0 || dg_bf16 != 0) return 2;  // Step 2 adds native BF16 g/b/w/dg
+    if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 2;
+    const bool full_saved = vn_in && w_in && kg_in && qg_in && gl_in;
+    const SavedWs l       = layout_saved(B, S, H, HV, K, V, full_saved);
+    if (workspace_bytes < l.total) return 4;
+    char* ws = static_cast<char*>(workspace);
+    auto U16 = [&](std::size_t o) { return reinterpret_cast<uint16_t*>(ws + o); };
+    auto F32 = [&](std::size_t o) { return reinterpret_cast<float*>(ws + o); };
+
+    const uint16_t* w_ptr  = full_saved ? w_in : U16(l.w);
+    const uint16_t* kg_ptr = full_saved ? kg_in : U16(l.kg);
+    const uint16_t* qg_ptr = full_saved ? qg_in : U16(l.qg);
+    const uint16_t* vn_ptr = full_saved ? vn_in : U16(l.vn);
+    const float* gl_ptr    = full_saved ? gl_in : F32(l.gl);
+
+    int rc = 0;
+    if (!full_saved) {
+        FlashTrainGDN2BwdRecomputeArgs ra{};
+        ra.q        = q;
+        ra.k        = k;
+        ra.v        = v;
+        ra.g        = g;
+        ra.b        = b;
+        ra.wg       = wg;
+        ra.akk_inv  = akk_inv_in;
+        ra.h        = h_in;
+        ra.w        = U16(l.w);
+        ra.kg       = U16(l.kg);
+        ra.qg       = U16(l.qg);
+        ra.v_new    = U16(l.vn);
+        ra.gclast   = F32(l.gl);
+        ra.B        = B;
+        ra.S        = S;
+        ra.H        = H;
+        ra.HV       = HV;
+        ra.K        = K;
+        ra.V        = V;
+        ra.gbw_bf16 = gbw_bf16;
+        rc          = flash_train_gdn2_bwd_recompute_wu_vnew_bf16(&ra, stream);
+        if (rc) return rc;
+    }
+
+    // B1: dAqk (Region C), dv_local (Region A)
+    FlashTrainGDN2BwdDAvArgs va{};
+    va.v_new    = vn_ptr;
+    va.do_      = do_;
+    va.aqk      = aqk_in;
+    va.dAqk     = F32(l.dAqk);
+    va.dv_local = U16(l.dv_local);
+    va.B        = B;
+    va.S        = S;
+    va.HV       = HV;
+    va.V        = V;
+    va.scale    = scale;
+    rc          = flash_train_gdn2_bwd_dav_bf16(&va, stream);
+    if (rc) return rc;
+
+    // B2: dh (Region B), dv2 (Region B), dh0
+    FlashTrainGDN2BwdDhuArgs da{};
+    da.qg       = qg_ptr;
+    da.kg       = kg_ptr;
+    da.w        = w_ptr;
+    da.do_      = do_;
+    da.dv_local = va.dv_local;
+    da.gclast   = gl_ptr;
+    da.dht      = dht;
+    da.dh       = U16(l.dh);
+    da.dv2      = U16(l.dv2);
+    da.dh0      = dh0;
+    da.B        = B;
+    da.S        = S;
+    da.H        = H;
+    da.HV       = HV;
+    da.K        = K;
+    da.V        = V;
+    da.scale    = scale;
+    da.dh_vk    = 1;
+    rc          = flash_train_gdn2_bwd_dhu_bf16(&da, stream);
+    if (rc) return rc;
+
+    // B3: Region A (w, kg, qg, gl, dv_local) is now DEAD -> overwritten by Region D (dAkk, pdq, pdk, pdb, pdg)
+    FlashTrainGDN2BwdWyDqkgArgs wa{};
+    wa.q                  = q;
+    wa.k                  = k;
+    wa.v                  = v;
+    wa.v_new              = vn_ptr;
+    wa.do_                = do_;
+    wa.dv2                = da.dv2;
+    wa.h                  = h_in;
+    wa.dh                 = da.dh;
+    wa.akk_inv            = akk_inv_in;
+    wa.g                  = static_cast<const float*>(g);
+    wa.b                  = static_cast<const float*>(b);
+    wa.wg                 = static_cast<const float*>(wg);
+    wa.dq                 = F32(l.pdq);
+    wa.dk                 = F32(l.pdk);
+    wa.db                 = F32(l.pdb);
+    wa.dg                 = F32(l.pdg);
+    wa.dv                 = dv;
+    wa.dw                 = dw;
+    wa.dAkk               = F32(l.dAkk);
+    wa.partial_lane_order = 1;
+    wa.B                  = B;
+    wa.S                  = S;
+    wa.H                  = H;
+    wa.HV                 = HV;
+    wa.K                  = K;
+    wa.V                  = V;
+    wa.scale              = scale;
+    rc                    = flash_train_gdn2_bwd_wy_dqkg_bf16(&wa, stream);
+    if (rc) return rc;
+
+    // B4: Region B (vn, dh, dv2) is now DEAD -> reused by GQA (gq, gk) when HV != H
+    FlashTrainGDN2BwdIntraArgs ba{};
+    ba.q                   = q;
+    ba.k                   = k;
+    ba.g                   = static_cast<const float*>(g);
+    ba.b                   = static_cast<const float*>(b);
+    ba.dAqk                = va.dAqk;
+    ba.dAkk                = wa.dAkk;
+    ba.dq_in               = wa.dq;
+    ba.dk_in               = wa.dk;
+    ba.db_in               = wa.db;
+    ba.dg_in               = wa.dg;
+    ba.partials_lane_order = 1;
+    if (HV != H) {
+        ba.dq_f32 = F32(l.gq);
+        ba.dk_f32 = F32(l.gk);
+    }
+    ba.dq = dq;
+    ba.dk = dk;
+    ba.db = db;
+    ba.dg = static_cast<float*>(dg);
+    ba.B  = B;
+    ba.S  = S;
+    ba.H  = H;
+    ba.HV = HV;
+    ba.K  = K;
+    return flash_train_gdn2_bwd_intra_bf16(&ba, stream);
+}

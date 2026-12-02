@@ -566,6 +566,67 @@ FTRAIN_API FTrainStatus ftrainGdn2Backward(FTrainStorageView q, FTrainStorageVie
                                           FTrainStorageView dv, FTrainStorageView dg, FTrainStorageView db,
                                           FTrainStorageView dw, float scale, void* workspace,
                                           uint64_t workspace_bytes, FTrainStream stream);
+
+/** GDN2 chunk forward with optional saved tensors (h, aqk, akk_inv [, v_new, w, kg, qg, gclast]). */
+typedef struct FTrainGdn2SavedForwardArgs {
+    const void* q;
+    const void* k;
+    const void* v;
+    const void* g;
+    const void* b;
+    const void* wg;
+    void* out;
+    void* h_out;
+    void* aqk_out;
+    void* akk_inv_out;
+    void* vn_out;
+    void* w_out;
+    void* kg_out;
+    void* qg_out;
+    void* gclast_out;
+    int B, S, H, HV, K, V;
+    float scale;
+    int gbw_bf16;
+} FTrainGdn2SavedForwardArgs;
+
+typedef struct FTrainGdn2SavedBackwardArgs {
+    const void* q;
+    const void* k;
+    const void* v;
+    const void* g;
+    const void* b;
+    const void* wg;
+    const void* do_;
+    const void* dht;
+    const void* h_in;
+    const void* aqk_in;
+    const void* akk_inv_in;
+    const void* vn_in;
+    const void* w_in;
+    const void* kg_in;
+    const void* qg_in;
+    const void* gl_in;
+    void* dq;
+    void* dk;
+    void* dv;
+    void* dg;
+    void* db;
+    void* dw;
+    void* dh0;
+    int B, S, H, HV, K, V;
+    float scale;
+    int gbw_bf16;
+    int dg_bf16;
+} FTrainGdn2SavedBackwardArgs;
+
+FTRAIN_API FTrainStatus ftrainGdn2ForwardSavedWorkspaceBytes(const FTrainGdn2SavedForwardArgs* args,
+                                                             uint64_t* workspace_bytes);
+FTRAIN_API FTrainStatus ftrainGdn2ForwardSaved(const FTrainGdn2SavedForwardArgs* args, void* workspace,
+                                               uint64_t workspace_bytes, FTrainStream stream);
+FTRAIN_API FTrainStatus ftrainGdn2BackwardSavedWorkspaceBytes(const FTrainGdn2SavedBackwardArgs* args,
+                                                              uint64_t* workspace_bytes);
+FTRAIN_API FTrainStatus ftrainGdn2BackwardSaved(const FTrainGdn2SavedBackwardArgs* args, void* workspace,
+                                                uint64_t workspace_bytes, FTrainStream stream);
 /**
  * @brief The Tensor ports of one KDA forward call (see ftrainPatternAddKdaForward).
  *

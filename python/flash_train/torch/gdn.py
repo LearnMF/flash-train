@@ -5,7 +5,14 @@
 
 import torch
 
-from ._flash_train_torch import gdn2_backward, gdn2_forward, gdn_backward, gdn_forward
+from ._flash_train_torch import (
+    gdn2_backward,
+    gdn2_backward_saved,
+    gdn2_forward,
+    gdn2_forward_saved,
+    gdn_backward,
+    gdn_forward,
+)
 
 
 def _unsupported(**options):
@@ -49,21 +56,43 @@ class _Gdn(torch.autograd.Function):
 
 class _Gdn2(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, g, b, w, scale):
+    def forward(ctx, q, k, v, g, b, w, scale, save_ctx, save_full):
         ctx.scale = scale
-        ctx.save_for_backward(q, k, v, g, b, w)
+        ctx.save_full = save_full
+        out, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast = gdn2_forward_saved(
+            q, k, v, g.float().contiguous(), b.float().contiguous(),
+            w.float().contiguous(), scale, save_ctx, save_full,
+        )
+        if save_full:
+            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast)
+        elif save_ctx:
+            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv)
+        else:
+            ctx.save_for_backward(q, k, v, g, b, w)
         ctx.set_materialize_grads(False)
-        return gdn2_forward(q, k, v, g.float().contiguous(), b.float().contiguous(),
-                            w.float().contiguous(), scale)
+        return out, None
 
     @staticmethod
     def backward(ctx, dout, _final_state):
-        q, k, v, g, b, w = ctx.saved_tensors
-        dq, dk, dv, dg, db, dw = gdn2_backward(
-            q, k, v, g.float().contiguous(), b.float().contiguous(), w.float().contiguous(),
-            torch.zeros_like(v) if dout is None else dout.contiguous(), ctx.scale,
-        )
-        return dq, dk, dv, dg.to(g.dtype), db.to(b.dtype), dw.to(w.dtype), None
+        saved = ctx.saved_tensors
+        q, k, v, g, b, w = saved[:6]
+        dout_c = torch.zeros_like(v) if dout is None else dout.contiguous()
+        if len(saved) >= 9:
+            h, aqk, akk_inv = saved[6:9]
+            if ctx.save_full:
+                v_new, w_wy, kg, qg, gclast = saved[9:14]
+            else:
+                v_new = w_wy = kg = qg = gclast = None
+            dq, dk, dv, dg, db, dw = gdn2_backward_saved(
+                q, k, v, g.float().contiguous(), b.float().contiguous(), w.float().contiguous(),
+                dout_c, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast, ctx.scale, False,
+            )
+        else:
+            dq, dk, dv, dg, db, dw = gdn2_backward(
+                q, k, v, g.float().contiguous(), b.float().contiguous(), w.float().contiguous(),
+                dout_c, ctx.scale,
+            )
+        return dq, dk, dv, dg.to(g.dtype), db.to(b.dtype), dw.to(w.dtype), None, None, None
 
 
 @torch.compiler.disable
@@ -105,14 +134,16 @@ def chunk_gdn2(
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel, cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu, safe_gate=safe_gate,
-        lower_bound=lower_bound, disable_recompute=disable_recompute,
+        lower_bound=lower_bound,
         return_intermediate_states=return_intermediate_states, state_v_first=state_v_first,
     )
     if kwargs.pop("chunk_size", 64) != 64:
         raise ValueError("FlashTrain only supports chunk_size=64")
     if kwargs:
         raise TypeError(f"unsupported GDN2 arguments: {', '.join(kwargs)}")
-    if any(t.requires_grad for t in (q, k, v, g, b, w) if isinstance(t, torch.Tensor)):
-        if not _backward_shape(q, v):
-            raise ValueError("FlashTrain GDN2 backward requires bf16, S>=512, S%64=0, K/V in {64,128}")
-    return _Gdn2.apply(q, k, v, g, b, w, scale)
+    need_grad = torch.is_grad_enabled() and any(
+        t.requires_grad for t in (q, k, v, g, b, w) if isinstance(t, torch.Tensor)
+    )
+    if need_grad and not _backward_shape(q, v):
+        raise ValueError("FlashTrain GDN2 backward requires bf16, S>=512, S%64=0, K/V in {64,128}")
+    return _Gdn2.apply(q, k, v, g, b, w, scale, need_grad, bool(disable_recompute) and need_grad)

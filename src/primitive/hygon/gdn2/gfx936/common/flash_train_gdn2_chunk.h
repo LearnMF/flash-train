@@ -70,6 +70,18 @@ int flash_train_gdn2_chunk_forward_bf16(const uint16_t* q, const uint16_t* k, co
                                         int K, int V, float scale, void* workspace, size_t workspace_bytes,
                                         void* stream);
 
+// Forward route with optional caller-owned saved tensors for backward (null = temporary workspace).
+// Typical FLA-equivalent memory budget: provide h_out, aqk_out, akk_inv_out (201 MB @ 8k/TP1).
+// Full no-recompute mode: additionally provide vn_out, w_out, kg_out, qg_out, gclast_out.
+size_t flash_train_gdn2_chunk_forward_save_workspace_bytes(int B, int S, int HV, int K, int V, int save_h,
+                                                           int save_aqk, int save_full);
+int flash_train_gdn2_chunk_forward_save_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g,
+                                             const void* b, const void* wg, uint16_t* out, uint16_t* h_out,
+                                             uint16_t* aqk_out, uint16_t* akk_inv_out, uint16_t* vn_out,
+                                             uint16_t* w_out, uint16_t* kg_out, uint16_t* qg_out, float* gclast_out,
+                                             int B, int S, int H, int HV, int K, int V, float scale, int gbw_bf16,
+                                             void* workspace, size_t workspace_bytes, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

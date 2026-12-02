@@ -7,6 +7,7 @@ ftrain_add_hygon_operator_target(
 ftrain_add_hygon_operator_target(
   ftrain_gdn2_bwd_${FTRAIN_OPERATOR_ARCH} ${FTRAIN_OPERATOR_ARCH}
   bf16/flash_train_gdn2_bwd_entry.hip
+  bf16/flash_train_gdn2_bwd_recompute.hip
   bf16/flash_train_gdn2_bwd_dhu.hip
   bf16/flash_train_gdn2_bwd_intra.hip
   bf16/flash_train_gdn2_bwd_parallel.hip
