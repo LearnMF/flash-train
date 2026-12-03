@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "../common/flash_train_gdn2_bwd.h"
 #include "../common/flash_train_gdn2_chunk.h"
@@ -244,7 +245,17 @@ struct SavedWs {
     std::size_t total;
 };
 
-SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved) {
+int gdn2_partial_mode() {
+    const char* env = std::getenv("FTRAIN_GDN2_PARTIAL_MODE");
+    if (env != nullptr) {
+        if (env[0] == '0') return 0;
+        if (env[0] == '1') return 1;
+        if (env[0] == '2') return 2;
+    }
+    return 2;
+}
+
+SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved, int pmode) {
     const std::size_t rows = static_cast<std::size_t>(B) * S * HV;
     const std::size_t NT   = S / kC;
     SavedWs l{};
@@ -264,12 +275,14 @@ SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved)
     }
     l.dv_local = take_from(offA, rows * V * 2);
 
+    const std::size_t qkb_esz = (pmode >= 1) ? 2 : 4;
+    const std::size_t dg_esz  = (pmode >= 2) ? 2 : 4;
     std::size_t offD = 0;
     l.dAkk = take_from(offD, rows * kC * 4);
-    l.pdq  = take_from(offD, rows * K * 4);
-    l.pdk  = take_from(offD, rows * K * 4);
-    l.pdb  = take_from(offD, rows * K * 4);
-    l.pdg  = take_from(offD, rows * K * 4);
+    l.pdq  = take_from(offD, rows * K * qkb_esz);
+    l.pdk  = take_from(offD, rows * K * qkb_esz);
+    l.pdb  = take_from(offD, rows * K * qkb_esz);
+    l.pdg  = take_from(offD, rows * K * dg_esz);
 
     const std::size_t baseBG = offA > offD ? offA : offD;
 
@@ -297,7 +310,7 @@ SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved)
 extern "C" size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V,
                                                                         int full_saved) {
     if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 0;
-    return layout_saved(B, S, H, HV, K, V, full_saved != 0).total;
+    return layout_saved(B, S, H, HV, K, V, full_saved != 0, gdn2_partial_mode()).total;
 }
 
 extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
@@ -312,7 +325,8 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
         return 1;
     if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 2;
     const bool full_saved = vn_in && w_in && kg_in && qg_in && gl_in;
-    const SavedWs l       = layout_saved(B, S, H, HV, K, V, full_saved);
+    const int pmode       = (gbw_bf16 == dg_bf16) ? gdn2_partial_mode() : 0;
+    const SavedWs l       = layout_saved(B, S, H, HV, K, V, full_saved, pmode);
     if (workspace_bytes < l.total) return 4;
     char* ws = static_cast<char*>(workspace);
     auto U16 = [&](std::size_t o) { return reinterpret_cast<uint16_t*>(ws + o); };
@@ -423,6 +437,7 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
     wa.gbw_bf16           = gbw_bf16;
     wa.q_rstd             = q_rstd_in;
     wa.k_rstd             = k_rstd_in;
+    wa.partial_bf16       = pmode;
     rc                    = flash_train_gdn2_bwd_wy_dqkg_bf16(&wa, stream);
     if (rc) return rc;
 
@@ -454,7 +469,8 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
     ba.K        = K;
     ba.gbw_bf16 = gbw_bf16;
     ba.dg_bf16  = dg_bf16;
-    ba.q_rstd   = q_rstd_in;
-    ba.k_rstd   = k_rstd_in;
+    ba.q_rstd       = q_rstd_in;
+    ba.k_rstd       = k_rstd_in;
+    ba.partial_bf16 = pmode;
     return flash_train_gdn2_bwd_intra_bf16(&ba, stream);
 }

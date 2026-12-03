@@ -109,6 +109,7 @@ typedef struct FlashTrainGDN2BwdWyDqkgArgs {
     int gbw_bf16;  // 0: g,b,wg are fp32; 1: g,b,wg are bf16
     const float* q_rstd;  // optional [B,S,H] fp32
     const float* k_rstd;  // optional [B,S,H] fp32
+    int partial_bf16;     // 0: all fp32; 1: dq/dk/db bf16, dg fp32; 2: all 4 partials bf16
 } FlashTrainGDN2BwdWyDqkgArgs;
 
 int flash_train_gdn2_bwd_wy_dqkg_bf16(const FlashTrainGDN2BwdWyDqkgArgs* args, void* stream);
@@ -152,6 +153,7 @@ typedef struct FlashTrainGDN2BwdIntraArgs {
     int dg_bf16;   // 0: dg output is fp32; 1: dg output is bf16
     const float* q_rstd;  // optional [B,S,H] fp32
     const float* k_rstd;  // optional [B,S,H] fp32
+    int partial_bf16;     // 0: all fp32; 1: dq/dk/db bf16, dg fp32; 2: all 4 partials bf16
 } FlashTrainGDN2BwdIntraArgs;
 
 int flash_train_gdn2_bwd_intra_bf16(const FlashTrainGDN2BwdIntraArgs* args, void* stream);
