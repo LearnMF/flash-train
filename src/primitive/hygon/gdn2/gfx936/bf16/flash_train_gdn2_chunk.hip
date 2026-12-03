@@ -51,27 +51,73 @@ constexpr float kExpClamp = 120.0f;  // max exponent of the right (>= 1) factor
 
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
-// ============================================================================ intra
-constexpr int kIT = 1024;  // 16 waves
-constexpr int kKS = 32;    // channels per slice of the Gram loop
+// ============================================================================ shared helpers
+__device__ __forceinline__ void lds_barrier() {
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_s_waitcnt(0xC07F);
+    asm volatile("s_barrier" ::: "memory");
+    asm volatile("" ::: "memory");
+}
+
+__device__ __forceinline__ int sw64_4(int row, int c4) { return row * 64 + ((c4 ^ (row & 15)) << 2); }
+__device__ __forceinline__ int sw64_1(int row, int col) {
+    return row * 64 + (((col >> 2) ^ (row & 15)) << 2) + (col & 3);
+}
+__device__ __forceinline__ int sw16_f2(int row, int c2) { return row * 16 + ((c2 ^ (row >> 1)) << 1); }
+__device__ __forceinline__ int sw16_f1(int row, int col) {
+    return row * 16 + (((col >> 1) ^ (row >> 1)) << 1) + (col & 1);
+}
+
+template<int CTRL>
+__device__ __forceinline__ float dpp_f(float x) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), CTRL, 0xF, 0xF, false));
+}
+
+__device__ __forceinline__ float row_scan(float x) {
+    x += dpp_f<0x111>(x);
+    x += dpp_f<0x112>(x);
+    x += dpp_f<0x114>(x);
+    x += dpp_f<0x118>(x);
+    return x;
+}
 
 template<bool BF16_GBW>
-struct SliceRegs {
-    using GVec = std::conditional_t<BF16_GBW, u16x4, v4f>;
-    GVec g, b;
-    u16x4 k, q;
+struct G8Reg {
+    v4f lo, hi;
+};
+template<>
+struct G8Reg<true> {
+    u16x8 raw;
 };
 
 template<bool BF16_GBW>
-__device__ __forceinline__ v4f unpack_f4(std::conditional_t<BF16_GBW, u16x4, v4f> x) {
-    if constexpr (BF16_GBW)
-        return v4f{bf2f(x[0]), bf2f(x[1]), bf2f(x[2]), bf2f(x[3])};
-    else
-        return x;
+__device__ __forceinline__ G8Reg<BF16_GBW> load_g8(const void* base, std::size_t off) {
+    G8Reg<BF16_GBW> r;
+    if constexpr (BF16_GBW) {
+        r.raw = *reinterpret_cast<const u16x8*>(static_cast<const uint16_t*>(base) + off);
+    } else {
+        const float* p = static_cast<const float*>(base) + off;
+        r.lo           = *reinterpret_cast<const v4f*>(p);
+        r.hi           = *reinterpret_cast<const v4f*>(p + 4);
+    }
+    return r;
 }
 
-struct VRegs {
-    u16x4 p[4];  // bf16(v * wg) for four consecutive rows
+template<bool BF16_GBW>
+__device__ __forceinline__ float get_g8(const G8Reg<BF16_GBW>& r, int idx) {
+    if constexpr (BF16_GBW)
+        return bf2f(r.raw[idx]);
+    else
+        return idx < 4 ? r.lo[idx] : r.hi[idx - 4];
+}
+
+// ============================================================================ intra
+constexpr int kIT = 256;  // 4 waves, <=32 KB LDS -> 2 CTAs/CU on gfx936
+
+template<bool BF16_GBW>
+struct Slice32Regs {
+    G8Reg<BF16_GBW> g, b;
+    u16x8 q, k;
 };
 
 template<int K>
@@ -117,339 +163,432 @@ __global__ __launch_bounds__(kIT) void gdn2_intra_kernel(const uint16_t* __restr
                                                          float* __restrict__ gclast, float* __restrict__ gc_out,
                                                          uint16_t* __restrict__ akk_inv, int S, int H, int HV,
                                                          float scale) {
-    constexpr int KMAX = K > V ? K : V;
-    constexpr int NS   = K / kKS;
-    constexpr int GS   = kKS + 4;   // fp32 slice stride (sG, sKB)
-    constexpr int QS   = kKS + 4;   // bf16 slice stride (sQ, sBall)
-    constexpr int XS   = kC + 4;    // fp32 64x64 stride
-    constexpr int BS   = kC + 4;    // bf16 [n][s] operand stride
-    constexpr int OS   = KMAX + 8;  // output staging stride
-    constexpr int AS   = kC + 8;    // Aqk staging stride
-    constexpr int R1B  = K * BS * 2;
-    constexpr int R2B  = 28672;
-    static_assert(kKS * 2 == 64 && K % kKS == 0, "slice layout");
-    static_assert(kC * GS * 4 * 2 + kC * QS * 2 * 2 + 8 * kKS * 4 <= R2B, "slice buffers");
-    static_assert(QS % 4 == 0, "u16x4 fragment reads");
-    static_assert(kC * XS * 4 + kC * AS * 2 <= R2B, "X + Aqk staging");
-    static_assert(V * BS * 2 <= R2B && kC * OS * 2 <= R2B, "vb^T / output staging");
+    constexpr int NS32 = K / 32;  // 4 (K=128) or 2 (K=64)
+    constexpr int VS   = V / 64;  // 2 (V=128) or 1 (V=64)
+    constexpr int GS   = 18;      // fp32 64x16 stride (72 B = 18 banks -> 0 bank conflicts on v2f)
+    constexpr int QS   = 20;      // bf16 64x16 stride (40 B = 10 banks -> 0 bank conflicts on u32 across 32 lanes)
+    constexpr int AS   = 72;      // bf16 64x64 Aqk staging stride
+    constexpr int kUB  = 16384;   // union LDS: <=16 KB -> total LDS = 32 KB (K=128) / 24 KB (K=64) = 2 CTAs/CU
+    static_assert(kC * GS * 4 * 2 + kC * QS * 2 * 2 + 4 * 32 * 4 + 2 * kC * 4 <= kUB, "gram union");
+    static_assert(kC * AS * 2 <= kUB, "aqk staging");
+    static_assert((10 + 3 + 3) * 256 * 4 <= kUB, "solver union");
+    static_assert(2 * 64 * 64 * 2 <= kUB, "vwt double buffer");
 
-    __shared__ __align__(16) unsigned char sR1[R1B];  // kb2^T [K][BS] bf16, alive from the Gram loop to the w product
-    __shared__ __align__(16) unsigned char sR2[R2B];  // slice buffers | X + Aqk staging | vb^T | output staging
-    __shared__ __align__(16) float sRB[7 * 256];      // solver scratch
+    __shared__ __align__(16) unsigned short sKb2T[K * 64];  // XOR-swizzled sw64_1 / sw64_4
+    __shared__ __align__(16) unsigned char sU[kUB];
 
-    unsigned short* sKb2T = reinterpret_cast<unsigned short*>(sR1);
-    float* sG             = reinterpret_cast<float*>(sR2);
-    float* sKB            = sG + kC * GS;
-    unsigned short* sQ    = reinterpret_cast<unsigned short*>(sR2 + 2 * kC * GS * 4);
-    unsigned short* sBall = sQ + kC * QS;
-    float* sTot           = reinterpret_cast<float*>(sR2 + 2 * kC * GS * 4 + 2 * kC * QS * 2);
-    float* sXm            = reinterpret_cast<float*>(sR2);
-    unsigned short* sAqS  = reinterpret_cast<unsigned short*>(sR2 + kC * XS * 4);
-    unsigned short* sT    = reinterpret_cast<unsigned short*>(sR2);
-    unsigned short* sKO   = reinterpret_cast<unsigned short*>(sR2);
-    float* sX             = sRB;
-    float* sD             = sRB + 3 * 256;
+    // Phase 1 (Gram) views inside sU
+    float* const sG           = reinterpret_cast<float*>(sU);
+    float* const sKB          = sG + kC * GS;
+    unsigned short* const sQ  = reinterpret_cast<unsigned short*>(sU + 2 * kC * GS * 4);
+    unsigned short* const sK  = sQ + kC * QS;
+    float* const sGT          = reinterpret_cast<float*>(sU + 2 * kC * GS * 4 + 2 * kC * QS * 2);
+    float* const sRQ          = sGT + 4 * 32;
+    float* const sRK          = sRQ + kC;
+    // Phase 2 (Aqk flush) view inside sU
+    unsigned short* const sAqS = reinterpret_cast<unsigned short*>(sU);
+    // Phase 3 (Triangular solve) views inside sU
+    float* const sBlk   = reinterpret_cast<float*>(sU);
+    float* const sMkeep = sBlk + 10 * 256;    // read-only copies of M_{2,1}, M_{3,1}, M_{3,2}
+    float* const sTmp   = sMkeep + 3 * 256;   // 3 wave-private 16x16 scratch tiles
 
-    const int tid = threadIdx.x, lane = tid & 63;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-    const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
-    int id        = blockIdx.x;
-    const int hv  = id % HV;
-    id           /= HV;
-    const int NT  = S / kC;
-    const int n = id % NT, b = id / NT;
+    const int lo   = lane & 15;
+    const int hq   = lane >> 4;
+    const int hi4  = hq * 4;
+    const int flp  = 8 * (lo & 3) + (lo >> 2);
+    const int t    = 16 * wave + lo;
+
+    int id                 = blockIdx.x;
+    const int hv           = id % HV;
+    id                    /= HV;
+    const int NT           = S / kC;
+    const int n            = id % NT;
+    const int b            = id / NT;
     const int hk           = hv / (HV / H);
-    const int t0           = n * kC;
-    const std::size_t row0 = static_cast<std::size_t>(b) * S + t0;
+    const std::size_t row0 = static_cast<std::size_t>(b) * S + static_cast<std::size_t>(n) * kC;
+    const std::size_t sKst = static_cast<std::size_t>(H) * K;
+    const std::size_t sGst = static_cast<std::size_t>(HV) * K;
+    const std::size_t sVst = static_cast<std::size_t>(HV) * V;
 
-    // ---- slice loads: thread (row, c4) of the first 512 threads owns 4 channels of one row ----
-    // Lane-dependent indices are re-derived from tid inside the slice loop: the compiler
-    // otherwise hoists ~26 loop invariants into VGPRs and spills them (64-VGPR cap at 1024 threads).
-    auto hid = [](int x) {
-        asm volatile("" : "+v"(x));
-        return x;
-    };
-    using GPtr = std::conditional_t<BF16_GBW, const uint16_t*, const float*>;
-    using GVec = typename SliceRegs<BF16_GBW>::GVec;
-    auto load_slice = [&](int ks, SliceRegs<BF16_GBW>& r) {
-        if (tid < 512) {
-            const int tl = hid(tid), lr = tl >> 3, cc = tl & 7;
-            const std::size_t oGK = ((row0 + lr) * HV + hv) * K + cc * 4 + ks * kKS;
-            const std::size_t oQK = ((row0 + lr) * H + hk) * K + cc * 4 + ks * kKS;
-            r.g                   = *reinterpret_cast<const GVec*>(static_cast<GPtr>(g) + oGK);
-            r.b                   = *reinterpret_cast<const GVec*>(static_cast<GPtr>(bg) + oGK);
-            r.k                   = *reinterpret_cast<const u16x4*>(k + oQK);
-            r.q                   = *reinterpret_cast<const u16x4*>(q + oQK);
-        }
-    };
+    const uint16_t* qB  = q + (row0 * H + hk) * K;
+    const uint16_t* kB  = k + (row0 * H + hk) * K;
+    const uint16_t* vB  = v + (row0 * HV + hv) * V;
+    const std::size_t gOff0 = (row0 * HV + hv) * K;
+    const std::size_t wOff0 = (row0 * HV + hv) * V;
+    uint16_t* qgB       = qg + (row0 * HV + hv) * K;
+    uint16_t* kgB       = kg + (row0 * HV + hv) * K;
+    uint16_t* wB        = w + (row0 * HV + hv) * K;
+    uint16_t* uB        = u + (row0 * HV + hv) * V;
+    float* glB          = gclast + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K;
+    float* gcB          = gc_out ? (gc_out + (row0 * HV + hv) * K) : nullptr;
 
-    // pair (tm >= tn) of this wave (waves 0..9 only)
-    const int pm = (wave >= 1) + (wave >= 3) + (wave >= 6);
-    const int pn = wave - pm * (pm + 1) / 2;
-    v4f acck = {0.f, 0.f, 0.f, 0.f}, accq = {0.f, 0.f, 0.f, 0.f};
-
-    SliceRegs<BF16_GBW> cur;
-    load_slice(0, cur);
-    if (q_rstd != nullptr && tid < kC) {
-        const std::size_t ridx = (row0 + tid) * H + hk;
-        sRB[tid]               = q_rstd[ridx];
-        sRB[kC + tid]          = k_rstd[ridx];
+    const float rq = q_rstd ? q_rstd[(row0 + t) * H + hk] : 1.0f;
+    const float rk = k_rstd ? k_rstd[(row0 + t) * H + hk] : 1.0f;
+    if (q_rstd != nullptr && hq == 0) {
+        sRQ[t] = rq;
+        sRK[t] = rk;
     }
+
+    // 10 lower-triangular 16x16 tiles distributed across 4 waves:
+    // p=0: (0,0),(1,0),(1,1),(2,0); p=1: (2,1),(2,2),(3,0),(3,1); p=2 (wave<2): (3,2),(3,3)
+    const int pm0 = (wave == 0) ? 0 : ((wave <= 2) ? 1 : 2);
+    const int pn0 = (wave == 2) ? 1 : 0;
+    const int pm1 = (wave < 2) ? 2 : 3;
+    const int pn1 = (wave == 0) ? 1 : ((wave == 1) ? 2 : (wave - 2));
+    const int pm2 = 3;
+    const int pn2 = 2 + (wave & 1);
+
+    v4f acck0 = {0.f, 0.f, 0.f, 0.f}, accq0 = acck0;
+    v4f acck1 = {0.f, 0.f, 0.f, 0.f}, accq1 = acck1;
+    v4f acck2 = {0.f, 0.f, 0.f, 0.f}, accq2 = acck2;
+
+    auto load_32 = [&](int s, Slice32Regs<BF16_GBW>& r) {
+        const std::size_t offk = static_cast<std::size_t>(t) * sKst + 32 * s + 8 * hq;
+        const std::size_t offg = static_cast<std::size_t>(t) * sGst + 32 * s + 8 * hq;
+        r.q                    = *reinterpret_cast<const u16x8*>(qB + offk);
+        r.k                    = *reinterpret_cast<const u16x8*>(kB + offk);
+        r.g                    = load_g8<BF16_GBW>(g, gOff0 + offg);
+        r.b                    = load_g8<BF16_GBW>(bg, gOff0 + offg);
+    };
+
+    auto gram_tile = [&](int pm, int pn, v4f& acck, v4f& accq) {
+        const int irow  = pm * 16 + lo;
+        const int jrow  = pn * 16 + lo;
+        const float rqi = q_rstd ? sRQ[irow] : 1.0f;
+        const float rkj = k_rstd ? sRK[jrow] : 1.0f;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int ch0           = 8 * c + 2 * hq;
+            const gdn2_mmac::v2f gi = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + irow * GS + ch0);
+            const gdn2_mmac::v2f gr = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + (pn * 16) * GS + ch0);
+            const gdn2_mmac::v2f gj = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + jrow * GS + ch0);
+            const gdn2_mmac::v2f kb = *reinterpret_cast<const gdn2_mmac::v2f*>(sKB + irow * GS + ch0);
+            const unsigned q2p      = *reinterpret_cast<const unsigned*>(sQ + irow * QS + ch0);
+            const unsigned k2p      = *reinterpret_cast<const unsigned*>(sK + jrow * QS + ch0);
+            const float fa0         = __builtin_amdgcn_exp2f(gi[0] - gr[0]);
+            const float fa1         = __builtin_amdgcn_exp2f(gi[1] - gr[1]);
+            const float fb0         = __builtin_amdgcn_exp2f(fminf(gr[0] - gj[0], kExpClamp));
+            const float fb1         = __builtin_amdgcn_exp2f(fminf(gr[1] - gj[1], kExpClamp));
+            const gdn2_mmac::v2f ak = {kb[0] * fa0, kb[1] * fa1};
+            const gdn2_mmac::v2f aq = {bf2f(static_cast<unsigned short>(q2p)) * (rqi * fa0),
+                                       bf2f(static_cast<unsigned short>(q2p >> 16)) * (rqi * fa1)};
+            const gdn2_mmac::v2f bk = {bf2f(static_cast<unsigned short>(k2p)) * (rkj * fb0),
+                                       bf2f(static_cast<unsigned short>(k2p >> 16)) * (rkj * fb1)};
+            acck                    = __builtin_amdgcn_mmac_f32_16x16x8tf32(ak, bk, acck);
+            accq                    = __builtin_amdgcn_mmac_f32_16x16x8tf32(aq, bk, accq);
+        }
+    };
+
+    Slice32Regs<BF16_GBW> cur;
+    load_32(0, cur);
+
 #pragma unroll 1
-    for (int ks = 0; ks < NS; ++ks) {
-        const int tl = hid(tid), lrow = tl >> 3, c4 = tl & 7;
-        const int lo = tl & 15, hq = (tl >> 4) & 3;
-        const std::size_t offGK = ((row0 + lrow) * HV + hv) * K + c4 * 4;
-        // ---- stage g (log2 units) ----
-        if (tid < 512) *reinterpret_cast<v4f*>(sG + lrow * GS + c4 * 4) = unpack_f4<BF16_GBW>(cur.g) * kLog2e;
-        __syncthreads();
-        // ---- cumsum over the 64 rows, per channel: 8 segments of 8 rows ----
-        const int sch = tl & 31, sseg = tl >> 5;
-        if (tid < 256) {
-            float run = 0.f;
+    for (int s = 0; s < NS32; ++s) {
+        // ---- DPP row_scan over 16 rows per wave (all 256 threads active) ----
+        float sc[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                run                           += sG[(sseg * 8 + i) * GS + sch];
-                sG[(sseg * 8 + i) * GS + sch]  = run;
+        for (int e = 0; e < 8; ++e) sc[e] = row_scan(get_g8<BF16_GBW>(cur.g, e) * kLog2e);
+        if (lo == 15) {
+            *reinterpret_cast<v4f*>(sGT + wave * 32 + 8 * hq)     = v4f{sc[0], sc[1], sc[2], sc[3]};
+            *reinterpret_cast<v4f*>(sGT + wave * 32 + 8 * hq + 4) = v4f{sc[4], sc[5], sc[6], sc[7]};
+        }
+        lds_barrier();
+
+        float gcv[8], kbv[8];
+        {
+            float carry[8], tot[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) carry[e] = tot[e] = 0.f;
+#pragma unroll
+            for (int w2 = 0; w2 < 4; ++w2) {
+                const v4f t0 = *reinterpret_cast<const v4f*>(sGT + w2 * 32 + 8 * hq);
+                const v4f t1 = *reinterpret_cast<const v4f*>(sGT + w2 * 32 + 8 * hq + 4);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    if (w2 < wave) {
+                        carry[e]     += t0[e];
+                        carry[4 + e] += t1[e];
+                    }
+                    tot[e]     += t0[e];
+                    tot[4 + e] += t1[e];
+                }
             }
-            sTot[sseg * 32 + sch] = run;
-        }
-        __syncthreads();
-        if (tid < 256) {
-            float off = 0.f;
-            for (int s = 0; s < sseg; ++s) off += sTot[s * 32 + sch];
+            u16x8 qgv, kgv;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) sG[(sseg * 8 + i) * GS + sch] += off;
+            for (int e = 0; e < 8; ++e) {
+                const float gce                        = sc[e] + carry[e];
+                const float gne                        = tot[e];
+                gcv[e]                                 = gce;
+                const float qq                         = bf2f(cur.q[e]) * rq;
+                const float kk                         = bf2f(cur.k[e]) * rk;
+                const float kbf                        = kk * get_g8<BF16_GBW>(cur.b, e);
+                kbv[e]                                 = kbf;
+                const float eg                         = __builtin_amdgcn_exp2f(gce);
+                qgv[e]                                 = f2bf(qq * eg);
+                kgv[e]                                 = f2bf(kk * __builtin_amdgcn_exp2f(gne - gce));
+                sKb2T[sw64_1(32 * s + 8 * hq + e, t)] = f2bf(kbf * eg);
+            }
+            const std::size_t offg                 = static_cast<std::size_t>(t) * sGst + 32 * s + 8 * hq;
+            *reinterpret_cast<u16x8*>(qgB + offg)  = qgv;
+            *reinterpret_cast<u16x8*>(kgB + offg)  = kgv;
+            if (gcB != nullptr) {
+                *reinterpret_cast<v4f*>(gcB + offg)     = v4f{gcv[0], gcv[1], gcv[2], gcv[3]};
+                *reinterpret_cast<v4f*>(gcB + offg + 4) = v4f{gcv[4], gcv[5], gcv[6], gcv[7]};
+            }
+            if (t == kC - 1) {
+                *reinterpret_cast<v4f*>(glB + 32 * s + 8 * hq)     = v4f{tot[0], tot[1], tot[2], tot[3]};
+                *reinterpret_cast<v4f*>(glB + 32 * s + 8 * hq + 4) = v4f{tot[4], tot[5], tot[6], tot[7]};
+            }
         }
-        __syncthreads();
-        // ---- build operands from gc ----
-        if (tid < 512) {
-            const v4f gv = *reinterpret_cast<const v4f*>(sG + lrow * GS + c4 * 4);
-            const v4f gl = *reinterpret_cast<const v4f*>(sG + (kC - 1) * GS + c4 * 4);
-            u16x4 qgv, kgv;
-            v4f kbv;
-            const v4f bv   = unpack_f4<BF16_GBW>(cur.b);
-            const float rq = q_rstd ? sRB[lrow] : 1.0f;
-            const float rk = k_rstd ? sRB[kC + lrow] : 1.0f;
+
+        // ---- sub16 = 0 (channels 0..15 of slice s, owned by hq < 2) ----
+        if (hq < 2) {
+            const int c0 = hq * 8;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float kk = bf2f(cur.k[i]) * rk, qq = bf2f(cur.q[i]) * rq, e = gv[i];
-                qgv[i]                                     = f2bf(qq * exp2f(e));
-                kgv[i]                                     = f2bf(kk * exp2f(gl[i] - e));
-                const float kbf                            = kk * bv[i];
-                kbv[i]                                     = kbf;
-                sKb2T[(ks * kKS + c4 * 4 + i) * BS + lrow] = f2bf(kbf * exp2f(e));
-            }
-            *reinterpret_cast<v4f*>(sKB + lrow * GS + c4 * 4)     = kbv;
-            *reinterpret_cast<u16x4*>(sQ + lrow * QS + c4 * 4)    = cur.q;
-            *reinterpret_cast<u16x4*>(sBall + lrow * QS + c4 * 4) = cur.k;
-            *reinterpret_cast<u16x4*>(qg + offGK + ks * kKS)      = qgv;
-            *reinterpret_cast<u16x4*>(kg + offGK + ks * kKS)      = kgv;
-            if (gc_out != nullptr) *reinterpret_cast<v4f*>(gc_out + offGK + ks * kKS) = gv;
-            if (lrow == kC - 1)
-                *reinterpret_cast<v4f*>(gclast + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K + ks * kKS +
-                                        c4 * 4) = gl;
-        }
-        if (ks + 1 < NS) load_slice(ks + 1, cur);  // cur is dead; the loads overlap the Gram below
-        __syncthreads();
-        // ---- Gram tiles of this slice (tf32 mmac, k = 2*hq + i within each step of 8 channels) ----
-        if (wave < 10) {
-            const int irow  = pm * 16 + lo;
-            const float rqi = q_rstd ? sRB[irow] : 1.0f;
-            const float rkj = k_rstd ? sRB[kC + pn * 16 + lo] : 1.0f;
-#pragma unroll 1
-            for (int c = 0; c < kKS / 8; ++c) {
-                const int ch0           = 8 * c + 2 * hq;
-                const gdn2_mmac::v2f gi = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + irow * GS + ch0);
-                const gdn2_mmac::v2f gr = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + (pn * 16) * GS + ch0);
-                const gdn2_mmac::v2f gj = *reinterpret_cast<const gdn2_mmac::v2f*>(sG + (pn * 16 + lo) * GS + ch0);
-                const gdn2_mmac::v2f kb = *reinterpret_cast<const gdn2_mmac::v2f*>(sKB + irow * GS + ch0);
-                const u16x4 q2          = *reinterpret_cast<const u16x4*>(sQ + irow * QS + (ch0 & ~3));
-                const u16x4 k2          = *reinterpret_cast<const u16x4*>(sBall + (pn * 16 + lo) * QS + (ch0 & ~3));
-                const int sub           = ch0 & 2;
-                gdn2_mmac::v2f ak, aq, bk;
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    const float fa = exp2f(gi[i] - gr[i]);
-                    const float fb = exp2f(fminf(gr[i] - gj[i], kExpClamp));
-                    ak[i]          = kb[i] * fa;
-                    aq[i]          = bf2f(q2[sub + i]) * (rqi * fa);
-                    bk[i]          = bf2f(k2[sub + i]) * (rkj * fb);
-                }
-                acck = __builtin_amdgcn_mmac_f32_16x16x8tf32(ak, bk, acck);
-                accq = __builtin_amdgcn_mmac_f32_16x16x8tf32(aq, bk, accq);
+                *reinterpret_cast<gdn2_mmac::v2f*>(sG + t * GS + c0 + 2 * i)  = gdn2_mmac::v2f{gcv[2 * i], gcv[2 * i + 1]};
+                *reinterpret_cast<gdn2_mmac::v2f*>(sKB + t * GS + c0 + 2 * i) = gdn2_mmac::v2f{kbv[2 * i], kbv[2 * i + 1]};
+                *reinterpret_cast<unsigned*>(sQ + t * QS + c0 + 2 * i) =
+                    static_cast<unsigned>(cur.q[2 * i]) | (static_cast<unsigned>(cur.q[2 * i + 1]) << 16);
+                *reinterpret_cast<unsigned*>(sK + t * QS + c0 + 2 * i) =
+                    static_cast<unsigned>(cur.k[2 * i]) | (static_cast<unsigned>(cur.k[2 * i + 1]) << 16);
             }
         }
-        __syncthreads();
-    }
+        lds_barrier();
+        gram_tile(pm0, pn0, acck0, accq0);
+        gram_tile(pm1, pn1, acck1, accq1);
+        if (wave < 2) gram_tile(pm2, pn2, acck2, accq2);
+        lds_barrier();
 
-    // ---- M = strict_tril(Akk) into X, scaled Aqk (j <= i) into its staging tile ----
-    if (wave < 10) {
+        // ---- sub16 = 1 (channels 16..31 of slice s, owned by hq >= 2) ----
+        if (hq >= 2) {
+            const int c0 = (hq - 2) * 8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                *reinterpret_cast<gdn2_mmac::v2f*>(sG + t * GS + c0 + 2 * i)  = gdn2_mmac::v2f{gcv[2 * i], gcv[2 * i + 1]};
+                *reinterpret_cast<gdn2_mmac::v2f*>(sKB + t * GS + c0 + 2 * i) = gdn2_mmac::v2f{kbv[2 * i], kbv[2 * i + 1]};
+                *reinterpret_cast<unsigned*>(sQ + t * QS + c0 + 2 * i) =
+                    static_cast<unsigned>(cur.q[2 * i]) | (static_cast<unsigned>(cur.q[2 * i + 1]) << 16);
+                *reinterpret_cast<unsigned*>(sK + t * QS + c0 + 2 * i) =
+                    static_cast<unsigned>(cur.k[2 * i]) | (static_cast<unsigned>(cur.k[2 * i + 1]) << 16);
+            }
+        }
+        if (s + 1 < NS32) load_32(s + 1, cur);  // cur is now dead; overlaps sub16=1 Gram
+        lds_barrier();
+        gram_tile(pm0, pn0, acck0, accq0);
+        gram_tile(pm1, pn1, acck1, accq1);
+        if (wave < 2) gram_tile(pm2, pn2, acck2, accq2);
+    }
+    lds_barrier();  // sU is now completely free
+
+    // ---- Phase 2: stage scaled Aqk (j <= i, upper 0) in sAqS -> coalesced 16 B global stores ----
+    {
+        const u16x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int it = 0; it < (kC * 8) / kIT; ++it) {
+            const int e                                                = it * kIT + tid;
+            *reinterpret_cast<u16x8*>(sAqS + (e >> 3) * AS + (e & 7) * 8) = z8;
+        }
+    }
+    lds_barrier();
+    auto write_aqk_tile = [&](int pm, int pn, const v4f& aq) {
         const int i = pm * 16 + lo;
 #pragma unroll
         for (int qd = 0; qd < 4; ++qd) {
             const int j = pn * 16 + hq + 4 * qd;
-            if (i > j) sXm[i * XS + j] = acck[qd];
-            sAqS[i * AS + j] = f2bf(i >= j ? accq[qd] * scale : 0.0f);
+            if (i >= j) sAqS[i * AS + j] = f2bf(aq[qd] * scale);
+        }
+    };
+    write_aqk_tile(pm0, pn0, accq0);
+    write_aqk_tile(pm1, pn1, accq1);
+    if (wave < 2) write_aqk_tile(pm2, pn2, accq2);
+    lds_barrier();
+    {
+        uint16_t* aqkB = aqk + (row0 * HV + hv) * kC;
+#pragma unroll
+        for (int it = 0; it < (kC * 8) / kIT; ++it) {
+            const int e   = it * kIT + tid;
+            const int row = e >> 3, c8 = (e & 7) * 8;
+            *reinterpret_cast<u16x8*>(aqkB + static_cast<std::size_t>(row) * HV * kC + c8) =
+                *reinterpret_cast<const u16x8*>(sAqS + row * AS + c8);
         }
     }
-    __syncthreads();
-    if (tid < 512) {
-        const int row = tid >> 3, c8 = (tid & 7) * 8;
-        *reinterpret_cast<u16x8*>(aqk + ((row0 + row) * HV + hv) * kC + c8) =
-            *reinterpret_cast<const u16x8*>(sAqS + row * AS + c8);
-    }
+    lds_barrier();  // sAqS is dead -> sU becomes sBlk[10*256] + sMkeep[3*256] + sTmp[3*256]
 
-    // ---- diagonal 16x16 blocks of (I + M)^-1: wave 0, lane = blk*16 + column j ----
-    if (wave == 0) {
-        const int blk = lane >> 4, j = lane & 15, base = blk * 16;
+    // ---- Phase 3: store strict_tril(Akk) into 10 lower-triangular swizzled blocks sBlk (+ 3 reused M copies) ----
+    auto blk_id = [](int bi, int bj) { return bi * (bi + 1) / 2 + bj; };
+    auto write_m_tile = [&](int pm, int pn, const v4f& ak) {
+        float* dst   = sBlk + blk_id(pm, pn) * 256;
+        float* mkeep = (pn >= 1 && pm > pn) ? (sMkeep + ((pm == 2) ? 0 : pn) * 256) : nullptr;
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) {
+            const int jl    = hq + 4 * qd;
+            const float val = (pm > pn || lo > jl) ? ak[qd] : 0.0f;
+            const int idx   = sw16_f1(lo, jl);
+            dst[idx]        = val;
+            if (mkeep != nullptr) mkeep[idx] = val;
+        }
+    };
+    write_m_tile(pm0, pn0, acck0);
+    write_m_tile(pm1, pn1, acck1);
+    if (wave < 2) write_m_tile(pm2, pn2, acck2);
+    lds_barrier();
+
+    // ---- Diagonal 16x16 blocks of (I + M)^-1: ALL 4 WAVES IN PARALLEL (wave w owns block w) ----
+    if (hq == 0) {
+        const int db    = blk_id(wave, wave);
+        float* const mb = sBlk + db * 256;
+        const int j     = lo;
         float col[16];
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             float acc = 0.0f;
 #pragma unroll
-            for (int m = 0; m < i; ++m) acc += sXm[(base + i) * XS + base + m] * col[m];
+            for (int m = 0; m < i; ++m) acc += mb[sw16_f1(i, m)] * col[m];
             col[i] = (i > j) ? -acc : (i == j ? 1.0f : 0.0f);
         }
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            sXm[(base + j) * XS + base + i] = col[i];
-            sD[blk * 256 + i * 16 + j]      = col[i];
-        }
+        for (int i = 0; i < 16; ++i) mb[sw16_f1(j, i)] = col[i];  // Inv_{ww}^T
     }
-    __syncthreads();
+    lds_barrier();
 
-    // ---- off-diagonal block rows (tf32 mmac): Inv_ij = -Inv_ii sum_{m=j}^{i-1} M_im Inv_mj ----
-    if (wave < 3) {
-        const int bj = wave;
-        for (int bi = bj + 1; bi < 4; ++bi) {
-            v4f acc = {0.f, 0.f, 0.f, 0.f};
-            for (int bm = bj; bm < bi; ++bm) {
-                const float* ap = sXm + (bi * 16 + lo) * XS + bm * 16 + hq * 2;
-                const float* bp = sXm + (bj * 16 + lo) * XS + bm * 16 + hq * 2;
+    // ---- Off-diagonal 16x16 blocks (3 parallel wavefront stages, tf32 mmac, XOR-swizzled LDS) ----
+    auto solve_offdiag = [&](int bi, int bj, int slot) {
+        v4f acc = {0.f, 0.f, 0.f, 0.f};
+        for (int bm = bj; bm < bi; ++bm) {
+            const float* m_base = (bm == 0) ? (sBlk + blk_id(bi, 0) * 256) : (sMkeep + ((bi == 2) ? 0 : bm) * 256);
+            const float* b_base = sBlk + blk_id(bm, bj) * 256;
 #pragma unroll
-                for (int k0 = 0; k0 < 16; k0 += 8)
-                    acc = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn2_mmac::v2f*>(ap + k0),
-                                                                *reinterpret_cast<const gdn2_mmac::v2f*>(bp + k0), acc);
+            for (int k2 = 0; k2 < 2; ++k2) {
+                const int off = sw16_f2(lo, 4 * k2 + hq);
+                acc           = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn2_mmac::v2f*>(m_base + off),
+                                                                      *reinterpret_cast<const gdn2_mmac::v2f*>(b_base + off), acc);
             }
-#pragma unroll
-            for (int qd = 0; qd < 4; ++qd) sX[bj * 256 + (hq + 4 * qd) * 16 + lo] = acc[qd];
-            asm volatile("" ::: "memory");
-            __builtin_amdgcn_wave_barrier();
-            v4f acc2        = {0.f, 0.f, 0.f, 0.f};
-            const float* ap = sX + bj * 256 + lo * 16 + hq * 2;
-            const float* bp = sD + bi * 256 + lo * 16 + hq * 2;
-#pragma unroll
-            for (int k0 = 0; k0 < 16; k0 += 8)
-                acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn2_mmac::v2f*>(ap + k0),
-                                                             *reinterpret_cast<const gdn2_mmac::v2f*>(bp + k0), acc2);
-#pragma unroll
-            for (int qd = 0; qd < 4; ++qd) sXm[(bj * 16 + lo) * XS + bi * 16 + hq + 4 * qd] = -acc2[qd];
-            asm volatile("" ::: "memory");
-            __builtin_amdgcn_wave_barrier();
         }
-    }
-    __syncthreads();
+        float* tmp = sTmp + slot * 256;
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) tmp[sw16_f1(hq + 4 * qd, lo)] = acc[qd];
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_wave_barrier();
+        v4f acc2          = {0.f, 0.f, 0.f, 0.f};
+        const float* invD = sBlk + blk_id(bi, bi) * 256;  // Inv_{bi,bi}^T[k][n] = Inv_{bi,bi}[n][k]
+#pragma unroll
+        for (int k2 = 0; k2 < 2; ++k2) {
+            const int kk           = 8 * k2 + hq * 2;
+            const gdn2_mmac::v2f b = {invD[sw16_f1(kk, lo)], invD[sw16_f1(kk + 1, lo)]};
+            acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(
+                *reinterpret_cast<const gdn2_mmac::v2f*>(tmp + sw16_f2(lo, 4 * k2 + hq)), b, acc2);
+        }
+        float* dst = sBlk + blk_id(bi, bj) * 256;
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) dst[sw16_f1(lo, hq + 4 * qd)] = -acc2[qd];
+    };
+    if (wave < 3) solve_offdiag(wave + 1, wave, wave);
+    lds_barrier();
+    if (wave < 2) solve_offdiag(wave + 2, wave, wave);
+    lds_barrier();
+    if (wave == 0) solve_offdiag(3, 0, 0);
+    lds_barrier();
 
-    // ---- Inv rows of this wave's output tile -> bf16 A fragments, kept in registers ----
-    const int atm = wave & 3;
+    // ---- Phase 4: Inv A-fragments into registers + optional Akk_inv direct write ----
     v4s afr[4];
 #pragma unroll
     for (int bs = 0; bs < 4; ++bs) {
         afr[bs] = v4s{0, 0, 0, 0};
-        if (bs <= atm) {
+        if (bs <= wave) {
+            const float* bptr = sBlk + blk_id(wave, bs) * 256;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) afr[bs][e] = f2bf(sXm[(bs * 16 + hi4 + e) * XS + atm * 16 + lo]);
+            for (int e = 0; e < 4; ++e) afr[bs][e] = f2bf(bptr[sw16_f1(hi4 + e, lo)]);
         }
     }
-    // ---- optional Akk_inv output (FLA Akk layout [B,S,HV,64], lower triangle incl. diagonal, upper 0).
-    // sXm holds Inv^T: sXm[s][t] = Inv[t][s].  Rows are staged in the (dead) Aqk staging tile and
-    // written as 16 B row segments after the barrier below; that tile is not touched again.
     if constexpr (WRITE_AKK) {
-        if (tid < 512) {
-            const int t = tid & 63, c8 = (tid >> 6) * 8;
-            u16x8 pk;
+        uint16_t* akkB = akk_inv + ((row0 + t) * HV + hv) * kC;
 #pragma unroll
-            for (int r = 0; r < 8; ++r)
-                pk[r] = (c8 + r <= t) ? f2bf(sXm[(c8 + r) * XS + t]) : static_cast<unsigned short>(0);
-            *reinterpret_cast<u16x8*>(sAqS + t * AS + c8) = pk;
-        }
-    }
-    __syncthreads();  // X is dead; its region becomes the staging / vb^T tiles
-    if constexpr (WRITE_AKK) {
-        if (tid < 512) {
-            const int row = tid >> 3, c8 = (tid & 7) * 8;
-            *reinterpret_cast<u16x8*>(akk_inv + ((row0 + row) * HV + hv) * kC + c8) =
-                *reinterpret_cast<const u16x8*>(sAqS + row * AS + c8);
+        for (int bs = 0; bs < 4; ++bs) {
+            *reinterpret_cast<u16x4*>(akkB + 16 * bs + hi4) = __builtin_bit_cast(u16x4, afr[bs]);
         }
     }
 
-    // out[t][nn] = sum_s Inv[t][s] T[nn][s]; acc in registers, then staged into sKO
-    auto gemm_out = [&](auto nn, const unsigned short* Tp) {
-        constexpr int NN = decltype(nn)::value;
-        constexpr int R  = NN / 64;
-        v4f acc[R];
+    // ---- Prefetch V-slice 0 (v, wg) while computing w = Inv @ sKb2T ----
+    u16x8 vv[2];
+    G8Reg<BF16_GBW> ww[2];
+    auto load_v64 = [&](int u_s) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            acc[r]                   = v4f{0.f, 0.f, 0.f, 0.f};
-            const unsigned short* bp = Tp + (((wave >> 2) + 4 * r) * 16 + lo) * BS + hi4;
-#pragma unroll
-            for (int bs = 0; bs < 4; ++bs)
-                if (bs <= atm) acc[r] = mmac(afr[bs], *reinterpret_cast<const v4s*>(bp + bs * 16), acc[r]);
-        }
-        __syncthreads();  // T may alias the staging tile
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int qd = 0; qd < 4; ++qd)
-                sKO[(atm * 16 + lo) * OS + ((wave >> 2) + 4 * r) * 16 + hq + 4 * qd] = f2bf(acc[r][qd]);
-        __syncthreads();
-    };
-    auto store_rows = [&](uint16_t* dst, int NN) {
-        const int per = NN / 8;
-        for (int e = tid; e < kC * per; e += kIT) {
-            const int t = e / per, c = (e % per) * 8;
-            *reinterpret_cast<u16x8*>(dst + static_cast<std::size_t>(t) * HV * NN + c) =
-                *reinterpret_cast<const u16x8*>(sKO + t * OS + c);
+        for (int p = 0; p < 2; ++p) {
+            const std::size_t offv = static_cast<std::size_t>(t) * sVst + 64 * u_s + 32 * p + 8 * hq;
+            vv[p]                  = *reinterpret_cast<const u16x8*>(vB + offv);
+            ww[p]                  = load_g8<BF16_GBW>(wg, wOff0 + offv);
         }
     };
-    // ---- value-side tiles: issued before the w product, consumed after it ----
-    gemm_out(std::integral_constant<int, K>{}, sKb2T);
-    store_rows(w + (row0 * HV + hv) * K, K);
-    __syncthreads();
-    // vb^T[nn][s] = bf16(v[s][nn] * wg[s][nn])
-    VRegs vr;
-    if (tid < 16 * (V / 4)) {
-        const uint16_t* vsrc = v + (row0 * HV + hv) * V;
-        const GPtr wsrc      = static_cast<GPtr>(wg) + (row0 * HV + hv) * V;
-        const std::size_t rs = static_cast<std::size_t>(HV) * V;
-        const int sq         = (tid & 3) | (((tid >> 5) & 3) << 2);
-        const int nq         = ((tid >> 2) & 7) | ((tid >> 7) << 3);
+    load_v64(0);
+
+    // ---- w = Inv @ kb2 -> direct 16 B register stores (no sKO staging!) ----
+    {
+        uint16_t* wRow = wB + static_cast<std::size_t>(t) * sGst;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const u16x4 vv = *reinterpret_cast<const u16x4*>(vsrc + (sq * 4 + r) * rs + nq * 4);
-            const v4f ww   = unpack_f4<BF16_GBW>(*reinterpret_cast<const GVec*>(wsrc + (sq * 4 + r) * rs + nq * 4));
-            u16x4 pp;
+        for (int P = 0; P < K / 32; ++P) {
+            const int r0 = 32 * P + flp;
+            const int r1 = r0 + 4;
+            v4f acc0 = {0.f, 0.f, 0.f, 0.f}, acc1 = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) pp[j] = f2bf(bf2f(vv[j]) * ww[j]);
-            vr.p[r] = pp;
+            for (int bs = 0; bs < 4; ++bs) {
+                if (bs <= wave) {
+                    const int c4 = bs * 4 + hq;
+                    acc0         = mmac(afr[bs], *reinterpret_cast<const v4s*>(sKb2T + sw64_4(r0, c4)), acc0);
+                    acc1         = mmac(afr[bs], *reinterpret_cast<const v4s*>(sKb2T + sw64_4(r1, c4)), acc1);
+                }
+            }
+            u16x8 ow;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                ow[e]     = f2bf(acc0[e]);
+                ow[4 + e] = f2bf(acc1[e]);
+            }
+            *reinterpret_cast<u16x8*>(wRow + 32 * P + 8 * hq) = ow;
         }
     }
-    if (tid < 16 * (V / 4)) {
-        const int sq = (tid & 3) | (((tid >> 5) & 3) << 2);
-        const int nq = ((tid >> 2) & 7) | ((tid >> 7) << 3);
-        const int s0 = sq * 4, n0 = nq * 4;
+    lds_barrier();  // sBlk is dead -> sU becomes double-buffered sVWT[2][64*64]
+
+    // ---- u = Inv @ (v * wg) -> double-buffered swizzled sVWT + direct 16 B stores ----
+    {
+        uint16_t* uRow = uB + static_cast<std::size_t>(t) * sVst;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            u16x4 o;
+        for (int u_s = 0; u_s < VS; ++u_s) {
+            unsigned short* sVWc = reinterpret_cast<unsigned short*>(sU) + (u_s & 1) * 4096;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) o[r] = vr.p[r][j];
-            *reinterpret_cast<u16x4*>(sT + (n0 + j) * BS + s0) = o;
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    sVWc[sw64_1(32 * p + 8 * hq + e, t)] = f2bf(bf2f(vv[p][e]) * get_g8<BF16_GBW>(ww[p], e));
+            }
+            if (u_s + 1 < VS) load_v64(u_s + 1);
+            lds_barrier();
+#pragma unroll
+            for (int P = 0; P < 2; ++P) {
+                const int r0 = 32 * P + flp;
+                const int r1 = r0 + 4;
+                v4f acc0 = {0.f, 0.f, 0.f, 0.f}, acc1 = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int bs = 0; bs < 4; ++bs) {
+                    if (bs <= wave) {
+                        const int c4 = bs * 4 + hq;
+                        acc0         = mmac(afr[bs], *reinterpret_cast<const v4s*>(sVWc + sw64_4(r0, c4)), acc0);
+                        acc1         = mmac(afr[bs], *reinterpret_cast<const v4s*>(sVWc + sw64_4(r1, c4)), acc1);
+                    }
+                }
+                u16x8 ou;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    ou[e]     = f2bf(acc0[e]);
+                    ou[4 + e] = f2bf(acc1[e]);
+                }
+                *reinterpret_cast<u16x8*>(uRow + 64 * u_s + 32 * P + 8 * hq) = ou;
+            }
         }
     }
-    __syncthreads();
-    gemm_out(std::integral_constant<int, V>{}, sT);
-    store_rows(u + (row0 * HV + hv) * V, V);
 }
 
 // ============================================================================ state_h
@@ -459,17 +598,6 @@ __global__ __launch_bounds__(kIT) void gdn2_intra_kernel(const uint16_t* __restr
 // Uses asm s_barrier (no vmcnt(0) drain), XOR-swizzled LDS (0 bank conflicts,
 // compact <=32 KB at BV=16/32 for 2 CTAs/CU), and direct register u/v_new I/O
 // (no sU staging buffer).
-__device__ __forceinline__ void lds_barrier() {
-    asm volatile("" ::: "memory");
-    __builtin_amdgcn_s_waitcnt(0xC07F);
-    asm volatile("s_barrier" ::: "memory");
-    asm volatile("" ::: "memory");
-}
-
-__device__ __forceinline__ int sw64_4(int row, int c4) { return row * 64 + ((c4 ^ (row & 15)) << 2); }
-__device__ __forceinline__ int sw64_1(int row, int col) {
-    return row * 64 + (((col >> 2) ^ (row & 15)) << 2) + (col & 3);
-}
 
 template<int K, int BV>
 __device__ __forceinline__ int swH_8(int row, int c8) {
