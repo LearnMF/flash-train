@@ -71,19 +71,33 @@ __device__ __forceinline__ int sw_h_off(int row, int c8) {
 }
 
 template<bool BF16_GBW>
-__device__ __forceinline__ void load_f8(const void* base, std::size_t off, v4f& f0, v4f& f1) {
+struct G8Reg {
+    v4f lo, hi;
+};
+template<>
+struct G8Reg<true> {
+    u16x8 raw;
+};
+
+template<bool BF16_GBW>
+__device__ __forceinline__ G8Reg<BF16_GBW> load_g8(const void* base, std::size_t off) {
+    G8Reg<BF16_GBW> r;
     if constexpr (BF16_GBW) {
-        const u16x8 x = *reinterpret_cast<const u16x8*>(static_cast<const uint16_t*>(base) + off);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            f0[e] = bf2f(x[e]);
-            f1[e] = bf2f(x[4 + e]);
-        }
+        r.raw = *reinterpret_cast<const u16x8*>(static_cast<const uint16_t*>(base) + off);
     } else {
         const float* fp = static_cast<const float*>(base) + off;
-        f0              = *reinterpret_cast<const v4f*>(fp);
-        f1              = *reinterpret_cast<const v4f*>(fp + 4);
+        r.lo            = *reinterpret_cast<const v4f*>(fp);
+        r.hi            = *reinterpret_cast<const v4f*>(fp + 4);
     }
+    return r;
+}
+
+template<bool BF16_GBW>
+__device__ __forceinline__ float get_g8(const G8Reg<BF16_GBW>& r, int idx) {
+    if constexpr (BF16_GBW)
+        return bf2f(r.raw[idx]);
+    else
+        return idx < 4 ? r.lo[idx] : r.hi[idx - 4];
 }
 
 template<int K, int V, bool BF16_GBW>
@@ -144,6 +158,39 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
     const float rq = q_rstd ? q_rstd[(row0 + t) * H + hk] : 1.0f;
     const float rk = k_rstd ? k_rstd[(row0 + t) * H + hk] : 1.0f;
 
+    // ---- Prefetch helpers (overlap global loads with akk_inv setup & MMACs to hide wait_vm stalls) ----
+    u16x8 qr[2], kr[2];
+    G8Reg<BF16_GBW> gr[2], br[2];
+    auto load_k64 = [&](int s) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const std::size_t offk = static_cast<std::size_t>(t) * sK + 64 * s + 32 * p + 8 * hq;
+            const std::size_t offg = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
+            qr[p]                  = *reinterpret_cast<const u16x8*>(qB + offk);
+            kr[p]                  = *reinterpret_cast<const u16x8*>(kB + offk);
+            gr[p]                  = load_g8<BF16_GBW>(g, gOff0 + offg);
+            br[p]                  = load_g8<BF16_GBW>(bg, gOff0 + offg);
+        }
+    };
+    u16x8 vr[2], ph[NH8];
+    G8Reg<BF16_GBW> wr[2];
+    auto load_v64 = [&](int u) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const std::size_t offv = static_cast<std::size_t>(t) * sV + 64 * u + 32 * p + 8 * hq;
+            vr[p]                  = *reinterpret_cast<const u16x8*>(vB + offv);
+            wr[p]                  = load_g8<BF16_GBW>(wg, wOff0 + offv);
+        }
+        const uint16_t* hc = hB + static_cast<std::size_t>(64 * u) * K;
+#pragma unroll
+        for (int r = 0; r < NH8; ++r) {
+            const int e  = tid + r * kThreads;
+            const int vrow = e / (K / 8);
+            const int c8   = e % (K / 8);
+            ph[r]          = *reinterpret_cast<const u16x8*>(hc + static_cast<std::size_t>(vrow) * K + c8 * 8);
+        }
+    };
+
     // ---- 1. Coalesced 16B load of akk_inv [64x64] into sT -> register A-fragments afr[0..wave] ----
     {
         const int rp = tid >> 3, pc = tid & 7;
@@ -152,6 +199,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
         *reinterpret_cast<u16x8*>(sT + (2 * rp + 1) * kBS + 8 * pc) =
             *reinterpret_cast<const u16x8*>(akB + static_cast<std::size_t>(2 * rp + 1) * sA + 8 * pc);
     }
+    load_k64(0);  // overlaps akk_inv -> sT -> afr
     lds_barrier();
     v4s afr[4];
 #pragma unroll
@@ -167,25 +215,11 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
     u16x8 wreg[K32];
 #pragma unroll
     for (int s = 0; s < KS; ++s) {
-        v4f gr[2][2], br[2][2];
-        u16x8 qr[2], kr[2];
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const std::size_t offk = static_cast<std::size_t>(t) * sK + 64 * s + 32 * p + 8 * hq;
-            const std::size_t offg = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
-            qr[p]                  = *reinterpret_cast<const u16x8*>(qB + offk);
-            kr[p]                  = *reinterpret_cast<const u16x8*>(kB + offk);
-            load_f8<BF16_GBW>(g, gOff0 + offg, gr[p][0], gr[p][1]);
-            load_f8<BF16_GBW>(bg, gOff0 + offg, br[p][0], br[p][1]);
-        }
         float sc[2][8];
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                sc[p][e]     = row_scan(gr[p][0][e] * kLog2e);
-                sc[p][4 + e] = row_scan(gr[p][1][e] * kLog2e);
-            }
+            for (int e = 0; e < 8; ++e) sc[p][e] = row_scan(get_g8<BF16_GBW>(gr[p], e) * kLog2e);
             if (lo == 15) {
                 *reinterpret_cast<v4f*>(sGT + wave * 64 + 32 * p + 8 * hq) =
                     v4f{sc[p][0], sc[p][1], sc[p][2], sc[p][3]};
@@ -221,20 +255,25 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
                 const float gne = tot[e];
                 const float qf  = bf2f(qr[p][e]) * rq;
                 const float kf  = bf2f(kr[p][e]) * rk;
-                const float bv  = e < 4 ? br[p][0][e] : br[p][1][e - 4];
+                const float bv  = get_g8<BF16_GBW>(br[p], e);
                 const float eg  = ex2(gce);
                 qgv[e]          = f2bf(qf * eg);
                 kgv[e]          = f2bf(kf * ex2(gne - gce));
                 sT[(32 * p + 8 * hq + e) * kBS + t] = f2bf(kf * bv * eg);
             }
-            const std::size_t offg                 = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
-            *reinterpret_cast<u16x8*>(qgB + offg)  = qgv;
-            *reinterpret_cast<u16x8*>(kgB + offg)  = kgv;
+            const std::size_t offg                = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
+            *reinterpret_cast<u16x8*>(qgB + offg) = qgv;
+            *reinterpret_cast<u16x8*>(kgB + offg) = kgv;
             if (wave == kNW - 1 && lo == 15) {
                 *reinterpret_cast<v4f*>(glB + 64 * s + 32 * p + 8 * hq)     = v4f{tot[0], tot[1], tot[2], tot[3]};
                 *reinterpret_cast<v4f*>(glB + 64 * s + 32 * p + 8 * hq + 4) = v4f{tot[4], tot[5], tot[6], tot[7]};
             }
         }
+        // qr/kr/gr/br are now dead; prefetch next K-slice (or first V-slice) to overlap w = akk_inv @ kb2 MMACs.
+        if (s + 1 < KS)
+            load_k64(s + 1);
+        else
+            load_v64(0);
         lds_barrier();
 
         // w_slice = akk_inv @ kb2, using flp B-row permutation -> 8 consecutive K cols per lane
@@ -256,8 +295,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
                 w8[e]     = f2bf(w0[e]);
                 w8[4 + e] = f2bf(w1[e]);
             }
-            wreg[2 * s + p] = w8;
-            const std::size_t offg = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
+            wreg[2 * s + p]                      = w8;
+            const std::size_t offg               = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
             *reinterpret_cast<u16x8*>(wB + offg) = w8;
         }
         lds_barrier();
@@ -266,30 +305,23 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
     // ---- 3. V-side: u = akk_inv @ (v * wg), v_new = bf16(bf16(u) - w @ h^T) ----
 #pragma unroll
     for (int u = 0; u < VS; ++u) {
-        // Load v, wg -> sT (vw^T [64][kBS]) and load h[64*u..+63][0..K-1] -> sH (XOR-swizzled)
+        // Stage prefetched v, wg -> sT and h -> sH (XOR-swizzled)
         {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                const std::size_t offv = static_cast<std::size_t>(t) * sV + 64 * u + 32 * p + 8 * hq;
-                const u16x8 vv         = *reinterpret_cast<const u16x8*>(vB + offv);
-                v4f w0, w1;
-                load_f8<BF16_GBW>(wg, wOff0 + offv, w0, w1);
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    sT[(32 * p + 8 * hq + e) * kBS + t]     = f2bf(bf2f(vv[e]) * w0[e]);
-                    sT[(32 * p + 8 * hq + 4 + e) * kBS + t] = f2bf(bf2f(vv[4 + e]) * w1[e]);
-                }
+                for (int e = 0; e < 8; ++e)
+                    sT[(32 * p + 8 * hq + e) * kBS + t] = f2bf(bf2f(vr[p][e]) * get_g8<BF16_GBW>(wr[p], e));
             }
-            const uint16_t* hc = hB + static_cast<std::size_t>(64 * u) * K;
 #pragma unroll
             for (int r = 0; r < NH8; ++r) {
-                const int e  = tid + r * kThreads;
-                const int vr = e / (K / 8);
-                const int c8 = e % (K / 8);
-                *reinterpret_cast<u16x8*>(sH + sw_h_off<K>(vr, c8)) =
-                    *reinterpret_cast<const u16x8*>(hc + static_cast<std::size_t>(vr) * K + c8 * 8);
+                const int e    = tid + r * kThreads;
+                const int vrow = e / (K / 8);
+                const int c8   = e % (K / 8);
+                *reinterpret_cast<u16x8*>(sH + sw_h_off<K>(vrow, c8)) = ph[r];
             }
         }
+        if (u + 1 < VS) load_v64(u + 1);  // overlaps u = akk_inv @ vw + w @ h^T MMACs
         lds_barrier();
 
 #pragma unroll

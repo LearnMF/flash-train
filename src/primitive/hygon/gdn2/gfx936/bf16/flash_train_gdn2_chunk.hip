@@ -674,7 +674,8 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
 #pragma unroll
         for (int r = 0; r < NK8; ++r)
             pk[r] = *reinterpret_cast<const u16x8*>(kc + offK + static_cast<unsigned>(r * rowHVK));
-        if (tid < K) pg = glB[static_cast<std::size_t>(n) * HV * K + tid];
+        // Unconditional load so SIInsertWaitcnts tracks exact vmcnt across the loop backedge (avoids vmcnt(0)).
+        pg = glB[static_cast<std::size_t>(n) * HV * K + (tid & (K - 1))];
     };
     auto prefetch_u = [&](int n) {
         const uint16_t* uc = uB + static_cast<std::size_t>(n) * kC * rowHVV + offU;
@@ -690,6 +691,7 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
 
     for (int n = 0; n < NT; ++n) {
         const std::size_t t0 = static_cast<std::size_t>(n) * kC;
+        const int nn         = (n + 1 < NT) ? (n + 1) : (NT - 1);
 
         // ---- stage chunk-start h (bf16) into swizzled sHb ----
 #pragma unroll
@@ -718,7 +720,7 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
                     static_cast<unsigned>(pk[0][q]) | (static_cast<unsigned>(pk[1][q]) << 16);
             }
         }
-        if (n + 1 < NT) prefetch_wkg(n + 1);
+        prefetch_wkg(nn);
 
         // per-channel state decay of this lane's k-tiles
         v4f dv[NDT];
@@ -784,7 +786,7 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
                 *reinterpret_cast<u16x4*>(oc) = o4;
             }
         }
-        if (n + 1 < NT) prefetch_u(n + 1);
+        prefetch_u(nn);
 
         // ---- h (chunk-start state), V-first rows out of swizzled sHb ----
         {

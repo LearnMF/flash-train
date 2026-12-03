@@ -128,7 +128,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     const unsigned offQ = static_cast<unsigned>(rt0 * rowHVK + wave * KW + xc);
 
     constexpr int D_LPR = BV / 8;  // 8 (BV=64), 4 (BV=32), 2 (BV=16)
-    const int dt0       = (BV == 64) ? (2 * (tid / D_LPR)) : (tid / D_LPR);
+    const int dt0       = (BV == 64) ? (2 * (tid / D_LPR)) : ((tid & (kC * D_LPR - 1)) / D_LPR);
     const int dv8       = (tid % D_LPR) * 8;
     const unsigned offD = static_cast<unsigned>(dt0 * rowHVV + dv8);
     const unsigned offV = static_cast<unsigned>(tw * rowHVV + (BV >= 32 ? 8 * hq : 4 * hq));
@@ -155,10 +155,9 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
         if constexpr (BV == 64) {
             pd[0] = *reinterpret_cast<const u16x8*>(dc + offD);
             pd[1] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(rowHVV));
-        } else if constexpr (BV == 32) {
-            pd[0] = *reinterpret_cast<const u16x8*>(dc + offD);
         } else {
-            if (tid < kC * D_LPR) pd[0] = *reinterpret_cast<const u16x8*>(dc + offD);
+            // Unconditional load (dt0 masked for BV=16) so SIInsertWaitcnts tracks exact vmcnt (no vmcnt(0)).
+            pd[0] = *reinterpret_cast<const u16x8*>(dc + offD);
         }
         const float* gc = glB + static_cast<std::size_t>(n) * rowHVK;
 #pragma unroll
@@ -198,6 +197,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
 
     for (int n = NT - 1; n >= 0; --n) {
         const std::size_t t0 = static_cast<std::size_t>(n) * kC;
+        const int nn         = (n > 0) ? (n - 1) : 0;
 
         // ---- kg tile -> swizzled wave-private X ----
 #pragma unroll
@@ -246,7 +246,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
 
         // ---- qg^T into swizzled X ----
         write_x(pq);
-        if (n > 0) prefetch_a(n - 1);
+        prefetch_a(nn);
 
         // ---- dh rows out of swizzled sDh ----
         {
@@ -302,7 +302,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
 
         // ---- w^T into swizzled X (qg^T is dead) ----
         write_x(pw);
-        if (n > 0) prefetch_w(n - 1);
+        prefetch_w(nn);
 
         // ---- GEMM1: dv2[t][v] = dv + sum_kk kg[t][kk] dh^T[v][kk] ----
         {
@@ -360,7 +360,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
                 *reinterpret_cast<u16x4*>(oc) = o4;
             }
         }
-        if (n > 0) prefetch_v(n - 1);
+        prefetch_v(nn);
 
         lds_barrier();
 

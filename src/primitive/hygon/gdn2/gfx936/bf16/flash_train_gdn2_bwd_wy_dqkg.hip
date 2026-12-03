@@ -53,40 +53,23 @@ static_assert(kUEl == 2 * 64 * XS, "union region");
 //   - fl rows (r[0,2,3]): sVWG, sKGB reads
 //   - flp rows (r[0,3,4]): sDV2T, sDWT reads
 //   - 8*pc+qq transpose writes (r[3..5]): sX, sDV2T writes
-// Prevent LLVM LICM from hoisting cheap bitwise LDS swizzle offsets across phases/loops (which blows VGPRs).
-__device__ __forceinline__ int no_hoist(int x) {
-    asm volatile("" : "+v"(x));
-    return x;
-}
 __device__ __forceinline__ int sw64_key(int r) {
     return (r & 7) ^ (((r >> 3) & 1) << 1) ^ (((r >> 4) & 1) << 2) ^ ((r >> 5) & 1);
 }
-__device__ __forceinline__ int sw64_8(int row, int c8) {
-    const int r = no_hoist(row);
-    return r * 64 + ((c8 ^ sw64_key(r)) << 3);
+__device__ __forceinline__ int sw64_8k(int row, int c8, int k) { return row * 64 + ((c8 ^ k) << 3); }
+__device__ __forceinline__ int sw64_4k(int row, int c4, int k) {
+    return row * 64 + (((c4 >> 1) ^ k) << 3) + ((c4 & 1) << 2);
 }
-__device__ __forceinline__ int sw64_4(int row, int c4) {
-    const int r = no_hoist(row);
-    return r * 64 + (((c4 >> 1) ^ sw64_key(r)) << 3) + ((c4 & 1) << 2);
+__device__ __forceinline__ int sw64_2k(int row, int c2, int k) {
+    return row * 64 + (((c2 >> 2) ^ k) << 3) + ((c2 & 3) << 1);
 }
-__device__ __forceinline__ int sw64_2(int row, int c2) {
-    const int r = no_hoist(row);
-    return r * 64 + (((c2 >> 2) ^ sw64_key(r)) << 3) + ((c2 & 3) << 1);
+__device__ __forceinline__ int sw64_1k(int row, int col, int k) {
+    return row * 64 + (((col >> 3) ^ k) << 3) + (col & 7);
 }
-__device__ __forceinline__ int sw64_1(int row, int col) {
-    const int r = no_hoist(row);
-    return r * 64 + (((col >> 3) ^ sw64_key(r)) << 3) + (col & 7);
-}
-// 2-bit XOR swizzle for 64x32 bf16 (16 banks/row, 4 four-bank u16x8 slots):
-// Guarantees 0 bank conflicts on all flp mmac reads and dgk reads of sHT / sDhT.
-__device__ __forceinline__ int sw32_8(int row, int c8) {
-    const int r = no_hoist(row);
-    return r * 32 + ((c8 ^ ((r >> 3) & 3)) << 3);
-}
-__device__ __forceinline__ int sw32_2(int row, int c2) {
-    const int r = no_hoist(row);
-    return r * 32 + (((c2 >> 2) ^ ((r >> 3) & 3)) << 3) + ((c2 & 3) << 1);
-}
+__device__ __forceinline__ int sw64_8(int row, int c8) { return sw64_8k(row, c8, sw64_key(row)); }
+__device__ __forceinline__ int sw64_1(int row, int col) { return sw64_1k(row, col, sw64_key(row)); }
+// 2-bit XOR swizzle for 64x32 bf16 (16 banks/row, 4 four-bank u16x8 slots)
+__device__ __forceinline__ int sw32_8(int row, int c8) { return row * 32 + ((c8 ^ ((row >> 3) & 3)) << 3); }
 
 __device__ __forceinline__ v4s half_lo(u16x8 x) {
     return __builtin_bit_cast(v4s, __builtin_shufflevector(x, x, 0, 1, 2, 3));
@@ -263,14 +246,22 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     };
     vload(0);
 
+    // Precompute 5 lightweight 3-bit swizzle keys (cuts ~2500 valu_int_move ops/CTA vs recomputing sw64_key).
+    const int sw_t   = sw64_key(t);
+    const int sw_fl  = sw64_key(fl);
+    const int sw_flp = sw64_key(flp);
+    const int sw_lo  = sw64_key(lo);
+    const int sw_d0  = ((hq & 1) << 1) ^ ((hq >> 1) << 2);
+
     // ---- sX[r][c] = X[r][c] = Akk[c][r] (upper triangular): two Akk rows per thread, 4 B transposed writes ----
     {
         const int rp = tid >> 3, pc = tid & 7;
-        const u16x8 r0 = *reinterpret_cast<const u16x8*>(akB + static_cast<std::size_t>(2 * rp) * sA + 8 * pc);
-        const u16x8 r1 = *reinterpret_cast<const u16x8*>(akB + static_cast<std::size_t>(2 * rp + 1) * sA + 8 * pc);
+        const int sw_pc = ((pc & 1) << 1) ^ (((pc >> 1) & 1) << 2) ^ ((pc >> 2) & 1);
+        const u16x8 r0  = *reinterpret_cast<const u16x8*>(akB + static_cast<std::size_t>(2 * rp) * sA + 8 * pc);
+        const u16x8 r1  = *reinterpret_cast<const u16x8*>(akB + static_cast<std::size_t>(2 * rp + 1) * sA + 8 * pc);
 #pragma unroll
         for (int qq = 0; qq < 8; ++qq)
-            *reinterpret_cast<unsigned*>(sX + sw64_2(8 * pc + qq, rp)) =
+            *reinterpret_cast<unsigned*>(sX + sw64_2k(8 * pc + qq, rp, sw_pc ^ qq)) =
                 static_cast<unsigned>(r0[qq]) | (static_cast<unsigned>(r1[qq]) << 16);
     }
 
@@ -293,9 +284,10 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
         }
         {
             const int rp = tid >> 3, pc = tid & 7;
+            const int sw_pc = ((pc & 1) << 1) ^ (((pc >> 1) & 1) << 2) ^ ((pc >> 2) & 1);
 #pragma unroll
             for (int qq = 0; qq < 8; ++qq)
-                *reinterpret_cast<unsigned*>(sDV2T + sw64_2(8 * pc + qq, rp)) =
+                *reinterpret_cast<unsigned*>(sDV2T + sw64_2k(8 * pc + qq, rp, sw_pc ^ qq)) =
                     static_cast<unsigned>(vy0[qq]) | (static_cast<unsigned>(vy1[qq]) << 16);
         }
         if (u + 1 < VS)
@@ -310,7 +302,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             const u16x8 a = fd2[2 * u + c];
 #pragma unroll
             for (int jt = 0; jt < 4; ++jt) {
-                const u16x8 bf = *reinterpret_cast<const u16x8*>(sVWG + sw64_8(16 * jt + fl, 4 * c + hq));
+                const int kj   = sw_fl ^ ((jt & 1) << 2) ^ (jt >> 1);
+                const u16x8 bf = *reinterpret_cast<const u16x8*>(sVWG + sw64_8k(16 * jt + fl, 4 * c + hq, kj));
                 dA[jt]         = mmac(half_lo(a), half_lo(bf), dA[jt]);
                 dA[jt]         = mmac(half_hi(a), half_hi(bf), dA[jt]);
             }
@@ -322,11 +315,12 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             if (c == 1 || wave < 2) {  // X[t][t'] = 0 for t' < t
-                const u16x8 a = *reinterpret_cast<const u16x8*>(sX + sw64_8(t, 4 * c + hq));
+                const u16x8 a = *reinterpret_cast<const u16x8*>(sX + sw64_8k(t, 4 * c + hq, sw_t));
 #pragma unroll
                 for (int T = 0; T < 4; ++T) {
+                    const int kT = sw_flp ^ ((T & 1) << 2) ^ (T >> 1);
                     const u16x8 bf =
-                        *reinterpret_cast<const u16x8*>(sDV2T + sw64_8(32 * (T >> 1) + flp + 4 * (T & 1), 4 * c + hq));
+                        *reinterpret_cast<const u16x8*>(sDV2T + sw64_8k(32 * (T >> 1) + flp + 4 * (T & 1), 4 * c + hq, kT));
                     dvb[T] = mmac(half_lo(a), half_lo(bf), dvb[T]);
                     dvb[T] = mmac(half_hi(a), half_hi(bf), dvb[T]);
                 }
@@ -365,11 +359,12 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             pt0 = *reinterpret_cast<const u16x8*>(tsrc + static_cast<std::size_t>(32 * j) * K);
             pt1 = *reinterpret_cast<const u16x8*>(tsrc + static_cast<std::size_t>(32 * j + 1) * K);
         };
-        auto write_tiles = [&](int j) {
-            unsigned short* dst = sU + (j & 1) * 2 * kTileEl + mat * kTileEl;
+        const int wtile_off = (8 * pc) * 32 + (((rp >> 2) ^ (pc & 3)) << 3) + ((rp & 3) << 1);
+        auto write_tiles    = [&](int j) {
+            unsigned short* dst_base = sU + (j & 1) * 2 * kTileEl + mat * kTileEl + wtile_off;
 #pragma unroll
             for (int qq = 0; qq < 8; ++qq)
-                *reinterpret_cast<unsigned*>(dst + sw32_2(8 * pc + qq, rp)) =
+                *reinterpret_cast<unsigned*>(dst_base + qq * 32) =
                     static_cast<unsigned>(pt0[qq]) | (static_cast<unsigned>(pt1[qq]) << 16);
         };
         load_tiles(0);
@@ -390,6 +385,9 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 
         // ---- V loop over the h / dh tiles: double-buffered LDS, one barrier per pass, loads two passes ahead ----
         const int dkl = tid >> 2, dpart = tid & 3;
+        const int dgk_off = sw32_8(dkl, dpart);
+        // flp has bit 2 == 0, so ((32*(T>>1)+flp+4*(T&1))>>3)&3 == lo&3 for all T: single base + const imm offset!
+        const int h_base = flp * 32 + ((hq ^ (lo & 3)) << 3);
         write_tiles(0);
         if (NP > 1) load_tiles(1);
         lds_barrier();
@@ -403,17 +401,17 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             const unsigned short* sDhT = sHT + kTileEl;
             // dgk partial: sum_v h dh for channel dkl, 8 values of v
             {
-                const u16x8 hh = *reinterpret_cast<const u16x8*>(sHT + sw32_8(dkl, dpart));
-                const u16x8 dd = *reinterpret_cast<const u16x8*>(sDhT + sw32_8(dkl, dpart));
+                const u16x8 hh = *reinterpret_cast<const u16x8*>(sHT + dgk_off);
+                const u16x8 dd = *reinterpret_cast<const u16x8*>(sDhT + dgk_off);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) dgacc += bf2f(hh[e]) * bf2f(dd[e]);
             }
             const u16x8 a_do = fdo[j], a_vn = fvn[j], a_d2 = fd2[j];
 #pragma unroll
             for (int T = 0; T < 4; ++T) {
-                const int row  = 32 * (T >> 1) + flp + 4 * (T & 1);
-                const u16x8 bh = *reinterpret_cast<const u16x8*>(sHT + sw32_8(row, hq));
-                const u16x8 bd = *reinterpret_cast<const u16x8*>(sDhT + sw32_8(row, hq));
+                const int imm  = (32 * (T >> 1) + 4 * (T & 1)) * 32;
+                const u16x8 bh = *reinterpret_cast<const u16x8*>(sHT + h_base + imm);
+                const u16x8 bd = *reinterpret_cast<const u16x8*>(sDhT + h_base + imm);
                 aq[T]          = mmac(half_lo(a_do), half_lo(bh), aq[T]);
                 aq[T]          = mmac(half_hi(a_do), half_hi(bh), aq[T]);
                 aw[T]          = mmac(half_lo(a_d2), half_lo(bh), aw[T]);
@@ -430,7 +428,6 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             // ---- part 1: gates, dq (final for this stage), dwfn, kgb, partial dg ----
-            // Process in two 4-channel halves (h2 = 0, 1) to keep carry/tot/cs/o_dq live range half as wide (scr = 0).
             const std::size_t offk     = static_cast<std::size_t>(t) * sK + 64 * s + 32 * p + 8 * hq;
             const std::size_t offg     = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
             const std::size_t ptile    = (static_cast<std::size_t>(bb) * NT + n) * HV + hv;
@@ -440,6 +437,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             const G8Reg<BF16_GBW> breg = load_g8<BF16_GBW>(bB, offg);
             float gke[8], dkp[8], dg1_lo[4];
             u16x8 kgb8, dwfn8;
+            u16x4 o_dq_bf[2];
 #pragma unroll
             for (int h2 = 0; h2 < 2; ++h2) {
                 v4f carry = {0.f, 0.f, 0.f, 0.f}, tot = {0.f, 0.f, 0.f, 0.f};
@@ -471,15 +469,23 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
                         dg1_lo[c] = dg1e;
                     else
                         sPark[c * kThreads + tid] = dg1e;
-                    cs[c]            = row_scan(kdke);
+                    cs[c] = row_scan(kdke);
                 }
-                const std::size_t p_off = lane_order ? pidx(h2) : ((row0 * HV + hv) * K + offg + 4 * h2);
-                store_p4<(PMODE >= 1)>(dq, p_off, o_dq);
+                if constexpr (PMODE == 2) {
+                    if (lane_order) {
+                        o_dq_bf[h2] = u16x4{f2bf(o_dq[0]), f2bf(o_dq[1]), f2bf(o_dq[2]), f2bf(o_dq[3])};
+                    } else {
+                        store_p4<true>(dq, (row0 * HV + hv) * K + offg + 4 * h2, o_dq);
+                    }
+                } else {
+                    const std::size_t p_off = lane_order ? pidx(h2) : ((row0 * HV + hv) * K + offg + 4 * h2);
+                    store_p4<(PMODE >= 1)>(dq, p_off, o_dq);
+                }
                 if (lo == 15) *reinterpret_cast<v4f*>(sKd + wave * 64 + 32 * p + 8 * hq + 4 * h2) = cs;
             }
 #pragma unroll
-            for (int e = 0; e < 8; ++e) sDWT[sw64_1(8 * hq + e, t)] = dwfn8[e];
-            *reinterpret_cast<u16x8*>(sKGB + sw64_8(t, 4 * p + hq)) = kgb8;
+            for (int e = 0; e < 8; ++e) sDWT[sw64_1k(8 * hq + e, t, sw_d0 ^ e)] = dwfn8[e];
+            *reinterpret_cast<u16x8*>(sKGB + sw64_8k(t, 4 * p + hq, sw_t)) = kgb8;
             lds_barrier();
 
             // ---- part 2: dkgb = X dwfn (2 tiles) ; dA += dwfn kgb^T ----
@@ -488,11 +494,11 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 if (c == 1 || wave < 2) {
-                    const u16x8 a = *reinterpret_cast<const u16x8*>(sX + sw64_8(t, 4 * c + hq));
+                    const u16x8 a = *reinterpret_cast<const u16x8*>(sX + sw64_8k(t, 4 * c + hq, sw_t));
 #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
-                        const u16x8 bf =
-                            *reinterpret_cast<const u16x8*>(sDWT + sw64_8(flp + 4 * sub, 4 * c + hq));
+                        const u16x8 bf = *reinterpret_cast<const u16x8*>(
+                            sDWT + sw64_8k(flp + 4 * sub, 4 * c + hq, sw_flp ^ (sub << 2)));
                         dkb[sub] = mmac(half_lo(a), half_lo(bf), dkb[sub]);
                         dkb[sub] = mmac(half_hi(a), half_hi(bf), dkb[sub]);
                     }
@@ -500,12 +506,13 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             }
 #pragma unroll
             for (int jt = 0; jt < 4; ++jt) {
-                const u16x8 bf = *reinterpret_cast<const u16x8*>(sKGB + sw64_8(16 * jt + fl, 4 * p + hq));
+                const int kj   = sw_fl ^ ((jt & 1) << 2) ^ (jt >> 1);
+                const u16x8 bf = *reinterpret_cast<const u16x8*>(sKGB + sw64_8k(16 * jt + fl, 4 * p + hq, kj));
                 dA[jt]         = mmac(half_lo(dwfn8), half_lo(bf), dA[jt]);
                 dA[jt]         = mmac(half_hi(dwfn8), half_hi(bf), dA[jt]);
             }
 
-            // ---- part 3: dk, db, dg stores (4 channels at a time to minimize live VGPRs) ----
+            // ---- part 3: dk, db, dg stores (interleaved u16x8 in PMODE=2 lane_order -> 2x fewer VMEM stores) ----
 #pragma unroll
             for (int h2 = 0; h2 < 2; ++h2) {
                 v4f dgt_v = {0.f, 0.f, 0.f, 0.f};
@@ -532,10 +539,27 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
                     o_dg[c]          = dg1e + kg * dkg * bv + dgt_v[c];
                     o_dk[c]          = dkp[e] + dkg * gke[e] * bv;
                 }
-                const std::size_t p_off = lane_order ? pidx(h2) : ((row0 * HV + hv) * K + offg + 4 * h2);
-                store_p4<(PMODE >= 1)>(dk, p_off, o_dk);
-                store_p4<(PMODE >= 1)>(db, p_off, o_db);
-                store_p4<(PMODE >= 2)>(dg, p_off, o_dg);
+                if constexpr (PMODE == 2) {
+                    if (lane_order) {
+                        const std::size_t slot = pidx(h2) >> 2;
+                        reinterpret_cast<u16x8*>(dq)[slot] =
+                            u16x8{o_dq_bf[h2][0], o_dq_bf[h2][1], o_dq_bf[h2][2], o_dq_bf[h2][3], f2bf(o_dk[0]),
+                                  f2bf(o_dk[1]), f2bf(o_dk[2]), f2bf(o_dk[3])};
+                        reinterpret_cast<u16x8*>(db)[slot] =
+                            u16x8{f2bf(o_db[0]), f2bf(o_db[1]), f2bf(o_db[2]), f2bf(o_db[3]), f2bf(o_dg[0]),
+                                  f2bf(o_dg[1]), f2bf(o_dg[2]), f2bf(o_dg[3])};
+                    } else {
+                        const std::size_t p_off = (row0 * HV + hv) * K + offg + 4 * h2;
+                        store_p4<true>(dk, p_off, o_dk);
+                        store_p4<true>(db, p_off, o_db);
+                        store_p4<true>(dg, p_off, o_dg);
+                    }
+                } else {
+                    const std::size_t p_off = lane_order ? pidx(h2) : ((row0 * HV + hv) * K + offg + 4 * h2);
+                    store_p4<(PMODE >= 1)>(dk, p_off, o_dk);
+                    store_p4<(PMODE >= 1)>(db, p_off, o_db);
+                    store_p4<false>(dg, p_off, o_dg);
+                }
             }
             if (p == 0) lds_barrier();
         }
@@ -560,17 +584,18 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 #pragma unroll
         for (int e = 0; e < 4; ++e)
             o[e] = (t > 16 * jt + 4 * hq + e) ? f2bf(dA[jt][e]) : static_cast<unsigned short>(0);
-        *reinterpret_cast<u16x4*>(sDA + sw64_4(t, 4 * jt + hq)) = o;
+        *reinterpret_cast<u16x4*>(sDA + sw64_4k(t, 4 * jt + hq, sw_t)) = o;
     }
     lds_barrier();
     v4s yb[4];
 #pragma unroll
     for (int ti = 0; ti < 4; ++ti) {
-        v4f acc = {0.f, 0.f, 0.f, 0.f};
+        v4f acc      = {0.f, 0.f, 0.f, 0.f};
+        const int ki = sw_fl ^ ((ti & 1) << 2) ^ (ti >> 1);
 #pragma unroll
         for (int ts = 0; ts < 4; ++ts) {
             if (ts <= ti && ts <= wave) {
-                const v4s bf = *reinterpret_cast<const v4s*>(sDA + sw64_4(16 * ti + fl, 4 * ts + hq));
+                const v4s bf = *reinterpret_cast<const v4s*>(sDA + sw64_4k(16 * ti + fl, 4 * ts + hq, ki));
                 acc          = mmac(ak_a[ts], bf, acc);
             }
         }
@@ -579,10 +604,11 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     }
 #pragma unroll
     for (int ti2 = 0; ti2 < 4; ++ti2) {
-        v4f acc = {0.f, 0.f, 0.f, 0.f};
+        v4f acc      = {0.f, 0.f, 0.f, 0.f};
+        const int k2 = sw_lo ^ ((ti2 & 1) << 2) ^ (ti2 >> 1);
 #pragma unroll
         for (int ti = ti2; ti < 4; ++ti) {
-            const v4s a = *reinterpret_cast<const v4s*>(sX + sw64_4(16 * ti2 + lo, 4 * ti + hq));
+            const v4s a = *reinterpret_cast<const v4s*>(sX + sw64_4k(16 * ti2 + lo, 4 * ti + hq, k2));
             acc         = mmac(a, yb[ti], acc);
         }
         v4f o;

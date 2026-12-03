@@ -275,14 +275,21 @@ SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved,
     }
     l.dv_local = take_from(offA, rows * V * 2);
 
-    const std::size_t qkb_esz = (pmode >= 1) ? 2 : 4;
-    const std::size_t dg_esz  = (pmode >= 2) ? 2 : 4;
     std::size_t offD = 0;
     l.dAkk = take_from(offD, rows * kC * 4);
-    l.pdq  = take_from(offD, rows * K * qkb_esz);
-    l.pdk  = take_from(offD, rows * K * qkb_esz);
-    l.pdb  = take_from(offD, rows * K * qkb_esz);
-    l.pdg  = take_from(offD, rows * K * dg_esz);
+    if (pmode == 2) {
+        // Interleaved u16x8 lane-order pairs: pdq holds (dq, dk), pdb holds (db, dg) -> 2x fewer VMEM ops in B3/B4.
+        l.pdq = take_from(offD, rows * K * 4);
+        l.pdk = l.pdq;
+        l.pdb = take_from(offD, rows * K * 4);
+        l.pdg = l.pdb;
+    } else {
+        const std::size_t qkb_esz = (pmode >= 1) ? 2 : 4;
+        l.pdq                     = take_from(offD, rows * K * qkb_esz);
+        l.pdk                     = take_from(offD, rows * K * qkb_esz);
+        l.pdb                     = take_from(offD, rows * K * qkb_esz);
+        l.pdg                     = take_from(offD, rows * K * 4);
+    }
 
     const std::size_t baseBG = offA > offD ? offA : offD;
 
