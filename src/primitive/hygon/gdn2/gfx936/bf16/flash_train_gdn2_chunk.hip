@@ -456,11 +456,30 @@ __global__ __launch_bounds__(kIT) void gdn2_intra_kernel(const uint16_t* __restr
 // Inter-chunk recursion, V-first h.  Differences from the scalar-decay kernel:
 // the gate is already folded into kg (so v_new is not rescaled), and the state
 // decay is a per-channel vector 2^gc_last[kk] applied to the fp32 registers.
+// Uses asm s_barrier (no vmcnt(0) drain), XOR-swizzled LDS (0 bank conflicts,
+// compact <=32 KB at BV=16/32 for 2 CTAs/CU), and direct register u/v_new I/O
+// (no sU staging buffer).
 __device__ __forceinline__ void lds_barrier() {
     asm volatile("" ::: "memory");
     __builtin_amdgcn_s_waitcnt(0xC07F);
-    __builtin_amdgcn_s_barrier();
+    asm volatile("s_barrier" ::: "memory");
     asm volatile("" ::: "memory");
+}
+
+__device__ __forceinline__ int sw64_4(int row, int c4) { return row * 64 + ((c4 ^ (row & 15)) << 2); }
+__device__ __forceinline__ int sw64_1(int row, int col) {
+    return row * 64 + (((col >> 2) ^ (row & 15)) << 2) + (col & 3);
+}
+
+template<int K, int BV>
+__device__ __forceinline__ int swH_8(int row, int c8) {
+    if constexpr (BV >= 32) {
+        const int sw = c8 ^ ((row & 1) << 2) ^ ((row >> 3) & 3);
+        return row * K + (sw << 3);
+    } else {
+        const int sw = c8 ^ ((row & 1) << 2) ^ ((row >> 2) & 3);
+        return row * K + (sw << 3);
+    }
 }
 
 template<int K, int BV, int NW>
@@ -471,37 +490,30 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
                                                                uint16_t* __restrict__ v_new, int S, int HV, int V) {
     constexpr int THREADS = 64 * NW;
     constexpr int KT16 = K / 16, VT16 = BV / 16;
-    constexpr int WG    = NW / 4;
-    constexpr int VPW   = VT16 / WG;
-    constexpr int TPW   = VT16 * KT16 / NW;
-    constexpr int NDT   = KT16 / 4;  // distinct k-tiles per wave: tk = wave + 4 j
-    constexpr int KTSTR = kC + 4;
-    constexpr int HSTR  = K + 8;
-    constexpr int VTSTR = kC + 4;
-    constexpr int USTR  = BV + 8;
-    constexpr int NK8   = kC * K / 8 / THREADS;
-    constexpr int NU8   = kC * BV / 8 / THREADS;
-    constexpr int NH8   = K * BV / 8 / THREADS;
-    static_assert(NW == 4 && KT16 % 4 == 0 && VT16 % WG == 0 && (VT16 * KT16) % NW == 0, "wave split");
-    static_assert(NK8 == 1 || NK8 == 2 || NK8 == 4, "k packing");
-    static_assert((kC * K / 8) % THREADS == 0 && (kC * BV / 8) % THREADS == 0 && (K * BV / 8) % THREADS == 0,
-                  "vector staging must divide evenly");
+    constexpr int TPW    = VT16 * KT16 / NW;
+    constexpr int NDT    = KT16 / 4;  // distinct k-tiles per wave: tk = wave + 4 j
+    constexpr int NK8    = kC * K / 8 / THREADS;
+    constexpr int HITEMS = K * (BV / 8);
+    constexpr int NP_V   = (BV >= 32) ? (BV / 32) : 1;
+    static_assert(NW == 4 && KT16 % 4 == 0 && (VT16 * KT16) % NW == 0, "wave split");
+    static_assert(NK8 == 2 || NK8 == 4, "k packing");
+    static_assert(BV == 16 || BV == 32 || BV == 64, "BV must be 16, 32, or 64");
 
-    __shared__ __align__(16) unsigned short sKT[K * KTSTR];
-    __shared__ __align__(16) unsigned short sHb[BV * HSTR];
-    __shared__ __align__(16) unsigned short sVT[BV * VTSTR];
-    __shared__ __align__(16) unsigned short sU[2 * kC * USTR];
+    // Compact XOR-swizzled LDS: BV=64 -> 41.5 KB, BV=32 -> 29.2 KB (2 CTAs/CU), BV=16 -> 23.0 KB (2 CTAs/CU)
+    __shared__ __align__(16) unsigned short sKT[K * 64];
+    __shared__ __align__(16) unsigned short sHb[BV * K];
+    __shared__ __align__(16) unsigned short sVT[BV * 64];
     __shared__ __align__(16) float sGl[K];
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
-    const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
+    const int lo = lane & 15, hq = lane >> 4;
     const int v0  = blockIdx.x * BV;
     const int bhv = blockIdx.y;
     const int b = bhv / HV, hv = bhv % HV;
-    const int NT = S / kC;
-    const int pl = 4 * (lo & 3) + (lo >> 2);
-    const int tw = (wave % 4) * 16 + lo;
-    const int vg = wave / 4;
+    const int NT  = S / kC;
+    const int pl  = 4 * (lo & 3) + (lo >> 2);
+    const int flp = 8 * (lo & 3) + (lo >> 2);
+    const int tw  = wave * 16 + lo;
 
     v4f hreg[TPW];
 #pragma unroll
@@ -518,134 +530,172 @@ __global__ __launch_bounds__(64 * NW) void gdn2_state_h_kernel(const uint16_t* _
     constexpr int KTG        = kC / NK8;
     const int kt0 = (tid % KTG) * NK8, kk8 = (tid / KTG) * 8;
     const unsigned offK = static_cast<unsigned>(kt0 * rowHVK + kk8);
-    constexpr int UPR   = BV / 8;
-    const int ut = tid / UPR, uv8 = (tid % UPR) * 8;
-    constexpr int UTSTEP = THREADS / UPR;
+    const unsigned offU = static_cast<unsigned>(tw * rowHVV + (BV >= 32 ? 8 * hq : 4 * hq));
 
     u16x8 pa[KT16 / 2];
     u16x8 pk[NK8];
-    u16x8 pu[NU8];
-    float pg      = 0.0f;
-    auto prefetch = [&](int n) {
-        const int t0       = n * kC;
-        const uint16_t* wc = wB + t0 * rowHVK;
+    u16x8 pu8[NP_V];
+    u16x4 pu4;
+    float pg          = 0.0f;
+    auto prefetch_wkg = [&](int n) {
+        const std::size_t t0 = static_cast<std::size_t>(n) * kC;
+        const uint16_t* wc   = wB + t0 * rowHVK;
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j) pa[j] = *reinterpret_cast<const u16x8*>(wc + offW + 32 * j);
         const uint16_t* kc = kB + t0 * rowHVK;
 #pragma unroll
         for (int r = 0; r < NK8; ++r)
             pk[r] = *reinterpret_cast<const u16x8*>(kc + offK + static_cast<unsigned>(r * rowHVK));
-        const uint16_t* uc = uB + t0 * rowHVV;
-#pragma unroll
-        for (int r = 0; r < NU8; ++r)
-            pu[r] = *reinterpret_cast<const u16x8*>(uc + static_cast<unsigned>((ut + r * UTSTEP) * rowHVV) + uv8);
         if (tid < K) pg = glB[static_cast<std::size_t>(n) * HV * K + tid];
     };
-    prefetch(0);
+    auto prefetch_u = [&](int n) {
+        const uint16_t* uc = uB + static_cast<std::size_t>(n) * kC * rowHVV + offU;
+        if constexpr (BV >= 32) {
+#pragma unroll
+            for (int P = 0; P < NP_V; ++P) pu8[P] = *reinterpret_cast<const u16x8*>(uc + 32 * P);
+        } else {
+            pu4 = *reinterpret_cast<const u16x4*>(uc);
+        }
+    };
+    prefetch_wkg(0);
+    prefetch_u(0);
 
     for (int n = 0; n < NT; ++n) {
-        const int t0        = n * kC;
-        unsigned short* sUc = sU + (n & 1) * (kC * USTR);
+        const std::size_t t0 = static_cast<std::size_t>(n) * kC;
 
+        // ---- stage chunk-start h (bf16) into swizzled sHb ----
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {
             const int t = wave + i * NW, tv = t / KT16, tk = t % KT16;
-            *reinterpret_cast<u16x4*>(sHb + (tv * 16 + lo) * HSTR + tk * 16 + 4 * hq) =
+            const int row = tv * 16 + lo;
+            const int c8  = tk * 2 + (hq >> 1);
+            const int sub = (hq & 1) * 4;
+            *reinterpret_cast<u16x4*>(sHb + swH_8<K, BV>(row, c8) + sub) =
                 u16x4{f2bf(hreg[i][0]), f2bf(hreg[i][1]), f2bf(hreg[i][2]), f2bf(hreg[i][3])};
         }
-#pragma unroll
-        for (int r = 0; r < NU8; ++r) *reinterpret_cast<u16x8*>(sUc + (ut + r * UTSTEP) * USTR + uv8) = pu[r];
         if (tid < K) sGl[tid] = pg;
         u16x8 ca[KT16 / 2];
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j) ca[j] = pa[j];
         lds_barrier();
+
+        // ---- transpose kg -> swizzled sKT ----
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            unsigned short* kp = sKT + (kk8 + q) * KTSTR + kt0;
+            unsigned short* kp = sKT + sw64_1(kk8 + q, kt0);
             if constexpr (NK8 == 4) {
                 *reinterpret_cast<u16x4*>(kp) = u16x4{pk[0][q], pk[1][q], pk[2][q], pk[3][q]};
-            } else if constexpr (NK8 == 2) {
+            } else {
                 *reinterpret_cast<unsigned*>(kp) =
                     static_cast<unsigned>(pk[0][q]) | (static_cast<unsigned>(pk[1][q]) << 16);
-            } else {
-#pragma unroll
-                for (int r = 0; r < NK8; ++r) kp[r] = pk[r][q];
             }
         }
-        if (n + 1 < NT) prefetch(n + 1);
-        // per-channel state decay of this lane's k-tiles, read before the second barrier
+        if (n + 1 < NT) prefetch_wkg(n + 1);
+
+        // per-channel state decay of this lane's k-tiles
         v4f dv[NDT];
 #pragma unroll
         for (int j = 0; j < NDT; ++j) {
             const v4f e = *reinterpret_cast<const v4f*>(sGl + (wave + 4 * j) * 16 + 4 * hq);
-            dv[j]       = v4f{exp2f(e[0]), exp2f(e[1]), exp2f(e[2]), exp2f(e[3])};
+            dv[j]       = v4f{__builtin_amdgcn_exp2f(e[0]), __builtin_amdgcn_exp2f(e[1]),
+                              __builtin_amdgcn_exp2f(e[2]), __builtin_amdgcn_exp2f(e[3])};
         }
 
-        // ---- GEMM1: v_new[t][v] = u - sum_kk w[t][kk] h^T[v][kk] ----
+        // ---- GEMM1: v_new[t][v] = u - sum_kk w[t][kk] h^T[v][kk] -> direct store + swizzled sVT ----
         {
+            uint16_t* oc = vnB + t0 * rowHVV + offU;
+            if constexpr (BV >= 32) {
 #pragma unroll
-            for (int j = 0; j < VPW; ++j) {
-                const int tn2            = vg + j * WG;
-                const unsigned short* bp = sHb + (tn2 * 16 + pl) * HSTR + 8 * hq;
-                v4f acc                  = {0.f, 0.f, 0.f, 0.f};
+                for (int P = 0; P < NP_V; ++P) {
+                    const int r0 = 32 * P + flp;
+                    const int r1 = r0 + 4;
+                    v4f acc0 = {0.f, 0.f, 0.f, 0.f}, acc1 = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                    for (int jj = 0; jj < KT16 / 2; ++jj) {
+                        const u16x8 bb0 = *reinterpret_cast<const u16x8*>(sHb + swH_8<K, BV>(r0, 4 * jj + hq));
+                        const u16x8 bb1 = *reinterpret_cast<const u16x8*>(sHb + swH_8<K, BV>(r1, 4 * jj + hq));
+                        const v4s alo   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3));
+                        const v4s ahi   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7));
+                        acc0            = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                            alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 0, 1, 2, 3)), acc0);
+                        acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                            alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 0, 1, 2, 3)), acc1);
+                        acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                            ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 4, 5, 6, 7)), acc0);
+                        acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                            ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 4, 5, 6, 7)), acc1);
+                    }
+                    u16x8 o;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const unsigned short xb                    = f2bf(bf2f(pu8[P][e]) - (e < 4 ? acc0[e] : acc1[e - 4]));
+                        o[e]                                       = xb;
+                        sVT[sw64_1(32 * P + 8 * hq + e, tw)]       = xb;
+                    }
+                    *reinterpret_cast<u16x8*>(oc + 32 * P) = o;
+                }
+            } else {
+                v4f acc0 = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
                 for (int jj = 0; jj < KT16 / 2; ++jj) {
-                    const u16x8 bb = *reinterpret_cast<const u16x8*>(bp + 32 * jj);
-                    acc            = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                    const u16x8 bb = *reinterpret_cast<const u16x8*>(sHb + swH_8<K, BV>(pl, 4 * jj + hq));
+                    acc0           = __builtin_amdgcn_mmac_f32_16x16x16bf16(
                         __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3)),
-                        __builtin_bit_cast(v4s, __builtin_shufflevector(bb, bb, 0, 1, 2, 3)), acc);
-                    acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        __builtin_bit_cast(v4s, __builtin_shufflevector(bb, bb, 0, 1, 2, 3)), acc0);
+                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
                         __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7)),
-                        __builtin_bit_cast(v4s, __builtin_shufflevector(bb, bb, 4, 5, 6, 7)), acc);
+                        __builtin_bit_cast(v4s, __builtin_shufflevector(bb, bb, 4, 5, 6, 7)), acc0);
                 }
-                unsigned short* up = sUc + tw * USTR + tn2 * 16 + 4 * hq;
-                const u16x4 u4     = *reinterpret_cast<const u16x4*>(up);
                 u16x4 o4;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const unsigned short xb                   = f2bf(bf2f(u4[r]) - acc[r]);
-                    o4[r]                                     = xb;
-                    sVT[(tn2 * 16 + 4 * hq + r) * VTSTR + tw] = xb;  // v_new as stored (bf16): the gate lives in kg
+                for (int e = 0; e < 4; ++e) {
+                    const unsigned short xb            = f2bf(bf2f(pu4[e]) - acc0[e]);
+                    o4[e]                              = xb;
+                    sVT[sw64_1(4 * hq + e, tw)]        = xb;
                 }
-                *reinterpret_cast<u16x4*>(up) = o4;
+                *reinterpret_cast<u16x4*>(oc) = o4;
             }
         }
-        // ---- h (chunk-start state), V-first rows out of sHb ----
+        if (n + 1 < NT) prefetch_u(n + 1);
+
+        // ---- h (chunk-start state), V-first rows out of swizzled sHb ----
         {
             uint16_t* hc =
                 h + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
+            if constexpr (HITEMS >= THREADS) {
+                constexpr int NH8 = HITEMS / THREADS;
 #pragma unroll
-            for (int r = 0; r < NH8; ++r) {
-                const int e = tid + r * THREADS, vr = e / (K / 8), c = (e % (K / 8)) * 8;
-                *reinterpret_cast<u16x8*>(hc + vr * K + c) = *reinterpret_cast<const u16x8*>(sHb + vr * HSTR + c);
+                for (int r = 0; r < NH8; ++r) {
+                    const int e = tid + r * THREADS, vr = e / (K / 8), c8 = e % (K / 8);
+                    *reinterpret_cast<u16x8*>(hc + vr * K + c8 * 8) =
+                        *reinterpret_cast<const u16x8*>(sHb + swH_8<K, BV>(vr, c8));
+                }
+            } else {
+                if (tid < HITEMS) {
+                    const int vr = tid / (K / 8), c8 = tid % (K / 8);
+                    *reinterpret_cast<u16x8*>(hc + vr * K + c8 * 8) =
+                        *reinterpret_cast<const u16x8*>(sHb + swH_8<K, BV>(vr, c8));
+                }
             }
         }
 
         lds_barrier();
-
-        {
-            uint16_t* vc = vnB + t0 * rowHVV;
-#pragma unroll
-            for (int r = 0; r < NU8; ++r) {
-                const int t = ut + r * UTSTEP;
-                *reinterpret_cast<u16x8*>(vc + static_cast<unsigned>(t * rowHVV) + uv8) =
-                    *reinterpret_cast<const u16x8*>(sUc + t * USTR + uv8);
-            }
-        }
 
         // ---- GEMM2: h^T[v][kk] = 2^gc_last[kk] h^T + sum_t vT[v][t] kgT[kk][t] ----
         {
 #pragma unroll
             for (int i = 0; i < TPW; ++i) {
                 const int t = wave + i * NW, tv = t / KT16, tk = t % KT16;
-                const unsigned short* ap = sVT + (tv * 16 + lo) * VTSTR + hi4;
-                const unsigned short* bp = sKT + (tk * 16 + pl) * KTSTR + hi4;
-                v4f acc                  = hreg[i] * dv[(i % NDT)];
+                const int ar = tv * 16 + lo;
+                const int br = tk * 16 + pl;
+                v4f acc      = hreg[i] * dv[(i % NDT)];
 #pragma unroll
-                for (int k0 = 0; k0 < kC; k0 += 16)
-                    acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(*reinterpret_cast<const v4s*>(ap + k0),
-                                                                 *reinterpret_cast<const v4s*>(bp + k0), acc);
+                for (int k0 = 0; k0 < kC; k0 += 16) {
+                    const int c4 = (k0 >> 2) + hq;
+                    acc          = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        *reinterpret_cast<const v4s*>(sVT + sw64_4(ar, c4)),
+                        *reinterpret_cast<const v4s*>(sKT + sw64_4(br, c4)), acc);
+                }
                 hreg[i] = acc;
             }
         }
@@ -878,18 +928,33 @@ extern "C" int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* a, voi
 
 extern "C" int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* a, void* stream) {
     if (!a || !a->kg || !a->w || !a->u || !a->gclast || !a->h || !a->v_new) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % 64 || !kv_ok(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % 16 || !kv_ok(a->K, a->V)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
-    const dim3 grid(a->V / 64, a->B * a->HV);
-#define L(KK)                                                                                                      \
-    if (a->K == KK) {                                                                                              \
-        hipLaunchKernelGGL((gdn2_state_h_kernel<KK, 64, 4>), grid, dim3(256), 0, st, a->kg, a->w, a->u, a->gclast, \
-                           a->h, a->v_new, a->S, a->HV, a->V);                                                     \
-        return hipGetLastError() == hipSuccess ? 0 : 5;                                                            \
+    const int bhv  = a->B * a->HV;
+    int bv         = (bhv <= 8) ? 16 : 32;
+    if (const char* env = std::getenv("FTRAIN_GDN2_BV")) {
+        const int forced = std::atoi(env);
+        if ((forced == 16 || forced == 32 || forced == 64) && a->V % forced == 0) bv = forced;
+    }
+    if (a->V % bv != 0) bv = (a->V % 32 == 0) ? 32 : 16;
+    const dim3 grid(a->V / bv, bhv);
+#define L_BV(KK, BBV)                                                                                               \
+    hipLaunchKernelGGL((gdn2_state_h_kernel<KK, BBV, 4>), grid, dim3(256), 0, st, a->kg, a->w, a->u, a->gclast,     \
+                       a->h, a->v_new, a->S, a->HV, a->V)
+#define L(KK)                                                                                                       \
+    if (a->K == KK) {                                                                                               \
+        if (bv == 16)                                                                                               \
+            L_BV(KK, 16);                                                                                           \
+        else if (bv == 32)                                                                                          \
+            L_BV(KK, 32);                                                                                           \
+        else                                                                                                        \
+            L_BV(KK, 64);                                                                                           \
+        return hipGetLastError() == hipSuccess ? 0 : 5;                                                             \
     }
     L(128)
     L(64)
 #undef L
+#undef L_BV
     return 2;
 }
 
