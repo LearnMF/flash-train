@@ -203,7 +203,8 @@ int flash_train_gdn2_bwd_recompute_wu_vnew_bf16(const FlashTrainGDN2BwdRecompute
 // - Minimal saved (201 MB @ 8k/TP1 = FLA default): h_in, aqk_in, akk_inv_in provided -> runs recompute_wu_vnew
 //   instead of R1(intra) + R2(state_h).
 // - Full saved (disable_recompute=True): also provide vn_in, w_in, kg_in, qg_in, gl_in -> skips recompute_wu_vnew.
-size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V, int full_saved);
+size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V, int full_saved,
+                                                           int gbw_bf16, int dg_bf16);
 int flash_train_gdn2_chunk_backward_saved_bf16(
     const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g, const void* b, const void* wg,
     const uint16_t* do_, const float* dht, const uint16_t* h_in, const uint16_t* aqk_in, const uint16_t* akk_inv_in,

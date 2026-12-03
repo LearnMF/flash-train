@@ -255,6 +255,12 @@ int gdn2_partial_mode() {
     return 2;
 }
 
+int gdn2_effective_pmode(int gbw_bf16, int dg_bf16) {
+    // Use BF16 lane-order interleaved partials when gates & dg are BF16 (training hot path);
+    // keep FP32 partials when caller supplies FP32 gates (preserves strict FP32 parity with gdn2_backward).
+    return (gbw_bf16 && dg_bf16) ? gdn2_partial_mode() : 0;
+}
+
 SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved, int pmode) {
     const std::size_t rows = static_cast<std::size_t>(B) * S * HV;
     const std::size_t NT   = S / kC;
@@ -315,9 +321,9 @@ SavedWs layout_saved(int B, int S, int H, int HV, int K, int V, bool full_saved,
 }  // namespace
 
 extern "C" size_t flash_train_gdn2_chunk_backward_saved_workspace_bytes(int B, int S, int H, int HV, int K, int V,
-                                                                        int full_saved) {
+                                                                        int full_saved, int gbw_bf16, int dg_bf16) {
     if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 0;
-    return layout_saved(B, S, H, HV, K, V, full_saved != 0, gdn2_partial_mode()).total;
+    return layout_saved(B, S, H, HV, K, V, full_saved != 0, gdn2_effective_pmode(gbw_bf16, dg_bf16)).total;
 }
 
 extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
@@ -332,7 +338,7 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
         return 1;
     if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 2;
     const bool full_saved = vn_in && w_in && kg_in && qg_in && gl_in;
-    const int pmode       = (gbw_bf16 == dg_bf16) ? gdn2_partial_mode() : 0;
+    const int pmode       = gdn2_effective_pmode(gbw_bf16, dg_bf16);
     const SavedWs l       = layout_saved(B, S, H, HV, K, V, full_saved, pmode);
     if (workspace_bytes < l.total) return 4;
     char* ws = static_cast<char*>(workspace);

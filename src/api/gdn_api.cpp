@@ -199,7 +199,7 @@ extern "C" FTrainStatus ftrainGdn2BackwardSavedWorkspaceBytes(const FTrainGdn2Sa
 #ifdef FTRAIN_HAS_GFX936
     const int full_saved = (args->vn_in && args->w_in && args->kg_in && args->qg_in && args->gl_in) ? 1 : 0;
     const size_t bytes   = flash_train_gdn2_chunk_backward_saved_workspace_bytes(
-        args->B, args->S, args->H, args->HV, args->K, args->V, full_saved);
+        args->B, args->S, args->H, args->HV, args->K, args->V, full_saved, args->gbw_bf16, args->dg_bf16);
     if (bytes == 0) return mapGdn2Rc(2, "GDN2 backward saved shape unsupported");
     *workspace_bytes = static_cast<uint64_t>(bytes);
     return FTRAIN_STATUS_SUCCESS;
