@@ -106,6 +106,9 @@ typedef struct FlashTrainGDN2BwdWyDqkgArgs {
     //     ((((((tile*KS + s)*2 + p)*2 + h2)*4 + t/16)*64 + hq*16 + t%16)*4 + e,   tile = (b*NT + n)*HV + hv, KS = K/64,
     //     s = ch/64, p = (ch%64)/32, hq = (ch%32)/8, h2 = (ch%8)/4, e = ch%4.
     int partial_lane_order;
+    int gbw_bf16;  // 0: g,b,wg are fp32; 1: g,b,wg are bf16
+    const float* q_rstd;  // optional [B,S,H] fp32
+    const float* k_rstd;  // optional [B,S,H] fp32
 } FlashTrainGDN2BwdWyDqkgArgs;
 
 int flash_train_gdn2_bwd_wy_dqkg_bf16(const FlashTrainGDN2BwdWyDqkgArgs* args, void* stream);
@@ -145,6 +148,10 @@ typedef struct FlashTrainGDN2BwdIntraArgs {
     int partials_lane_order;
     float* dq_f32;
     float* dk_f32;
+    int gbw_bf16;  // 0: g,b are fp32; 1: g,b are bf16
+    int dg_bf16;   // 0: dg output is fp32; 1: dg output is bf16
+    const float* q_rstd;  // optional [B,S,H] fp32
+    const float* k_rstd;  // optional [B,S,H] fp32
 } FlashTrainGDN2BwdIntraArgs;
 
 int flash_train_gdn2_bwd_intra_bf16(const FlashTrainGDN2BwdIntraArgs* args, void* stream);
@@ -184,6 +191,8 @@ typedef struct FlashTrainGDN2BwdRecomputeArgs {
     float* gclast;            // [B,S/64,HV,K] fp32 (output)
     int B, S, H, HV, K, V;
     int gbw_bf16;
+    const float* q_rstd;  // optional [B,S,H] fp32
+    const float* k_rstd;  // optional [B,S,H] fp32
 } FlashTrainGDN2BwdRecomputeArgs;
 
 int flash_train_gdn2_bwd_recompute_wu_vnew_bf16(const FlashTrainGDN2BwdRecomputeArgs* args, void* stream);
@@ -197,9 +206,9 @@ int flash_train_gdn2_chunk_backward_saved_bf16(
     const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g, const void* b, const void* wg,
     const uint16_t* do_, const float* dht, const uint16_t* h_in, const uint16_t* aqk_in, const uint16_t* akk_inv_in,
     const uint16_t* vn_in, const uint16_t* w_in, const uint16_t* kg_in, const uint16_t* qg_in, const float* gl_in,
-    uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db, uint16_t* dw, float* dh0, int B, int S, int H,
-    int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16, void* workspace, size_t workspace_bytes,
-    void* stream);
+    const float* q_rstd_in, const float* k_rstd_in, uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db,
+    uint16_t* dw, float* dh0, int B, int S, int H, int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16,
+    void* workspace, size_t workspace_bytes, void* stream);
 
 #ifdef __cplusplus
 }

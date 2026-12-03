@@ -90,9 +90,9 @@ template<int K, int V, bool BF16_GBW>
 __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const void* __restrict__ g, const void* __restrict__ bg, const void* __restrict__ wg,
-    const uint16_t* __restrict__ akk_inv, const uint16_t* __restrict__ hst, uint16_t* __restrict__ w_out,
-    uint16_t* __restrict__ kg_out, uint16_t* __restrict__ qg_out, uint16_t* __restrict__ vn_out,
-    float* __restrict__ gl_out, int S, int H, int HV) {
+    const uint16_t* __restrict__ akk_inv, const uint16_t* __restrict__ hst, const float* __restrict__ q_rstd,
+    const float* __restrict__ k_rstd, uint16_t* __restrict__ w_out, uint16_t* __restrict__ kg_out,
+    uint16_t* __restrict__ qg_out, uint16_t* __restrict__ vn_out, float* __restrict__ gl_out, int S, int H, int HV) {
     constexpr int KS  = K / 64;
     constexpr int VS  = V / 64;
     constexpr int K32 = K / 32;  // 2 (K=64) or 4 (K=128)
@@ -141,6 +141,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
     uint16_t* qgB = qg_out + (row0 * HV + hv) * K;
     uint16_t* vnB = vn_out + (row0 * HV + hv) * V;
     float* glB    = gl_out + blk * K;
+    const float rq = q_rstd ? q_rstd[(row0 + t) * H + hk] : 1.0f;
+    const float rk = k_rstd ? k_rstd[(row0 + t) * H + hk] : 1.0f;
 
     // ---- 1. Coalesced 16B load of akk_inv [64x64] into sT -> register A-fragments afr[0..wave] ----
     {
@@ -217,8 +219,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_recompute_wu_vnew_kernel(
             for (int e = 0; e < 8; ++e) {
                 const float gce = sc[p][e] + carry[e];
                 const float gne = tot[e];
-                const float qf  = bf2f(qr[p][e]);
-                const float kf  = bf2f(kr[p][e]);
+                const float qf  = bf2f(qr[p][e]) * rq;
+                const float kf  = bf2f(kr[p][e]) * rk;
                 const float bv  = e < 4 ? br[p][0][e] : br[p][1][e - 4];
                 const float eg  = ex2(gce);
                 qgv[e]          = f2bf(qf * eg);
@@ -338,10 +340,12 @@ int launch(const FlashTrainGDN2BwdRecomputeArgs& a, hipStream_t st) {
     const dim3 grid(static_cast<unsigned>(static_cast<std::size_t>(a.S / kC) * a.B * a.HV));
     if (a.gbw_bf16) {
         hipLaunchKernelGGL((gdn2_bwd_recompute_wu_vnew_kernel<K, V, true>), grid, dim3(kThreads), 0, st, a.q, a.k,
-                           a.v, a.g, a.b, a.wg, a.akk_inv, a.h, a.w, a.kg, a.qg, a.v_new, a.gclast, a.S, a.H, a.HV);
+                           a.v, a.g, a.b, a.wg, a.akk_inv, a.h, a.q_rstd, a.k_rstd, a.w, a.kg, a.qg, a.v_new, a.gclast,
+                           a.S, a.H, a.HV);
     } else {
         hipLaunchKernelGGL((gdn2_bwd_recompute_wu_vnew_kernel<K, V, false>), grid, dim3(kThreads), 0, st, a.q, a.k,
-                           a.v, a.g, a.b, a.wg, a.akk_inv, a.h, a.w, a.kg, a.qg, a.v_new, a.gclast, a.S, a.H, a.HV);
+                           a.v, a.g, a.b, a.wg, a.akk_inv, a.h, a.q_rstd, a.k_rstd, a.w, a.kg, a.qg, a.v_new, a.gclast,
+                           a.S, a.H, a.HV);
     }
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }

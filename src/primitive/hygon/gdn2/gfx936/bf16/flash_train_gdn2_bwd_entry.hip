@@ -304,13 +304,12 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
     const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g, const void* b, const void* wg,
     const uint16_t* do_, const float* dht, const uint16_t* h_in, const uint16_t* aqk_in, const uint16_t* akk_inv_in,
     const uint16_t* vn_in, const uint16_t* w_in, const uint16_t* kg_in, const uint16_t* qg_in, const float* gl_in,
-    uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db, uint16_t* dw, float* dh0, int B, int S, int H,
-    int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16, void* workspace, size_t workspace_bytes,
-    void* stream) {
+    const float* q_rstd_in, const float* k_rstd_in, uint16_t* dq, uint16_t* dk, uint16_t* dv, void* dg, uint16_t* db,
+    uint16_t* dw, float* dh0, int B, int S, int H, int HV, int K, int V, float scale, int gbw_bf16, int dg_bf16,
+    void* workspace, size_t workspace_bytes, void* stream) {
     if (!q || !k || !v || !g || !b || !wg || !do_ || !h_in || !aqk_in || !akk_inv_in || !dq || !dk || !dv || !dg ||
         !db || !dw || !workspace)
         return 1;
-    if (gbw_bf16 != 0 || dg_bf16 != 0) return 2;  // Step 2 adds native BF16 g/b/w/dg
     if (B <= 0 || !flash_train_gdn2_chunk_backward_shape_supported(S, H, HV, K, V)) return 2;
     const bool full_saved = vn_in && w_in && kg_in && qg_in && gl_in;
     const SavedWs l       = layout_saved(B, S, H, HV, K, V, full_saved);
@@ -348,6 +347,8 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
         ra.K        = K;
         ra.V        = V;
         ra.gbw_bf16 = gbw_bf16;
+        ra.q_rstd   = q_rstd_in;
+        ra.k_rstd   = k_rstd_in;
         rc          = flash_train_gdn2_bwd_recompute_wu_vnew_bf16(&ra, stream);
         if (rc) return rc;
     }
@@ -419,6 +420,9 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
     wa.K                  = K;
     wa.V                  = V;
     wa.scale              = scale;
+    wa.gbw_bf16           = gbw_bf16;
+    wa.q_rstd             = q_rstd_in;
+    wa.k_rstd             = k_rstd_in;
     rc                    = flash_train_gdn2_bwd_wy_dqkg_bf16(&wa, stream);
     if (rc) return rc;
 
@@ -445,8 +449,12 @@ extern "C" int flash_train_gdn2_chunk_backward_saved_bf16(
     ba.dg = static_cast<float*>(dg);
     ba.B  = B;
     ba.S  = S;
-    ba.H  = H;
-    ba.HV = HV;
-    ba.K  = K;
+    ba.H        = H;
+    ba.HV       = HV;
+    ba.K        = K;
+    ba.gbw_bf16 = gbw_bf16;
+    ba.dg_bf16  = dg_bf16;
+    ba.q_rstd   = q_rstd_in;
+    ba.k_rstd   = k_rstd_in;
     return flash_train_gdn2_bwd_intra_bf16(&ba, stream);
 }

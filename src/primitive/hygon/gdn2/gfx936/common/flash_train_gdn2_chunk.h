@@ -33,6 +33,9 @@ typedef struct FlashTrainGDN2IntraArgs {
     // Optional (null = not written, forward unchanged).  Appended at the END of the struct: ctypes callers
     // built against the older layout must add this field.
     uint16_t* akk_inv;  // [B,S,HV,64] bf16  (I+M)^-1 as FLA's Akk: row t, col s<=t, upper triangle 0
+    int gbw_bf16;       // 0: g,b,wg are fp32 (legacy); 1: g,b,wg are bf16 (native, avoids cast + halves traffic)
+    const float* q_rstd;  // optional [B,S,H] fp32 rsqrt(||q||^2 + 1e-6) when use_qk_l2norm_in_kernel=true
+    const float* k_rstd;  // optional [B,S,H] fp32 rsqrt(||k||^2 + 1e-6)
 } FlashTrainGDN2IntraArgs;
 
 typedef struct FlashTrainGDN2StateHArgs {
@@ -73,14 +76,15 @@ int flash_train_gdn2_chunk_forward_bf16(const uint16_t* q, const uint16_t* k, co
 // Forward route with optional caller-owned saved tensors for backward (null = temporary workspace).
 // Typical FLA-equivalent memory budget: provide h_out, aqk_out, akk_inv_out (201 MB @ 8k/TP1).
 // Full no-recompute mode: additionally provide vn_out, w_out, kg_out, qg_out, gclast_out.
-size_t flash_train_gdn2_chunk_forward_save_workspace_bytes(int B, int S, int HV, int K, int V, int save_h,
-                                                           int save_aqk, int save_full);
+size_t flash_train_gdn2_chunk_forward_save_workspace_bytes(int B, int S, int H, int HV, int K, int V, int save_h,
+                                                           int save_aqk, int save_full, int alloc_rstd);
 int flash_train_gdn2_chunk_forward_save_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const void* g,
                                              const void* b, const void* wg, uint16_t* out, uint16_t* h_out,
                                              uint16_t* aqk_out, uint16_t* akk_inv_out, uint16_t* vn_out,
                                              uint16_t* w_out, uint16_t* kg_out, uint16_t* qg_out, float* gclast_out,
-                                             int B, int S, int H, int HV, int K, int V, float scale, int gbw_bf16,
-                                             void* workspace, size_t workspace_bytes, void* stream);
+                                             float* q_rstd_out, float* k_rstd_out, int B, int S, int H, int HV, int K,
+                                             int V, float scale, int gbw_bf16, int l2norm_qk, void* workspace,
+                                             size_t workspace_bytes, void* stream);
 
 #ifdef __cplusplus
 }

@@ -1582,17 +1582,18 @@ void destroyGdnPlan(void* plan) {
 
 namespace {
 FTrainGdn2SavedForwardArgs toC(const Gdn2SavedFwdBridgeArgs& a) {
-    return FTrainGdn2SavedForwardArgs{a.q,         a.k,       a.v,          a.g,          a.b,       a.wg,
-                                      a.out,       a.h_out,   a.aqk_out,    a.akk_inv_out, a.vn_out,  a.w_out,
-                                      a.kg_out,    a.qg_out,  a.gclast_out, a.B,           a.S,       a.H,
-                                      a.HV,        a.K,       a.V,          a.scale,       a.gbw_bf16};
+    return FTrainGdn2SavedForwardArgs{a.q,         a.k,          a.v,          a.g,          a.b,        a.wg,
+                                      a.out,       a.h_out,      a.aqk_out,    a.akk_inv_out, a.vn_out,  a.w_out,
+                                      a.kg_out,    a.qg_out,     a.gclast_out, a.q_rstd_out, a.k_rstd_out,
+                                      a.B,         a.S,          a.H,          a.HV,         a.K,        a.V,
+                                      a.scale,     a.gbw_bf16,   a.l2norm_qk};
 }
 FTrainGdn2SavedBackwardArgs toC(const Gdn2SavedBwdBridgeArgs& a) {
-    return FTrainGdn2SavedBackwardArgs{a.q,          a.k,       a.v,      a.g,      a.b,     a.wg,     a.do_,
-                                       a.dht,        a.h_in,    a.aqk_in, a.akk_inv_in, a.vn_in, a.w_in, a.kg_in,
-                                       a.qg_in,      a.gl_in,   a.dq,     a.dk,     a.dv,    a.dg,     a.db,
-                                       a.dw,         a.dh0,     a.B,      a.S,      a.H,     a.HV,     a.K,
-                                       a.V,          a.scale,   a.gbw_bf16, a.dg_bf16};
+    return FTrainGdn2SavedBackwardArgs{a.q,          a.k,       a.v,      a.g,      a.b,         a.wg,       a.do_,
+                                       a.dht,        a.h_in,    a.aqk_in, a.akk_inv_in, a.vn_in, a.w_in,     a.kg_in,
+                                       a.qg_in,      a.gl_in,   a.q_rstd_in, a.k_rstd_in, a.dq,  a.dk,       a.dv,
+                                       a.dg,         a.db,      a.dw,     a.dh0,    a.B,         a.S,        a.H,
+                                       a.HV,         a.K,       a.V,      a.scale,  a.gbw_bf16,  a.dg_bf16};
 }
 }  // namespace
 

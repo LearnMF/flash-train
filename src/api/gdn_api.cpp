@@ -157,10 +157,11 @@ extern "C" FTrainStatus ftrainGdn2ForwardSavedWorkspaceBytes(const FTrainGdn2Sav
                                                              uint64_t* workspace_bytes) {
     if (!args || !workspace_bytes) return FTRAIN_STATUS_INVALID_ARGUMENT;
 #ifdef FTRAIN_HAS_GFX936
-    const int save_full = (args->vn_out && args->w_out && args->kg_out && args->qg_out && args->gclast_out) ? 1 : 0;
-    const size_t bytes  = flash_train_gdn2_chunk_forward_save_workspace_bytes(
-        args->B, args->S, args->HV, args->K, args->V, args->h_out != nullptr ? 1 : 0,
-        args->aqk_out != nullptr ? 1 : 0, save_full);
+    const int save_full  = (args->vn_out && args->w_out && args->kg_out && args->qg_out && args->gclast_out) ? 1 : 0;
+    const int alloc_rstd = (args->l2norm_qk && !(args->q_rstd_out && args->k_rstd_out)) ? 1 : 0;
+    const size_t bytes   = flash_train_gdn2_chunk_forward_save_workspace_bytes(
+        args->B, args->S, args->H, args->HV, args->K, args->V, args->h_out != nullptr ? 1 : 0,
+        args->aqk_out != nullptr ? 1 : 0, save_full, alloc_rstd);
     if (bytes == 0) return mapGdn2Rc(2, "GDN2 forward saved shape unsupported");
     *workspace_bytes = static_cast<uint64_t>(bytes);
     return FTRAIN_STATUS_SUCCESS;
@@ -179,9 +180,10 @@ extern "C" FTrainStatus ftrainGdn2ForwardSaved(const FTrainGdn2SavedForwardArgs*
         static_cast<uint16_t*>(args->h_out), static_cast<uint16_t*>(args->aqk_out),
         static_cast<uint16_t*>(args->akk_inv_out), static_cast<uint16_t*>(args->vn_out),
         static_cast<uint16_t*>(args->w_out), static_cast<uint16_t*>(args->kg_out),
-        static_cast<uint16_t*>(args->qg_out), static_cast<float*>(args->gclast_out), args->B, args->S, args->H,
-        args->HV, args->K, args->V, args->scale, args->gbw_bf16, workspace, static_cast<size_t>(workspace_bytes),
-        stream);
+        static_cast<uint16_t*>(args->qg_out), static_cast<float*>(args->gclast_out),
+        static_cast<float*>(args->q_rstd_out), static_cast<float*>(args->k_rstd_out), args->B, args->S, args->H,
+        args->HV, args->K, args->V, args->scale, args->gbw_bf16, args->l2norm_qk, workspace,
+        static_cast<size_t>(workspace_bytes), stream);
     return mapGdn2Rc(rc, "GDN2 forward saved failed");
 #else
     (void)workspace;
@@ -217,7 +219,8 @@ extern "C" FTrainStatus ftrainGdn2BackwardSaved(const FTrainGdn2SavedBackwardArg
         static_cast<const uint16_t*>(args->aqk_in), static_cast<const uint16_t*>(args->akk_inv_in),
         static_cast<const uint16_t*>(args->vn_in), static_cast<const uint16_t*>(args->w_in),
         static_cast<const uint16_t*>(args->kg_in), static_cast<const uint16_t*>(args->qg_in),
-        static_cast<const float*>(args->gl_in), static_cast<uint16_t*>(args->dq), static_cast<uint16_t*>(args->dk),
+        static_cast<const float*>(args->gl_in), static_cast<const float*>(args->q_rstd_in),
+        static_cast<const float*>(args->k_rstd_in), static_cast<uint16_t*>(args->dq), static_cast<uint16_t*>(args->dk),
         static_cast<uint16_t*>(args->dv), args->dg, static_cast<uint16_t*>(args->db),
         static_cast<uint16_t*>(args->dw), static_cast<float*>(args->dh0), args->B, args->S, args->H, args->HV, args->K,
         args->V, args->scale, args->gbw_bf16, args->dg_bf16, workspace, static_cast<size_t>(workspace_bytes), stream);

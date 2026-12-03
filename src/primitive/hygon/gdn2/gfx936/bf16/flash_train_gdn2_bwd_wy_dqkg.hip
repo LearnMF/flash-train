@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "../common/flash_train_gdn2_bwd.h"
 #include "../common/gdn2_chunk_mmac.h"
@@ -80,12 +81,43 @@ __device__ __forceinline__ float quad_sum(float x) {
     return x;
 }
 
-template<int K, int V>
+template<bool BF16_GBW>
+struct G8Reg {
+    v4f lo, hi;
+};
+template<>
+struct G8Reg<true> {
+    u16x8 raw;
+};
+
+template<bool BF16_GBW>
+__device__ __forceinline__ G8Reg<BF16_GBW> load_g8(const void* base, std::size_t off) {
+    G8Reg<BF16_GBW> r;
+    if constexpr (BF16_GBW) {
+        r.raw = *reinterpret_cast<const u16x8*>(static_cast<const uint16_t*>(base) + off);
+    } else {
+        const float* p = static_cast<const float*>(base) + off;
+        r.lo           = *reinterpret_cast<const v4f*>(p);
+        r.hi           = *reinterpret_cast<const v4f*>(p + 4);
+    }
+    return r;
+}
+
+template<bool BF16_GBW>
+__device__ __forceinline__ float get_g8(const G8Reg<BF16_GBW>& r, int idx) {
+    if constexpr (BF16_GBW)
+        return bf2f(r.raw[idx]);
+    else
+        return idx < 4 ? r.lo[idx] : r.hi[idx - 4];
+}
+
+template<int K, int V, bool BF16_GBW>
 __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const uint16_t* __restrict__ vn, const uint16_t* __restrict__ dout, const uint16_t* __restrict__ dv2in,
     const uint16_t* __restrict__ hst, const uint16_t* __restrict__ dhst, const uint16_t* __restrict__ akk,
-    const float* __restrict__ g, const float* __restrict__ bg, const float* __restrict__ wg, float* __restrict__ dq,
+    const void* __restrict__ g, const void* __restrict__ bg, const void* __restrict__ wg,
+    const float* __restrict__ q_rstd, const float* __restrict__ k_rstd, float* __restrict__ dq,
     float* __restrict__ dk, float* __restrict__ db, float* __restrict__ dg, uint16_t* __restrict__ dvo,
     uint16_t* __restrict__ dwo, float* __restrict__ dakk, int S, int H, int HV, float scale, int lane_order) {
     constexpr int KS = K / 64, VS = V / 64, NP = V / 32;
@@ -115,10 +147,11 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     const int sK = H * K, sG = HV * K, sV = HV * V, sA = HV * 64;
     const int t = 16 * wave + lo;  // chunk-local row of this lane
 
+    using GPtr            = std::conditional_t<BF16_GBW, const uint16_t*, const float*>;
     const uint16_t* qB    = q + (row0 * H + hk) * K;
     const uint16_t* kB    = k + (row0 * H + hk) * K;
-    const float* gB       = g + (row0 * HV + hv) * K;
-    const float* bB       = bg + (row0 * HV + hv) * K;
+    const void* gB        = static_cast<GPtr>(g) + (row0 * HV + hv) * K;
+    const void* bB        = static_cast<GPtr>(bg) + (row0 * HV + hv) * K;
     float* dqB            = dq + (row0 * HV + hv) * K;
     float* dkB            = dk + (row0 * HV + hv) * K;
     float* dbB            = db + (row0 * HV + hv) * K;
@@ -127,7 +160,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     const uint16_t* vnB   = vn + (row0 * HV + hv) * V;
     const uint16_t* doB   = dout + (row0 * HV + hv) * V;
     const uint16_t* d2B   = dv2in + (row0 * HV + hv) * V;
-    const float* wB       = wg + (row0 * HV + hv) * V;
+    const void* wB        = static_cast<GPtr>(wg) + (row0 * HV + hv) * V;
     uint16_t* dvB         = dvo + (row0 * HV + hv) * V;
     uint16_t* dwB         = dwo + (row0 * HV + hv) * V;
     const uint16_t* akB   = akk + (row0 * HV + hv) * 64;
@@ -135,6 +168,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
     const std::size_t blk = (static_cast<std::size_t>(bb) * NT + n) * HV + hv;
     const uint16_t* hB    = hst + blk * V * K;
     const uint16_t* dhB   = dhst + blk * V * K;
+    const float rq        = q_rstd ? q_rstd[(row0 + t) * H + hk] : 1.0f;
+    const float rk        = k_rstd ? k_rstd[(row0 + t) * H + hk] : 1.0f;
 
     // ---- A fragments of do, v_new, dv2 for the whole block (row t, v = 32 j + 8 hq .. +7) ----
     u16x8 fdo[NP], fvn[NP], fd2[NP];
@@ -147,15 +182,14 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 
     // ---- V side operand loads, one slice ahead: fill set (v, wg, two dv2 rows) and epilogue set (v, wg at row t) ----
     u16x8 vx[2], vy0, vy1, ex[2];
-    v4f vw0[2], vw1[2], ew[2][2];
+    G8Reg<BF16_GBW> vw[2], ew[2];
     auto vload = [&](int u) {
 #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int r = 16 * wave + (lane >> 3) + 8 * it, pc = lane & 7;
             const std::size_t off = static_cast<std::size_t>(r) * sV + 64 * u + 8 * pc;
             vx[it]                = *reinterpret_cast<const u16x8*>(vB + off);
-            vw0[it]               = *reinterpret_cast<const v4f*>(wB + off);
-            vw1[it]               = *reinterpret_cast<const v4f*>(wB + off + 4);
+            vw[it]                = load_g8<BF16_GBW>(wB, off);
         }
         const int rp = tid >> 3, pc = tid & 7;
         vy0 = *reinterpret_cast<const u16x8*>(d2B + static_cast<std::size_t>(2 * rp) * sV + 64 * u + 8 * pc);
@@ -166,18 +200,16 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
         for (int p = 0; p < 2; ++p) {
             const std::size_t off = static_cast<std::size_t>(t) * sV + 64 * u + 32 * p + 8 * hq;
             ex[p]                 = *reinterpret_cast<const u16x8*>(vB + off);
-            ew[p][0]              = *reinterpret_cast<const v4f*>(wB + off);
-            ew[p][1]              = *reinterpret_cast<const v4f*>(wB + off + 4);
+            ew[p]                 = load_g8<BF16_GBW>(wB, off);
         }
     };
     // g of the K slice s_, loaded one stage ahead (slice 0: during the last V iteration)
-    v4f gr[2][2];
+    G8Reg<BF16_GBW> gr[2];
     auto gload = [&](int s_) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const std::size_t off = static_cast<std::size_t>(t) * sG + 64 * s_ + 32 * p + 8 * hq;
-            gr[p][0]              = *reinterpret_cast<const v4f*>(gB + off);
-            gr[p][1]              = *reinterpret_cast<const v4f*>(gB + off + 4);
+            gr[p]                 = load_g8<BF16_GBW>(gB, off);
         }
     };
     vload(0);
@@ -207,10 +239,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             const int r = 16 * wave + (lane >> 3) + 8 * it, pc = lane & 7;
             u16x8 o;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                o[e]     = f2bf(bf2f(vx[it][e]) * vw0[it][e]);
-                o[4 + e] = f2bf(bf2f(vx[it][4 + e]) * vw1[it][e]);
-            }
+            for (int e = 0; e < 8; ++e) o[e] = f2bf(bf2f(vx[it][e]) * get_g8<BF16_GBW>(vw[it], e));
             *reinterpret_cast<u16x8*>(sVWG + r * XS + 8 * pc) = o;
         }
         {
@@ -260,9 +289,9 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             u16x8 od, ow;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                od[e]     = f2bf(dvb[2 * p][e] * ew[p][0][e]);
+                od[e]     = f2bf(dvb[2 * p][e] * get_g8<BF16_GBW>(ew[p], e));
                 ow[e]     = f2bf(dvb[2 * p][e] * bf2f(ex[p][e]));
-                od[4 + e] = f2bf(dvb[2 * p + 1][e] * ew[p][1][e]);
+                od[4 + e] = f2bf(dvb[2 * p + 1][e] * get_g8<BF16_GBW>(ew[p], 4 + e));
                 ow[4 + e] = f2bf(dvb[2 * p + 1][e] * bf2f(ex[p][4 + e]));
             }
             *reinterpret_cast<u16x8*>(dvB + off) = od;
@@ -301,10 +330,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                sc[p][e]     = row_scan(gr[p][0][e] * kLog2e);
-                sc[p][4 + e] = row_scan(gr[p][1][e] * kLog2e);
-            }
+            for (int e = 0; e < 8; ++e) sc[p][e] = row_scan(get_g8<BF16_GBW>(gr[p], e) * kLog2e);
             if (lo == 15) {
                 *reinterpret_cast<v4f*>(sGT + wave * 64 + 32 * p + 8 * hq) =
                     v4f{sc[p][0], sc[p][1], sc[p][2], sc[p][3]};
@@ -386,8 +412,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             const std::size_t offg = static_cast<std::size_t>(t) * sG + 64 * s + 32 * p + 8 * hq;
             const u16x8 kv8        = *reinterpret_cast<const u16x8*>(kB + offk);
             const u16x8 q8         = *reinterpret_cast<const u16x8*>(qB + offk);
-            const v4f b0           = *reinterpret_cast<const v4f*>(bB + offg);
-            const v4f b1           = *reinterpret_cast<const v4f*>(bB + offg + 4);
+            const G8Reg<BF16_GBW> breg = load_g8<BF16_GBW>(bB, offg);
             float gke[8], dkp[8], dg1[8], bvv[8];
             u16x8 kgb8, dwfn8;
             v4f o_dq[2];
@@ -397,15 +422,15 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
                 const int T = 2 * p + (e >> 2), c = e & 3;
                 const float gk  = ex2(gcv[e]);
                 gke[e]          = gk;
-                bvv[e]          = e < 4 ? b0[e] : b1[e - 4];
+                bvv[e]          = get_g8<BF16_GBW>(breg, e);
                 const float dqo = aq[T][c] * gk * scale;
                 o_dq[e >> 2][c] = dqo;
                 dkp[e]          = ak[T][c] * ex2(gnv[e] - gcv[e]);
                 dwfn8[e]        = f2bf(-aw[T][c]);
-                const float kf  = bf2f(kv8[e]);
+                const float kf  = bf2f(kv8[e]) * rk;
                 kgb8[e]         = f2bf(kf * gk * bvv[e]);
                 kdk[e]          = kf * dkp[e];
-                dg1[e]          = bf2f(q8[e]) * dqo - kdk[e];
+                dg1[e]          = (bf2f(q8[e]) * rq) * dqo - kdk[e];
             }
             // lane-order partial layout (see flash_train_gdn2_bwd.h): this store instruction writes 1 KB contiguous
             const std::size_t ptile = (static_cast<std::size_t>(bb) * NT + n) * HV + hv;
@@ -469,7 +494,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
             v4f o_dk[2], o_db[2], o_dg[2];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const float kg      = bf2f(kv8[e]) * gke[e];
+                const float kg      = (bf2f(kv8[e]) * rk) * gke[e];
                 const float dkg     = dkb[e >> 2][e & 3];
                 o_db[e >> 2][e & 3] = dkg * kg;
                 o_dg[e >> 2][e & 3] = dg1[e] + kg * dkg * bvv[e] + dgt[e];
@@ -545,9 +570,17 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_wy_dqkg_kernel(
 template<int K, int V>
 int launch(const FlashTrainGDN2BwdWyDqkgArgs& a, hipStream_t st) {
     const dim3 grid(static_cast<unsigned>((a.S / kC) * a.B * a.HV));
-    hipLaunchKernelGGL((gdn2_bwd_wy_dqkg_kernel<K, V>), grid, dim3(kThreads), 0, st, a.q, a.k, a.v, a.v_new, a.do_,
-                       a.dv2, a.h, a.dh, a.akk_inv, a.g, a.b, a.wg, a.dq, a.dk, a.db, a.dg, a.dv, a.dw, a.dAkk, a.S,
-                       a.H, a.HV, a.scale, a.partial_lane_order);
+    if (a.gbw_bf16) {
+        hipLaunchKernelGGL((gdn2_bwd_wy_dqkg_kernel<K, V, true>), grid, dim3(kThreads), 0, st, a.q, a.k, a.v, a.v_new,
+                           a.do_, a.dv2, a.h, a.dh, a.akk_inv, static_cast<const void*>(a.g),
+                           static_cast<const void*>(a.b), static_cast<const void*>(a.wg), a.q_rstd, a.k_rstd, a.dq,
+                           a.dk, a.db, a.dg, a.dv, a.dw, a.dAkk, a.S, a.H, a.HV, a.scale, a.partial_lane_order);
+    } else {
+        hipLaunchKernelGGL((gdn2_bwd_wy_dqkg_kernel<K, V, false>), grid, dim3(kThreads), 0, st, a.q, a.k, a.v, a.v_new,
+                           a.do_, a.dv2, a.h, a.dh, a.akk_inv, static_cast<const void*>(a.g),
+                           static_cast<const void*>(a.b), static_cast<const void*>(a.wg), a.q_rstd, a.k_rstd, a.dq,
+                           a.dk, a.db, a.dg, a.dv, a.dw, a.dAkk, a.S, a.H, a.HV, a.scale, a.partial_lane_order);
+    }
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }
 

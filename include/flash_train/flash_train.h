@@ -584,9 +584,12 @@ typedef struct FTrainGdn2SavedForwardArgs {
     void* kg_out;
     void* qg_out;
     void* gclast_out;
+    void* q_rstd_out;
+    void* k_rstd_out;
     int B, S, H, HV, K, V;
     float scale;
     int gbw_bf16;
+    int l2norm_qk;
 } FTrainGdn2SavedForwardArgs;
 
 typedef struct FTrainGdn2SavedBackwardArgs {
@@ -606,6 +609,8 @@ typedef struct FTrainGdn2SavedBackwardArgs {
     const void* kg_in;
     const void* qg_in;
     const void* gl_in;
+    const void* q_rstd_in;
+    const void* k_rstd_in;
     void* dq;
     void* dk;
     void* dv;

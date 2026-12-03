@@ -56,17 +56,22 @@ class _Gdn(torch.autograd.Function):
 
 class _Gdn2(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, g, b, w, scale, save_ctx, save_full):
+    def forward(ctx, q, k, v, g, b, w, scale, save_ctx, save_full, l2norm_qk):
         ctx.scale = scale
         ctx.save_full = save_full
-        out, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast = gdn2_forward_saved(
-            q, k, v, g.float().contiguous(), b.float().contiguous(),
-            w.float().contiguous(), scale, save_ctx, save_full,
+        ctx.l2norm_qk = l2norm_qk
+        all_bf16 = g.dtype == b.dtype == w.dtype == torch.bfloat16
+        g_in = g.contiguous() if all_bf16 else g.float().contiguous()
+        b_in = b.contiguous() if all_bf16 else b.float().contiguous()
+        w_in = w.contiguous() if all_bf16 else w.float().contiguous()
+        out, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast, q_rstd, k_rstd = gdn2_forward_saved(
+            q, k, v, g_in, b_in, w_in, scale, save_ctx, save_full, l2norm_qk,
         )
+        rstd_pair = (q_rstd, k_rstd) if (l2norm_qk and (save_ctx or save_full)) else ()
         if save_full:
-            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast)
+            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast, *rstd_pair)
         elif save_ctx:
-            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv)
+            ctx.save_for_backward(q, k, v, g, b, w, h, aqk, akk_inv, *rstd_pair)
         else:
             ctx.save_for_backward(q, k, v, g, b, w)
         ctx.set_materialize_grads(False)
@@ -77,22 +82,32 @@ class _Gdn2(torch.autograd.Function):
         saved = ctx.saved_tensors
         q, k, v, g, b, w = saved[:6]
         dout_c = torch.zeros_like(v) if dout is None else dout.contiguous()
+        all_bf16 = g.dtype == b.dtype == w.dtype == torch.bfloat16
+        g_in = g.contiguous() if all_bf16 else g.float().contiguous()
+        b_in = b.contiguous() if all_bf16 else b.float().contiguous()
+        w_in = w.contiguous() if all_bf16 else w.float().contiguous()
         if len(saved) >= 9:
             h, aqk, akk_inv = saved[6:9]
             if ctx.save_full:
                 v_new, w_wy, kg, qg, gclast = saved[9:14]
+                q_rstd, k_rstd = saved[14:16] if ctx.l2norm_qk else (None, None)
             else:
                 v_new = w_wy = kg = qg = gclast = None
+                q_rstd, k_rstd = saved[9:11] if ctx.l2norm_qk else (None, None)
+            dg_bf16 = g.dtype == torch.bfloat16
             dq, dk, dv, dg, db, dw = gdn2_backward_saved(
-                q, k, v, g.float().contiguous(), b.float().contiguous(), w.float().contiguous(),
-                dout_c, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast, ctx.scale, False,
+                q, k, v, g_in, b_in, w_in,
+                dout_c, h, aqk, akk_inv, v_new, w_wy, kg, qg, gclast, q_rstd, k_rstd, ctx.scale, dg_bf16,
             )
         else:
             dq, dk, dv, dg, db, dw = gdn2_backward(
                 q, k, v, g.float().contiguous(), b.float().contiguous(), w.float().contiguous(),
                 dout_c, ctx.scale,
             )
-        return dq, dk, dv, dg.to(g.dtype), db.to(b.dtype), dw.to(w.dtype), None, None, None
+        dg_out = dg if dg.dtype == g.dtype else dg.to(g.dtype)
+        db_out = db if db.dtype == b.dtype else db.to(b.dtype)
+        dw_out = dw if dw.dtype == w.dtype else dw.to(w.dtype)
+        return dq, dk, dv, dg_out, db_out, dw_out, None, None, None, None
 
 
 @torch.compiler.disable
@@ -131,7 +146,6 @@ def chunk_gdn2(
 ):
     _unsupported(
         initial_state=initial_state, output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel, cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu, safe_gate=safe_gate,
         lower_bound=lower_bound,
@@ -146,4 +160,7 @@ def chunk_gdn2(
     )
     if need_grad and not _backward_shape(q, v):
         raise ValueError("FlashTrain GDN2 backward requires bf16, S>=512, S%64=0, K/V in {64,128}")
-    return _Gdn2.apply(q, k, v, g, b, w, scale, need_grad, bool(disable_recompute) and need_grad)
+    return _Gdn2.apply(
+        q, k, v, g, b, w, scale, need_grad, bool(disable_recompute) and need_grad,
+        bool(use_qk_l2norm_in_kernel),
+    )
