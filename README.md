@@ -1,5 +1,7 @@
 # Flash Train
 
+> **KDA 独立交付分支（`release/kda-dtk2610-torch213`）**：面向 `DTK 26.10 + PyTorch 2.13.0 + Python 3.12`，提供单包同时支持 **`gfx936` + `gfx938`** 的 KDA 预编译 wheel（支持定长与 packed 变长 Chunkwise CP）。安装、快速冒烟、Megatron 接入与自测数据请直接查看 **[KDA_WHEEL_USAGE.md](KDA_WHEEL_USAGE.md)**，完整手册见 [docs/usage.md](docs/usage.md)。
+
 [![CI (HCU)](https://github.com/HYGON-AI/flash-train/actions/workflows/ci.yml/badge.svg)](https://github.com/HYGON-AI/flash-train/actions/workflows/ci.yml)
 
 Flash Train（`flash-train`）是 HCU 上的新算子首发库：新 SOTA 模型带来的新算子，这里最先有高性能开源实现、参考实现与持续性能优化。
