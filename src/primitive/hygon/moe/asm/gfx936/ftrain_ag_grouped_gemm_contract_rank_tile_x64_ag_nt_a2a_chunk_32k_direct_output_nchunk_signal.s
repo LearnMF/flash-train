@@ -2241,6 +2241,165 @@ s_or_b64 exec, exec, s[54:55]
 .endif
 .endm
 
+.macro GLOBAL_ROWMAP_D_ROW_BASE_FP32 rowToken:req, rowOffset:req
+s_mov_b32 s56, \rowOffset
+_v_add_co_u32 v133, vcc, v129, s56
+v_cmp_lt_u32 s[60:61], v133, s[sgprSizeJ]
+v_mov_b32 v252, v[\rowToken]
+v_cmp_gt_i32 vcc, v252, -1
+s_and_b64 s[60:61], s[60:61], vcc
+v_mul_lo_u32 v134, s[sgprStrideD1J], v252
+v_mul_hi_u32 v135, s[sgprStrideD1J], v252
+v_lshlrev_b64 v[134:135], 2, v[134:135]
+v_mov_b32 v253, s[sgprSrdD+0]
+v_mov_b32 v254, s[sgprSrdD+1]
+_v_add_co_u32 v134, vcc, v134, v253
+_v_addc_co_u32 v135, vcc, v135, v254, vcc
+.endm
+
+.macro DIRECT_ROWMAP_D_STORE_FP32 valuIndex:req, nOffset:req
+.if !ENK_N128_K64_DIRECT || (\nOffset < ENK_PHYSICAL_N)
+.if \nOffset == 0
+v_mov_b32 v132, v128
+.elseif \nOffset == 16
+_v_add_co_u32 v132, vcc, v128, 16
+.elseif \nOffset == 64
+_v_add_co_u32 v132, vcc, v128, 64
+.elseif \nOffset == 80
+_v_add_co_u32 v132, vcc, v128, s66
+.elseif \nOffset == 128
+_v_add_co_u32 v132, vcc, v128, s67
+.elseif \nOffset == 144
+_v_add_co_u32 v132, vcc, v128, s68
+.elseif \nOffset == 192
+_v_add_co_u32 v132, vcc, v128, s69
+.elseif \nOffset == 208
+_v_add_co_u32 v132, vcc, v128, s70
+.endif
+v_cmp_lt_u32 s[62:63], v132, s[sgprSizeI]
+s_and_b64 s[62:63], s[60:61], s[62:63]
+v_lshlrev_b32 v252, 2, v132
+_v_add_co_u32 v252, vcc, v134, v252
+_v_addc_co_u32 v253, vcc, v135, 0, vcc
+s_and_saveexec_b64 s[54:55], s[62:63]
+global_store_dword v[252:253], v[vgprValuC+\valuIndex], off
+s_or_b64 exec, exec, s[54:55]
+.endif
+.endm
+
+.macro SPLITK2_PASS0_ROW rowToken:req, rowOffset:req, baseValu:req
+GLOBAL_ROWMAP_D_ROW_BASE_FP32 \rowToken, \rowOffset
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 0), 0
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 4), 16
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 8), 64
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 12), 80
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 16), 128
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 20), 144
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 24), 192
+DIRECT_ROWMAP_D_STORE_FP32 (\baseValu + 28), 208
+.endm
+
+.macro SPLITK2_LOAD_FP32_COL dstVgpr:req, nOffset:req
+.if !ENK_N128_K64_DIRECT || (\nOffset < ENK_PHYSICAL_N)
+.if \nOffset == 0
+v_mov_b32 v132, v128
+.elseif \nOffset == 16
+_v_add_co_u32 v132, vcc, v128, 16
+.elseif \nOffset == 64
+_v_add_co_u32 v132, vcc, v128, 64
+.elseif \nOffset == 80
+_v_add_co_u32 v132, vcc, v128, s66
+.elseif \nOffset == 128
+_v_add_co_u32 v132, vcc, v128, s67
+.elseif \nOffset == 144
+_v_add_co_u32 v132, vcc, v128, s68
+.elseif \nOffset == 192
+_v_add_co_u32 v132, vcc, v128, s69
+.elseif \nOffset == 208
+_v_add_co_u32 v132, vcc, v128, s70
+.endif
+v_cmp_lt_u32 s[62:63], v132, s[sgprSizeI]
+s_and_b64 s[62:63], s[60:61], s[62:63]
+v_lshlrev_b32 v252, 2, v132
+_v_add_co_u32 v252, vcc, v136, v252
+_v_addc_co_u32 v253, vcc, v137, 0, vcc
+s_and_saveexec_b64 s[54:55], s[62:63]
+global_load_dword v[\dstVgpr], v[252:253], off
+s_or_b64 exec, exec, s[54:55]
+.endif
+.endm
+
+.macro SPLITK2_ADD_STORE_BF16_COL valuIndex:req, loadVgpr:req, nOffset:req
+.if !ENK_N128_K64_DIRECT || (\nOffset < ENK_PHYSICAL_N)
+.if \nOffset == 0
+v_mov_b32 v132, v128
+.elseif \nOffset == 16
+_v_add_co_u32 v132, vcc, v128, 16
+.elseif \nOffset == 64
+_v_add_co_u32 v132, vcc, v128, 64
+.elseif \nOffset == 80
+_v_add_co_u32 v132, vcc, v128, s66
+.elseif \nOffset == 128
+_v_add_co_u32 v132, vcc, v128, s67
+.elseif \nOffset == 144
+_v_add_co_u32 v132, vcc, v128, s68
+.elseif \nOffset == 192
+_v_add_co_u32 v132, vcc, v128, s69
+.elseif \nOffset == 208
+_v_add_co_u32 v132, vcc, v128, s70
+.endif
+v_cmp_lt_u32 s[62:63], v132, s[sgprSizeI]
+s_and_b64 s[62:63], s[60:61], s[62:63]
+v_add_f32 v[vgprValuC+\valuIndex], v[vgprValuC+\valuIndex], v[\loadVgpr]
+v_lshlrev_b32 v252, 1, v132
+_v_add_co_u32 v252, vcc, v134, v252
+_v_addc_co_u32 v253, vcc, v154, 0, vcc
+FP32_TO_BF16 vgprValuC+\valuIndex
+s_and_saveexec_b64 s[54:55], s[62:63]
+global_store_short v[252:253], v[vgprValuC+\valuIndex], off
+s_or_b64 exec, exec, s[54:55]
+.endif
+.endm
+
+.macro SPLITK2_PASS1_ROW rowToken:req, rowOffset:req, baseValu:req
+s_mov_b32 s56, \rowOffset
+_v_add_co_u32 v133, vcc, v129, s56
+v_cmp_lt_u32 s[60:61], v133, s[sgprSizeJ]
+v_mov_b32 v252, v[\rowToken]
+v_cmp_gt_i32 vcc, v252, -1
+s_and_b64 s[60:61], s[60:61], vcc
+v_mul_lo_u32 v134, s[sgprStrideD1J], v252
+v_mul_hi_u32 v135, s[sgprStrideD1J], v252
+v_lshlrev_b64 v[136:137], 2, v[134:135]
+v_lshlrev_b64 v[134:135], 1, v[134:135]
+v_mov_b32 v154, v135
+v_mov_b32 v253, s[sgprSrdD+0]
+v_mov_b32 v254, s[sgprSrdD+1]
+_v_add_co_u32 v134, vcc, v134, v253
+_v_addc_co_u32 v154, vcc, v154, v254, vcc
+v_mov_b32 v253, s72
+v_mov_b32 v254, s73
+_v_add_co_u32 v136, vcc, v136, v253
+_v_addc_co_u32 v137, vcc, v137, v254, vcc
+SPLITK2_LOAD_FP32_COL 196, 0
+SPLITK2_LOAD_FP32_COL 197, 16
+SPLITK2_LOAD_FP32_COL 198, 64
+SPLITK2_LOAD_FP32_COL 199, 80
+SPLITK2_LOAD_FP32_COL 200, 128
+SPLITK2_LOAD_FP32_COL 201, 144
+SPLITK2_LOAD_FP32_COL 202, 192
+SPLITK2_LOAD_FP32_COL 203, 208
+s_waitcnt vmcnt(0)
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 0), 196, 0
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 4), 197, 16
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 8), 198, 64
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 12), 199, 80
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 16), 200, 128
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 20), 201, 144
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 24), 202, 192
+SPLITK2_ADD_STORE_BF16_COL (\baseValu + 28), 203, 208
+.endm
+
 /* 32-bit buffer-store sibling used only when ABI reserved bit 1 proves the
  * complete row-mapped output range fits the SRD offset field.  Keeping this
  * as a separate epilogue avoids a uniform branch before every BF16 store. */
@@ -2741,18 +2900,27 @@ s_mov_b32 s63, 0
 s_sub_u32 s70, s84, s88
 s_nop 0
 .L_v12_claim_scan:
+s_mul_i32 s66, s97, s85
+s_add_u32 s66, s66, s94
+v_lshlrev_b32 v2, 2, s66
+global_load_dword v0, v2, s[86:87] glc
+s_waitcnt vmcnt(0)
+v_readfirstlane_b32 s66, v0
+s_cmp_lg_u32 s66, 0
+s_cbranch_scc1 .L_v12_claim_advance
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc1 .L_v12_try_claim
 s_mul_i32 s66, s[sgprSizeK], 5
 s_add_u32 s66, s66, s97
 s_lshl_b32 s66, s66, 2
 v_mov_b32 v0, s66
-global_load_dword v3, v0, s[sgprAddressC:sgprAddressC+1] glc
+global_load_dword v3, v0, s[sgprAddressC:sgprAddressC+1]
 s_mul_i32 s66, s[sgprSizeK], 6
 s_add_u32 s66, s66, s97
 s_lshl_b32 s66, s66, 2
 v_mov_b32 v0, s66
-global_load_dword v4, v0, s[sgprAddressC:sgprAddressC+1] glc
+global_load_dword v4, v0, s[sgprAddressC:sgprAddressC+1]
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s80, v3
 v_readfirstlane_b32 s82, v4
 .L_chunk_ready_loop:
@@ -2774,7 +2942,6 @@ s_add_u32 s66, s66, 256
 v_mov_b32 v0, s66
 global_load_dword v6, v0, s[sgprBarrierPtrLow:sgprBarrierPtrHigh] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s66, v6
 s_cmp_lt_i32 s66, s95
 s_cbranch_scc1 .L_ready_gate_record
@@ -2783,9 +2950,6 @@ s_branch .L_chunk_ready_loop
 .L_v12_try_claim:
 v_mov_b32 v0, 1                                   // atomic new value
 v_mov_b32 v1, 0                                   // atomic compare value
-s_mul_i32 s66, s97, s85                           // problem_id * n_tiles
-s_add_u32 s66, s66, s94                           // + fixed tile_id
-v_lshlrev_b32 v2, 2, s66                          // byte offset in claims
 global_atomic_cmpswap v0, v2, v[0:1], s[86:87] glc
 s_waitcnt vmcnt(0)
 v_readfirstlane_b32 s66, v0
@@ -2811,7 +2975,7 @@ s_add_u32 s96, s96, 1
 s_and_b32 s66, s96, 63
 s_cmp_eq_u32 s66, 0
 s_cbranch_scc0 .L_ready_gate_step
-s_sleep 1
+s_sleep 16
 .L_ready_gate_step:
 s_sub_u32 s70, s70, 1
 s_cmp_eq_u32 s70, 0
@@ -2838,14 +3002,13 @@ s_add_u32 s66, s66, 256
 v_mov_b32 v0, s66
 global_load_dword v6, v0, s[sgprBarrierPtrLow:sgprBarrierPtrHigh] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s66, v6
 s_cmp_ge_i32 s66, s95
 s_cbranch_scc1 .L_ready_gate_reset
 s_or_b32 s66, s71, s72
 s_cmp_eq_u32 s66, 0
 s_cbranch_scc0 .L_ready_gate_poll
-s_sleep 1
+s_sleep 16
 s_branch .L_ready_gate_wait
 .L_ready_gate_reset:
 s_mov_b32 s62, 0
@@ -2861,6 +3024,7 @@ ds_write_b32 v0, v1
 .L_v12_claim_broadcast:
 s_or_b64 exec, exec, s[98:99]
 s_waitcnt lgkmcnt(0)
+buffer_wbinvl1_vol
 s_barrier
 v_mov_b32 v0, 0
 ds_read_b32 v1, v0
@@ -2926,10 +3090,14 @@ s_lshl_b32 s65, s[sgprWorkGroup0], 8
 
 .L_moe_after_wait:
 
-/* D offset: final output N tile base = tile_n_base * sizeof(bf16). */
+/* D offset: Pass 0 (s77 bit 9) is FP32 (<<2); BF16 otherwise (<<1). */
 s_mov_b32 s66, s64
 s_mov_b32 s67, 0
 s_lshl_b64 s[66:67], s[66:67], 1
+s_bitcmp1_b32 s77, 9
+s_cbranch_scc0 .L_d_off_bf16
+s_lshl_b64 s[66:67], s[66:67], 1
+.L_d_off_bf16:
 s_add_u32 s[sgprAddressD+0], s[sgprAddressD+0], s66
 s_addc_u32 s[sgprAddressD+1], s[sgprAddressD+1], s67
 
@@ -2944,9 +3112,24 @@ s_mul_i32 s66, s62, s[sgprStrideD1J]
 s_add_u32 s66, s66, s64
 s_mul_hi_u32 s67, s66, s[sgprSizeL]
 s_mul_i32 s66, s66, s[sgprSizeL]
+s_bitcmp1_b32 s77, 11
+s_cbranch_scc1 .L_a_off_shift1
+s_bitcmp1_b32 s77, 9
+s_cbranch_scc1 .L_a_off_splitk2
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc1 .L_a_off_splitk2
+.L_a_off_shift1:
 s_lshl_b64 s[66:67], s[66:67], 1
+.L_a_off_splitk2:
 s_add_u32 s[sgprAddressA+0], s[sgprAddressA+0], s66
 s_addc_u32 s[sgprAddressA+1], s[sgprAddressA+1], s67
+s_bitcmp1_b32 s77, 11
+s_cbranch_scc1 .L_b_off_pass0
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc0 .L_b_off_pass0
+s_add_u32 s[sgprAddressB+0], s[sgprAddressB+0], s[sgprSizeL]
+s_addc_u32 s[sgprAddressB+1], s[sgprAddressB+1], 0
+.L_b_off_pass0:
 
 /* B stays at full_input. GLOBAL_STRUCT_OFFSET_B adds token*k_dim+k
  * after mapping routed local rows through sorted_gather_index. */
@@ -2985,7 +3168,7 @@ s_cbranch_scc1 .L_nk_original_body
 s_and_b32 s64, s[sgprSizeL], 63
 s_cmp_lg_u32 s64, 0
 s_cbranch_scc1 .L_nk_original_body
-s_cmp_le_u32 s[sgprSizeL], 16384
+s_cmp_lt_u32 s[sgprSizeL], 8192
 s_cbranch_scc1 .L_nk_original_body
 
 v_mov_b32 v246, v[vgprSerial]
@@ -3045,13 +3228,23 @@ s_lshl_b32 s60, s73, 10
 s_and_b32 s64, s73, 3
 s_lshl_b32 s64, s64, 17
 s_or_b32 s60, s60, s64
-v_and_b32 v0, 15, v246
+v_and_b32 v0, 63, v246
+v_lshrrev_b32 v0, 2, v0
 v_lshrrev_b32 v1, 6, v246
 v_lshlrev_b32 v1, 5, v1
 v_add_u32 v0, v0, v1
-v_and_b32 v1, 48, v246
-v_lshrrev_b32 v1, 4, v1
+v_and_b32 v1, 3, v246
+v_and_b32 v2, 32, v246
+v_lshrrev_b32 v2, 4, v2
+v_xor_b32 v1, v1, v2
 v_lshlrev_b32 v1, 4, v1
+v_and_b32 v2, 15, v246
+v_lshlrev_b32 v241, 4, v2
+v_and_b32 v2, 48, v246
+v_lshrrev_b32 v2, 2, v2
+v_and_b32 v3, 8, v246
+v_xor_b32 v2, v2, v3
+v_or_b32 v241, v241, v2
 s_load_dwordx2 s[68:69], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x10
 s_waitcnt lgkmcnt(0)
 v_add_u32 v2, 0, v0
@@ -3098,6 +3291,15 @@ s_mov_b64 s[20:21], s[sgprAddressC:sgprAddressC+1]
 s_mov_b32 s22, 0xfffffffe
 s_mov_b32 s23, 0x20000
 s_lshr_b32 s5, s[sgprSizeL], 6
+s_bitcmp1_b32 s77, 11
+s_cbranch_scc1 .L_comp_s5_full
+s_bitcmp1_b32 s77, 9
+s_cbranch_scc1 .L_comp_s5_half
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc0 .L_comp_s5_full
+.L_comp_s5_half:
+s_lshr_b32 s5, s5, 1
+.L_comp_s5_full:
 v_mov_b32 v0, 0
 v_mov_b32 v1, 0
 v_mov_b32 v2, 0
@@ -3256,6 +3458,23 @@ v_add_co_u32 v234, vcc, 128, v234
 v_addc_co_u32 v235, vcc, 0, v235, vcc
 .L_nk_register_initial_ready:
 s_waitcnt vmcnt(0)
+ds_bpermute_b32 v192, v241, v192
+ds_bpermute_b32 v193, v241, v193
+ds_bpermute_b32 v194, v241, v194
+ds_bpermute_b32 v195, v241, v195
+ds_bpermute_b32 v196, v241, v196
+ds_bpermute_b32 v197, v241, v197
+ds_bpermute_b32 v198, v241, v198
+ds_bpermute_b32 v199, v241, v199
+ds_bpermute_b32 v200, v241, v200
+ds_bpermute_b32 v201, v241, v201
+ds_bpermute_b32 v202, v241, v202
+ds_bpermute_b32 v203, v241, v203
+ds_bpermute_b32 v204, v241, v204
+ds_bpermute_b32 v205, v241, v205
+ds_bpermute_b32 v206, v241, v206
+ds_bpermute_b32 v207, v241, v207
+s_waitcnt lgkmcnt(0)
 s_barrier
 .L_nk_register_loop:
 ds_read_b128 v[128:131], v254 offset:0
@@ -3434,6 +3653,23 @@ s_sub_u32 s5, s5, 1
 s_cmp_eq_u32 s5, 0
 s_cbranch_scc1 .L_nk_register_done
 s_waitcnt vmcnt(0)
+ds_bpermute_b32 v208, v241, v208
+ds_bpermute_b32 v209, v241, v209
+ds_bpermute_b32 v210, v241, v210
+ds_bpermute_b32 v211, v241, v211
+ds_bpermute_b32 v212, v241, v212
+ds_bpermute_b32 v213, v241, v213
+ds_bpermute_b32 v214, v241, v214
+ds_bpermute_b32 v215, v241, v215
+ds_bpermute_b32 v216, v241, v216
+ds_bpermute_b32 v217, v241, v217
+ds_bpermute_b32 v218, v241, v218
+ds_bpermute_b32 v219, v241, v219
+ds_bpermute_b32 v220, v241, v220
+ds_bpermute_b32 v221, v241, v221
+ds_bpermute_b32 v222, v241, v222
+ds_bpermute_b32 v223, v241, v223
+s_waitcnt lgkmcnt(0)
 s_barrier
 s_cmp_le_u32 s5, 1
 s_cbranch_scc1 .L_nk_register_skip_0
@@ -3622,6 +3858,23 @@ s_sub_u32 s5, s5, 1
 s_cmp_eq_u32 s5, 0
 s_cbranch_scc1 .L_nk_register_done
 s_waitcnt vmcnt(0)
+ds_bpermute_b32 v192, v241, v192
+ds_bpermute_b32 v193, v241, v193
+ds_bpermute_b32 v194, v241, v194
+ds_bpermute_b32 v195, v241, v195
+ds_bpermute_b32 v196, v241, v196
+ds_bpermute_b32 v197, v241, v197
+ds_bpermute_b32 v198, v241, v198
+ds_bpermute_b32 v199, v241, v199
+ds_bpermute_b32 v200, v241, v200
+ds_bpermute_b32 v201, v241, v201
+ds_bpermute_b32 v202, v241, v202
+ds_bpermute_b32 v203, v241, v203
+ds_bpermute_b32 v204, v241, v204
+ds_bpermute_b32 v205, v241, v205
+ds_bpermute_b32 v206, v241, v206
+ds_bpermute_b32 v207, v241, v207
+s_waitcnt lgkmcnt(0)
 s_barrier
 s_cmp_le_u32 s5, 1
 s_cbranch_scc1 .L_nk_register_skip_1
@@ -3903,7 +4156,7 @@ v_add_u32 v[vgprSerial], s64, v[vgprSerial]
 v_mov_b32 v202, s7
 s_branch end_store
 .L_loaderwave_dispatch:
-s_cmp_le_u32 s[sgprSizeL], 16384
+s_cmp_lt_u32 s[sgprSizeL], 8192
 s_cbranch_scc1 .L_loaderwave_fallback_exit
 s_and_b32 s64, s[sgprSizeL], 63
 s_cmp_lg_u32 s64, 0
@@ -3918,11 +4171,21 @@ v_lshrrev_b32 v4, 6, v246
 v_sub_u32 v4, v4, 8
 v_readfirstlane_b32 s73, v4
 s_mov_b64 s[8:9], s[sgprAddressA:sgprAddressA+1]
-s_mul_i32 s10, s[sgprSizeI], s[sgprSizeL]
+s_mov_b32 s65, s[sgprSizeL]
+s_bitcmp1_b32 s77, 11
+s_cbranch_scc1 .L_lw_k_full
+s_bitcmp1_b32 s77, 9
+s_cbranch_scc1 .L_lw_k_half
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc0 .L_lw_k_full
+.L_lw_k_half:
+s_lshr_b32 s65, s65, 1
+.L_lw_k_full:
+s_mul_i32 s10, s[sgprSizeI], s65
 s_lshl_b32 s10, s10, 1
 s_mov_b32 s11, 0x20000
 s_or_b32 s9, s9, 0x60000000
-s_lshr_b32 s5, s[sgprSizeL], 6
+s_lshr_b32 s5, s65, 6
 s_mov_b32 s6, 0
 v_add_u32 v4, 0, s73
 v_and_b32 v2, 3, v4
@@ -3934,10 +4197,10 @@ v_lshlrev_b32 v3, 5, v3
 v_add_u32 v1, v1, v3
 v_and_b32 v2, 7, v0
 v_lshlrev_b32 v2, 3, v2
-v_mul_lo_u32 v224, s[sgprSizeL], v1
+v_mul_lo_u32 v224, s65, v1
 v_add_u32 v224, v224, v2
 v_lshlrev_b32 v224, 1, v224
-s_lshl_b32 s64, s[sgprSizeL], 7
+s_lshl_b32 s64, s65, 7
 v_add_u32 v225, s64, v224
 v_add_u32 v226, s64, v225
 v_add_u32 v227, s64, v226
@@ -3960,10 +4223,10 @@ v_lshlrev_b32 v3, 5, v3
 v_add_u32 v1, v1, v3
 v_and_b32 v2, 7, v0
 v_lshlrev_b32 v2, 3, v2
-v_mul_lo_u32 v228, s[sgprSizeL], v1
+v_mul_lo_u32 v228, s65, v1
 v_add_u32 v228, v228, v2
 v_lshlrev_b32 v228, 1, v228
-s_lshl_b32 s64, s[sgprSizeL], 7
+s_lshl_b32 s64, s65, 7
 v_add_u32 v229, s64, v228
 v_add_u32 v230, s64, v229
 v_add_u32 v231, s64, v230
@@ -3986,10 +4249,10 @@ v_lshlrev_b32 v3, 5, v3
 v_add_u32 v1, v1, v3
 v_and_b32 v2, 7, v0
 v_lshlrev_b32 v2, 3, v2
-v_mul_lo_u32 v232, s[sgprSizeL], v1
+v_mul_lo_u32 v232, s65, v1
 v_add_u32 v232, v232, v2
 v_lshlrev_b32 v232, 1, v232
-s_lshl_b32 s64, s[sgprSizeL], 7
+s_lshl_b32 s64, s65, 7
 v_add_u32 v233, s64, v232
 v_add_u32 v234, s64, v233
 v_add_u32 v235, s64, v234
@@ -4012,10 +4275,10 @@ v_lshlrev_b32 v3, 5, v3
 v_add_u32 v1, v1, v3
 v_and_b32 v2, 7, v0
 v_lshlrev_b32 v2, 3, v2
-v_mul_lo_u32 v236, s[sgprSizeL], v1
+v_mul_lo_u32 v236, s65, v1
 v_add_u32 v236, v236, v2
 v_lshlrev_b32 v236, 1, v236
-s_lshl_b32 s64, s[sgprSizeL], 7
+s_lshl_b32 s64, s65, 7
 v_add_u32 v237, s64, v236
 v_add_u32 v238, s64, v237
 v_add_u32 v239, s64, v238
@@ -4185,6 +4448,7 @@ ds_write_b128 v251, v[48:51] offset:0
 ds_write_b128 v251, v[52:55] offset:8192
 ds_write_b128 v251, v[56:59] offset:16384
 ds_write_b128 v251, v[60:63] offset:24576
+s_waitcnt lgkmcnt(0)
 s_cmp_le_u32 s5, 2
 s_cbranch_scc1 .L_loaderwave_no_prefetch_0
 buffer_load_dwordx4 v[0:3], v224, s[8:11], 0 offen
@@ -4206,9 +4470,7 @@ buffer_load_dwordx4 v[60:63], v239, s[8:11], 0 offen
 s_add_u32 s8, s8, 128
 s_addc_u32 s9, s9, 0
 .L_loaderwave_no_prefetch_0:
-s_waitcnt lgkmcnt(0)
 .L_loaderwave_stage0_ready:
-s_waitcnt vmcnt(0)
 s_sub_u32 s5, s5, 1
 s_cmp_eq_u32 s5, 0
 s_cbranch_scc1 .L_loaderwave_finish
@@ -4232,6 +4494,7 @@ ds_write_b128 v251, v[48:51] offset:32768
 ds_write_b128 v251, v[52:55] offset:40960
 ds_write_b128 v251, v[56:59] offset:49152
 ds_write_b128 v251, v[60:63] offset:57344
+s_waitcnt lgkmcnt(0)
 s_cmp_le_u32 s5, 2
 s_cbranch_scc1 .L_loaderwave_no_prefetch_1
 buffer_load_dwordx4 v[0:3], v224, s[8:11], 0 offen
@@ -4253,11 +4516,10 @@ buffer_load_dwordx4 v[60:63], v239, s[8:11], 0 offen
 s_add_u32 s8, s8, 128
 s_addc_u32 s9, s9, 0
 .L_loaderwave_no_prefetch_1:
-s_waitcnt lgkmcnt(0)
 .L_loaderwave_stage1_ready:
-s_waitcnt vmcnt(0)
 s_branch .L_loaderwave_stage0
 .L_loaderwave_finish:
+s_waitcnt vmcnt(0) lgkmcnt(0)
 s_waitcnt vmcnt(0) lgkmcnt(0)
 s_barrier
 s_endpgm
@@ -8997,6 +9259,10 @@ PREFETCH_ROWMAP_D 193, 148
 PREFETCH_ROWMAP_D 194, 152
 PREFETCH_ROWMAP_D 195, 156
 s_waitcnt vmcnt(0)
+s_bitcmp1_b32 s77, 9
+s_cbranch_scc1 GW_B0_DIRECT_SPLITK2_PASS0
+s_bitcmp1_b32 s77, 10
+s_cbranch_scc1 GW_B0_DIRECT_SPLITK2_PASS1
 s_and_b32 s56, s77, 2
 s_cmp_eq_u32 s56, 2
 s_cbranch_scc1 GW_B0_DIRECT_FAST_BUFFER_102
@@ -9172,6 +9438,54 @@ DIRECT_ROWMAP_D_BUFFER_ROW 193, 148, 97
 DIRECT_ROWMAP_D_BUFFER_ROW 194, 152, 98
 DIRECT_ROWMAP_D_BUFFER_ROW 195, 156, 99
 s_branch label_GW_End_109
+
+GW_B0_DIRECT_SPLITK2_PASS0:
+SPLITK2_PASS0_ROW 180, 0, 0
+SPLITK2_PASS0_ROW 181, 4, 1
+SPLITK2_PASS0_ROW 182, 8, 2
+SPLITK2_PASS0_ROW 183, 12, 3
+SPLITK2_PASS0_ROW 184, 16, 32
+SPLITK2_PASS0_ROW 185, 20, 33
+SPLITK2_PASS0_ROW 186, 24, 34
+SPLITK2_PASS0_ROW 187, 28, 35
+SPLITK2_PASS0_ROW 188, 128, 64
+SPLITK2_PASS0_ROW 189, 132, 65
+SPLITK2_PASS0_ROW 190, 136, 66
+SPLITK2_PASS0_ROW 191, 140, 67
+SPLITK2_PASS0_ROW 192, 144, 96
+SPLITK2_PASS0_ROW 193, 148, 97
+SPLITK2_PASS0_ROW 194, 152, 98
+SPLITK2_PASS0_ROW 195, 156, 99
+s_waitcnt vmcnt(0)
+s_branch .L_nn_moe_nchunk_signal_end
+
+GW_B0_DIRECT_SPLITK2_PASS1:
+s_load_dwordx2 s[72:73], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x68
+s_load_dwordx2 s[74:75], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x18
+s_waitcnt lgkmcnt(0)
+s_sub_u32 s74, s[sgprSrdD+0], s74
+s_mov_b32 s75, 0
+s_lshl_b64 s[74:75], s[74:75], 1
+s_add_u32 s72, s72, s74
+s_addc_u32 s73, s73, s75
+SPLITK2_PASS1_ROW 180, 0, 0
+SPLITK2_PASS1_ROW 181, 4, 1
+SPLITK2_PASS1_ROW 182, 8, 2
+SPLITK2_PASS1_ROW 183, 12, 3
+SPLITK2_PASS1_ROW 184, 16, 32
+SPLITK2_PASS1_ROW 185, 20, 33
+SPLITK2_PASS1_ROW 186, 24, 34
+SPLITK2_PASS1_ROW 187, 28, 35
+SPLITK2_PASS1_ROW 188, 128, 64
+SPLITK2_PASS1_ROW 189, 132, 65
+SPLITK2_PASS1_ROW 190, 136, 66
+SPLITK2_PASS1_ROW 191, 140, 67
+SPLITK2_PASS1_ROW 192, 144, 96
+SPLITK2_PASS1_ROW 193, 148, 97
+SPLITK2_PASS1_ROW 194, 152, 98
+SPLITK2_PASS1_ROW 195, 156, 99
+s_waitcnt vmcnt(0)
+s_branch .L_nn_moe_nchunk_signal_end
 
 GW_B0_E1_101:
 

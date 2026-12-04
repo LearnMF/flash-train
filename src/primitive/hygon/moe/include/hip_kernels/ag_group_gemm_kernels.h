@@ -310,6 +310,40 @@ void ag_group_gemm_pack_weight_impl(const void *weight,
                                     ScalarType dtype,
                                     hipStream_t stream);
 
+void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,
+                                            void *packed_splitk2,
+                                            int num_experts,
+                                            int n_dim,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream);
+
+void ag_group_gemm_splitk2_local_input_impl(const void *src,
+                                            void *dst_half0,
+                                            void *dst_half1,
+                                            int rows,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream);
+
+void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
+                                        const void *src_half1,
+                                        void *dst,
+                                        int rows,
+                                        int k_dim,
+                                        ScalarType dtype,
+                                        hipStream_t stream);
+
+void ag_group_gemm_set_splitk2_context(int mode,
+                                       void *fp32_buf,
+                                       bool halfk_contiguous_b = false);
+bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
+                                        void *out_bf16,
+                                        void *fp32_buf,
+                                        hipStream_t stream,
+                                        const void *slice1_input = nullptr,
+                                        bool keep_wait_signal = false);
+
 void ag_group_gemm_wait_rank_signals_impl(const int *rank_signals,
                                           int world_size,
                                           int signal_value,

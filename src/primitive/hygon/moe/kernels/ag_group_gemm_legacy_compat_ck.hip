@@ -4422,6 +4422,21 @@ thread_local AgMt256Scratch g_mt256_native_mtail_mt128_args;
 thread_local AgMt256Scratch g_mt256_native_mtail_mt128_rowmap;
 thread_local AgMt256Scratch g_mt256_native_streaming_pack_state;
 thread_local AgMt256StreamingPackContext g_mt256_streaming_pack_context;
+thread_local int g_mt256_splitk2_mode = 0;
+thread_local void *g_mt256_splitk2_fp32_buf = nullptr;
+thread_local bool g_mt256_splitk2_halfk_b = false;
+struct AgMt256SplitK2Pass1Plan
+{
+    bool valid = false;
+    hipFunction_t function = nullptr;
+    AgMt256ContractRankTileArgs args{};
+    uint32_t launch_groups_x = 0;
+    uint32_t launch_groups_y = 0;
+    uint32_t asm_workgroup_size = 0;
+    void *v36_direct_control = nullptr;
+    size_t v36_direct_control_bytes = 0;
+};
+thread_local AgMt256SplitK2Pass1Plan g_mt256_splitk2_pass1_plan;
 
 bool ag_mt256_ensure_streaming_pack_context(
     AgMt256StreamingPackContext *context)
@@ -4818,52 +4833,76 @@ __global__ void ag_mt256_build_native_kn_chunk_ready_info_kernel(
     const int *rank_m_offsets,
     int chunk_rows)
 {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    const int index = blockIdx.x;
     if (index >= problem_count)
     {
         return;
     }
     const int *src = rank_tile_problem_info +
                      index * AG_RANK_TILE_PROBLEM_INFO_STRIDE;
-    int chunk_start = src[AG_RANK_TILE_PROBLEM_CHUNK_START];
-    int chunk_end = src[AG_RANK_TILE_PROBLEM_CHUNK_END];
-    if (chunk_start < 0 || chunk_end < chunk_start || chunks_per_rank <= 0)
+    __shared__ uint32_t s_mask_lo;
+    __shared__ uint32_t s_mask_hi;
+    __shared__ int s_offsets[16];
+    if (threadIdx.x == 0)
     {
-        const int rank_start = src[AG_RANK_TILE_RANK_START];
-        const int rank_end = src[AG_RANK_TILE_RANK_END];
-        chunk_start = rank_start * chunks_per_rank;
-        chunk_end = (rank_end + 1) * chunks_per_rank - 1;
+        s_mask_lo = 0u;
+        s_mask_hi = 0u;
     }
-    constexpr int chunk_base = 128;
-    contract_tile_info[index] = src[AG_RANK_TILE_EXPERT];
-    contract_tile_info[problem_count + index] =
-        src[AG_RANK_TILE_SORTED_START];
-    contract_tile_info[2 * problem_count + index] = chunk_base + chunk_start;
-    contract_tile_info[3 * problem_count + index] = chunk_base + chunk_end;
-    contract_tile_info[4 * problem_count + index] = src[AG_RANK_TILE_ROWS];
-    uint64_t chunk_mask = 0;
+    if (threadIdx.x <= world_size && threadIdx.x < 16)
+    {
+        s_offsets[threadIdx.x] = rank_m_offsets[threadIdx.x];
+    }
+    __syncthreads();
+
     const int row_start = src[AG_RANK_TILE_SORTED_START];
     const int row_count = src[AG_RANK_TILE_ROWS];
-    for (int row = 0; row < row_count; ++row)
+    const int total_tokens = s_offsets[world_size];
+    uint64_t local_mask = 0;
+    for (int row = threadIdx.x; row < row_count; row += blockDim.x)
     {
         const int token = sorted_gather_index[row_start + row];
-        if (token < 0 || token >= rank_m_offsets[world_size])
+        if (token < 0 || token >= total_tokens)
             __builtin_trap();
         int owner = 0;
-        while (owner + 1 < world_size && token >= rank_m_offsets[owner + 1])
+        while (owner + 1 < world_size && token >= s_offsets[owner + 1])
             ++owner;
         if (owner == rank)
             continue;
-        const int local_row = token - rank_m_offsets[owner];
+        const int local_row = token - s_offsets[owner];
         const int chunk = owner * chunks_per_rank + local_row / chunk_rows;
         if (chunk < 0 || chunk >= 64)
             __builtin_trap();
-        chunk_mask |= uint64_t{1} << chunk;
+        local_mask |= uint64_t{1} << chunk;
     }
-    contract_tile_info[5 * problem_count + index] =
-        static_cast<int>(chunk_mask & 0xffffffffu);
-    contract_tile_info[6 * problem_count + index] =
-        static_cast<int>(chunk_mask >> 32);
+    if (local_mask != 0)
+    {
+        const uint32_t lo = static_cast<uint32_t>(local_mask & 0xffffffffu);
+        const uint32_t hi = static_cast<uint32_t>(local_mask >> 32);
+        if (lo) atomicOr(&s_mask_lo, lo);
+        if (hi) atomicOr(&s_mask_hi, hi);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0)
+    {
+        int chunk_start = src[AG_RANK_TILE_PROBLEM_CHUNK_START];
+        int chunk_end = src[AG_RANK_TILE_PROBLEM_CHUNK_END];
+        if (chunk_start < 0 || chunk_end < chunk_start || chunks_per_rank <= 0)
+        {
+            const int rank_start = src[AG_RANK_TILE_RANK_START];
+            const int rank_end = src[AG_RANK_TILE_RANK_END];
+            chunk_start = rank_start * chunks_per_rank;
+            chunk_end = (rank_end + 1) * chunks_per_rank - 1;
+        }
+        constexpr int chunk_base = 128;
+        contract_tile_info[index] = src[AG_RANK_TILE_EXPERT];
+        contract_tile_info[problem_count + index] = row_start;
+        contract_tile_info[2 * problem_count + index] = chunk_base + chunk_start;
+        contract_tile_info[3 * problem_count + index] = chunk_base + chunk_end;
+        contract_tile_info[4 * problem_count + index] = row_count;
+        contract_tile_info[5 * problem_count + index] = static_cast<int>(s_mask_lo);
+        contract_tile_info[6 * problem_count + index] = static_cast<int>(s_mask_hi);
+    }
 }
 
 __global__ void ag_mt256_build_native_direct_input_rank_chunk_info_kernel(
@@ -7799,7 +7838,7 @@ bool ag_mt256_launch_native_contract(
             FTRAIN_CHECK(native_kn_weight && v36_rank_chunk_signal && kn_chunk_rows > 0);
             hipLaunchKernelGGL(
                 ag_mt256_build_native_kn_chunk_ready_info_kernel,
-                dim3(info_blocks), dim3(threads), 0, stream,
+                dim3(problem_count), dim3(256), 0, stream,
                 rank_tile_problem_info, static_cast<int *>(contract_tile_info),
                 problem_count, rank_signal_chunks_per_rank, rank, world_size, 128,
                 sorted_gather_index, kn_chunk_rank_m_offsets, kn_chunk_rows);
@@ -8229,7 +8268,33 @@ bool ag_mt256_launch_native_contract(
         // the no-fence experiment path.
         const bool native_chunk_metadata =
             native_kn_chunk || native_kn_direct_chunk;
+        const int req_splitk2_mode = g_mt256_splitk2_mode;
+        void *req_splitk2_fp32_buf = g_mt256_splitk2_fp32_buf;
+        const bool req_splitk2_halfk_b = g_mt256_splitk2_halfk_b;
+        g_mt256_splitk2_mode = 0;
+        g_mt256_splitk2_fp32_buf = nullptr;
+        g_mt256_splitk2_halfk_b = false;
+        const int active_splitk2_mode =
+            (nk_32k_loader_body && req_splitk2_mode != 0 &&
+             (k_dim % 128 == 0) && !direct_output_nchunk_signal)
+                ? req_splitk2_mode
+                : 0;
+        const bool active_splitk2_halfk_b =
+            (active_splitk2_mode != 0) && req_splitk2_halfk_b;
+        if (active_splitk2_halfk_b)
+        {
+            args.k_dim = static_cast<uint32_t>(k_dim / 2);
+        }
+        const bool fast_32bit_output = direct_output && (active_splitk2_mode == 0) &&
+            (static_cast<uint64_t>(full_m) * static_cast<uint64_t>(std::max(1, topk)) *
+             static_cast<uint64_t>(n_dim) * 2ULL <= 0x7fffffffULL) &&
+            get_env_bool_local("FTRAIN_AG_FAST_32BIT_OUTPUT", true);
+        const bool kn_cross_rank_gather = (kn_chunk_rank_m_offsets != nullptr) &&
+            (static_cast<uint64_t>(full_m) * static_cast<uint64_t>(k_dim) * 2ULL <= 0xffff0000ULL) &&
+            get_env_bool_local("FTRAIN_AG_NN_CROSS_RANK_PACK", true);
         args.reserved = (v36_group_major ? 1u : 0u) |
+                        (fast_32bit_output ? (1u << 1) : 0u) |
+                        (kn_cross_rank_gather ? (1u << 2) : 0u) |
                         (routed_input ? (1u << 4) : 0u) |
                         (compact_routed_rows ? (1u << 6) : 0u) |
                         (static_rank_schedule ? (1u << 5) : 0u) |
@@ -8238,6 +8303,9 @@ bool ag_mt256_launch_native_contract(
                              ? (1u << 7)
                              : 0u) |
                         (compact_payload_fenced ? (1u << 8) : 0u) |
+                        (active_splitk2_mode == 1 ? (1u << 9) : 0u) |
+                        (active_splitk2_mode == 2 ? (1u << 10) : 0u) |
+                        (active_splitk2_halfk_b ? (1u << 11) : 0u) |
                         (native_chunk_metadata
                              ? (static_cast<uint32_t>(native_chunks_per_rank)
                                 << 16)
@@ -8265,7 +8333,13 @@ bool ag_mt256_launch_native_contract(
                   v36_control_prefix_words
             : (direct_output_nchunk_signal ? n_chunk_done_counts : nullptr);
         args.chunk_done_flags =
-            direct_output_nchunk_signal ? n_chunk_done_flags : nullptr;
+            active_splitk2_mode == 2
+                ? static_cast<int32_t *>(req_splitk2_fp32_buf)
+                : (direct_output_nchunk_signal ? n_chunk_done_flags : nullptr);
+        if (active_splitk2_mode == 2)
+        {
+            args.wait_signal_value = 0u;
+        }
 
         if (native_kn_streaming_pack)
         {
@@ -8507,6 +8581,17 @@ bool ag_mt256_launch_native_contract(
             static_cast<uint32_t>(launch_groups_x64);
         const uint32_t launch_groups_y =
             static_cast<uint32_t>(launch_groups_y64);
+        if (active_splitk2_mode == 1)
+        {
+            g_mt256_splitk2_pass1_plan.valid = true;
+            g_mt256_splitk2_pass1_plan.function = function;
+            g_mt256_splitk2_pass1_plan.args = args;
+            g_mt256_splitk2_pass1_plan.launch_groups_x = launch_groups_x;
+            g_mt256_splitk2_pass1_plan.launch_groups_y = launch_groups_y;
+            g_mt256_splitk2_pass1_plan.asm_workgroup_size = asm_workgroup_size;
+            g_mt256_splitk2_pass1_plan.v36_direct_control = v36_direct_control;
+            g_mt256_splitk2_pass1_plan.v36_direct_control_bytes = v36_direct_control_bytes;
+        }
         err = hipExtModuleLaunchKernel(
             function,
             launch_groups_x * asm_workgroup_size,
@@ -9881,6 +9966,215 @@ void ag_group_gemm_tiled_forward_impl(const void *full_input,
     }
 }
 
+__global__ void pack_weight_nk_splitk2_vec4_kernel(
+    const uint4 *__restrict__ src,
+    uint4 *__restrict__ dst,
+    int64_t total_rows,
+    int k_vec4)
+{
+    const int k_half_vec4 = k_vec4 >> 1;
+    for (int64_t row = blockIdx.x; row < total_rows; row += gridDim.x)
+    {
+        const uint4 *s0 = src + row * k_vec4;
+        const uint4 *s1 = s0 + k_half_vec4;
+        uint4 *d0 = dst + row * k_half_vec4;
+        uint4 *d1 = dst + (total_rows + row) * k_half_vec4;
+        for (int i = threadIdx.x; i < k_half_vec4; i += blockDim.x)
+        {
+            d0[i] = s0[i];
+            d1[i] = s1[i];
+        }
+    }
+}
+
+__global__ void splitk2_local_input_vec4_kernel(
+    const uint4 *__restrict__ src,
+    uint4 *__restrict__ dst0,
+    uint4 *__restrict__ dst1,
+    int rows,
+    int k_vec4)
+{
+    const int k_half_vec4 = k_vec4 >> 1;
+    for (int row = blockIdx.x; row < rows; row += gridDim.x)
+    {
+        const uint4 *s0 = src + static_cast<int64_t>(row) * k_vec4;
+        const uint4 *s1 = s0 + k_half_vec4;
+        uint4 *d0 = dst0 + static_cast<int64_t>(row) * k_half_vec4;
+        uint4 *d1 = dst1 + static_cast<int64_t>(row) * k_half_vec4;
+        for (int i = threadIdx.x; i < k_half_vec4; i += blockDim.x)
+        {
+            d0[i] = s0[i];
+            d1[i] = s1[i];
+        }
+    }
+}
+
+__global__ void unsplitk2_input_vec4_kernel(
+    const uint4 *__restrict__ src0,
+    const uint4 *__restrict__ src1,
+    uint4 *__restrict__ dst,
+    int rows,
+    int k_vec4)
+{
+    const int k_half_vec4 = k_vec4 >> 1;
+    for (int row = blockIdx.x; row < rows; row += gridDim.x)
+    {
+        const uint4 *s0 = src0 + static_cast<int64_t>(row) * k_half_vec4;
+        const uint4 *s1 = src1 + static_cast<int64_t>(row) * k_half_vec4;
+        uint4 *d0 = dst + static_cast<int64_t>(row) * k_vec4;
+        uint4 *d1 = d0 + k_half_vec4;
+        for (int i = threadIdx.x; i < k_half_vec4; i += blockDim.x)
+        {
+            d0[i] = s0[i];
+            d1[i] = s1[i];
+        }
+    }
+}
+
+void ag_group_gemm_splitk2_local_input_impl(const void *src,
+                                            void *dst_half0,
+                                            void *dst_half1,
+                                            int rows,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream)
+{
+    FTRAIN_CHECK(dtype == ScalarType::BFloat16 && (k_dim % 16 == 0));
+    if (rows <= 0)
+        return;
+    const int k_vec4 = k_dim / 8;
+    const int grid_x = std::min(rows, 32768);
+    hipLaunchKernelGGL(splitk2_local_input_vec4_kernel,
+                       dim3(grid_x),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<const uint4 *>(src),
+                       static_cast<uint4 *>(dst_half0),
+                       static_cast<uint4 *>(dst_half1),
+                       rows,
+                       k_vec4);
+    CUDA_CHECK(hipGetLastError());
+}
+
+void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
+                                        const void *src_half1,
+                                        void *dst,
+                                        int rows,
+                                        int k_dim,
+                                        ScalarType dtype,
+                                        hipStream_t stream)
+{
+    FTRAIN_CHECK(dtype == ScalarType::BFloat16 && (k_dim % 16 == 0));
+    if (rows <= 0)
+        return;
+    const int k_vec4 = k_dim / 8;
+    const int grid_x = std::min(rows, 32768);
+    hipLaunchKernelGGL(unsplitk2_input_vec4_kernel,
+                       dim3(grid_x),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<const uint4 *>(src_half0),
+                       static_cast<const uint4 *>(src_half1),
+                       static_cast<uint4 *>(dst),
+                       rows,
+                       k_vec4);
+    CUDA_CHECK(hipGetLastError());
+}
+
+void ag_group_gemm_set_splitk2_context(int mode,
+                                       void *fp32_buf,
+                                       bool halfk_contiguous_b)
+{
+    g_mt256_splitk2_mode = mode;
+    g_mt256_splitk2_fp32_buf = fp32_buf;
+    g_mt256_splitk2_halfk_b = halfk_contiguous_b;
+    if (mode == 1)
+    {
+        g_mt256_splitk2_pass1_plan.valid = false;
+    }
+}
+
+bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
+                                        void *out_bf16,
+                                        void *fp32_buf,
+                                        hipStream_t stream,
+                                        const void *slice1_input,
+                                        bool keep_wait_signal)
+{
+    auto &plan = g_mt256_splitk2_pass1_plan;
+    if (!plan.valid || plan.function == nullptr)
+    {
+        return false;
+    }
+    plan.valid = false;
+    if (plan.v36_direct_control != nullptr && plan.v36_direct_control_bytes > 0)
+    {
+        CUDA_CHECK(hipMemsetAsync(
+            plan.v36_direct_control, 0, plan.v36_direct_control_bytes, stream));
+    }
+    AgMt256ContractRankTileArgs args = plan.args;
+    if (slice1_input != nullptr)
+    {
+        args.input_buffer = static_cast<const uint16_t *>(slice1_input);
+    }
+    args.weight = static_cast<const uint16_t *>(slice1_weight);
+    args.output = static_cast<uint16_t *>(out_bf16);
+    args.chunk_done_flags = static_cast<int32_t *>(fp32_buf);
+    args.reserved = (args.reserved & ~(1u << 9)) | (1u << 10);
+    if (!keep_wait_signal)
+    {
+        args.wait_signal_value = 0u;
+    }
+    size_t arg_size = sizeof(args);
+    void *config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER,
+                      &args,
+                      HIP_LAUNCH_PARAM_BUFFER_SIZE,
+                      &arg_size,
+                      HIP_LAUNCH_PARAM_END};
+    CUDA_CHECK(hipExtModuleLaunchKernel(
+        plan.function,
+        plan.launch_groups_x * plan.asm_workgroup_size,
+        plan.launch_groups_y,
+        1,
+        plan.asm_workgroup_size,
+        1,
+        1,
+        0,
+        stream,
+        nullptr,
+        config,
+        0,
+        0,
+        0));
+    return true;
+}
+
+void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,
+                                            void *packed_splitk2,
+                                            int num_experts,
+                                            int n_dim,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream)
+{
+    FTRAIN_CHECK(dtype == ScalarType::BFloat16 && (k_dim % 16 == 0));
+    const int64_t total_rows = static_cast<int64_t>(num_experts) * n_dim;
+    const int k_vec4 = k_dim / 8;
+    const int grid_x = static_cast<int>(std::min<int64_t>(total_rows, 32768));
+    hipLaunchKernelGGL(pack_weight_nk_splitk2_vec4_kernel,
+                       dim3(grid_x),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<const uint4 *>(weight_nk),
+                       static_cast<uint4 *>(packed_splitk2),
+                       total_rows,
+                       k_vec4);
+    CUDA_CHECK(hipGetLastError());
+}
+
 void ag_group_gemm_pack_weight_impl(const void *weight,
                                     void *packed_weight,
                                     int num_experts,
@@ -10294,6 +10588,61 @@ void ag_group_gemm_native_kn_tiled_forward_impl(
         ragged_m,
         dtype,
         stream);
+}
+
+void ag_group_gemm_splitk2_local_input_impl(const void *src,
+                                            void *dst_half0,
+                                            void *dst_half1,
+                                            int rows,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream)
+{
+    moe_compat::ag_group_gemm_splitk2_local_input_impl(
+        src, dst_half0, dst_half1, rows, k_dim, dtype, stream);
+}
+
+void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
+                                        const void *src_half1,
+                                        void *dst,
+                                        int rows,
+                                        int k_dim,
+                                        ScalarType dtype,
+                                        hipStream_t stream)
+{
+    moe_compat::ag_group_gemm_unsplitk2_input_impl(
+        src_half0, src_half1, dst, rows, k_dim, dtype, stream);
+}
+
+void ag_group_gemm_set_splitk2_context(int mode,
+                                       void *fp32_buf,
+                                       bool halfk_contiguous_b)
+{
+    moe_compat::ag_group_gemm_set_splitk2_context(
+        mode, fp32_buf, halfk_contiguous_b);
+}
+
+bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
+                                        void *out_bf16,
+                                        void *fp32_buf,
+                                        hipStream_t stream,
+                                        const void *slice1_input,
+                                        bool keep_wait_signal)
+{
+    return moe_compat::ag_group_gemm_launch_splitk2_pass1(
+        slice1_weight, out_bf16, fp32_buf, stream, slice1_input, keep_wait_signal);
+}
+
+void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,
+                                            void *packed_splitk2,
+                                            int num_experts,
+                                            int n_dim,
+                                            int k_dim,
+                                            ScalarType dtype,
+                                            hipStream_t stream)
+{
+    moe_compat::ag_group_gemm_pack_weight_splitk2_impl(
+        weight_nk, packed_splitk2, num_experts, n_dim, k_dim, dtype, stream);
 }
 
 void ag_group_gemm_legacy_tn_tiled_forward_impl(

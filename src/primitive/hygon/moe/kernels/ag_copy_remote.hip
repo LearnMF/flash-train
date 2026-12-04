@@ -59,16 +59,23 @@ __launch_bounds__(1024, 1) __global__
             p_to[j] = p_from[j];
         }
 
-        // 设置barrier标志,原子加实现块间同步
-        asm volatile("s_barrier\n\t");
+        // Ensure all remote payload writes are globally visible before arrival/publish
+        __threadfence_system();
+        __syncthreads();
         if (0 == threadIdx.x)
         {
             int value = atomicAdd_system(barrier_ptr + id + world_size, 1);
             // 处理当前chunk数据的所有块都完成数据通信，将标志置1
             if ((gridDim.x - 1) == value)
             {
-                barrier_ptr[id] = 1;
-                barrier_ptr[id + world_size] = 0;
+                __hip_atomic_store(barrier_ptr + id + world_size,
+                                   0,
+                                   __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(barrier_ptr + id,
+                                   1,
+                                   __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
     }
@@ -438,16 +445,23 @@ __launch_bounds__(1024, 1) __global__
             p_scale_to[j] = p_scale_from[j];
         }
 
-        // 设置barrier标志,原子加实现块间同步
-        asm volatile("s_barrier\n\t");
+        // Ensure all remote payload writes are globally visible before arrival/publish
+        __threadfence_system();
+        __syncthreads();
         if (0 == threadIdx.x)
         {
             int value = atomicAdd_system(barrier_ptr + id + world_size, 1);
             // 处理当前chunk数据的所有块都完成数据通信，将标志置1
             if ((gridDim.x - 1) == value)
             {
-                barrier_ptr[id] = 1;
-                barrier_ptr[id + world_size] = 0;
+                __hip_atomic_store(barrier_ptr + id + world_size,
+                                   0,
+                                   __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(barrier_ptr + id,
+                                   1,
+                                   __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
     }
@@ -529,16 +543,23 @@ __launch_bounds__(1024, 1) __global__
             }
         }
 
-        // 设置barrier标志,原子加实现块间同步
-        asm volatile("s_barrier\n\t");
+        // Ensure all remote payload writes are globally visible before arrival/publish
+        __threadfence_system();
+        __syncthreads();
         if (0 == threadIdx.x)
         {
             int value = atomicAdd_system(barrier_ptr + id + world_size, 1);
             // 处理当前chunk数据的所有块都完成数据通信，将标志置1
             if ((gridDim.x - 1) == value)
             {
-                barrier_ptr[id] = 1;
-                barrier_ptr[id + world_size] = 0;
+                __hip_atomic_store(barrier_ptr + id + world_size,
+                                   0,
+                                   __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(barrier_ptr + id,
+                                   1,
+                                   __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
     }
@@ -807,11 +828,8 @@ __launch_bounds__(1024, 1) __global__
                                       __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
-    // Keep the read alive and order it before the completion atomic.
-    if (sink == 0xdeadbeefU)
-    {
-        *completion_counter = static_cast<int>(sink);
-    }
+    // Keep the read alive without risking completion_counter corruption.
+    asm volatile("" : : "v"(sink) : "memory");
 
     __threadfence_system();
     __syncthreads();

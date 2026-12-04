@@ -2752,7 +2752,6 @@ s_lshl_b32 s66, s66, 2
 v_mov_b32 v0, s66
 global_load_dword v4, v0, s[sgprAddressC:sgprAddressC+1] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s80, v3
 v_readfirstlane_b32 s82, v4
 .L_chunk_ready_loop:
@@ -2774,7 +2773,6 @@ s_add_u32 s66, s66, 256
 v_mov_b32 v0, s66
 global_load_dword v6, v0, s[sgprBarrierPtrLow:sgprBarrierPtrHigh] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s66, v6
 s_cmp_lt_i32 s66, s95
 s_cbranch_scc1 .L_ready_gate_record
@@ -2838,7 +2836,6 @@ s_add_u32 s66, s66, 256
 v_mov_b32 v0, s66
 global_load_dword v6, v0, s[sgprBarrierPtrLow:sgprBarrierPtrHigh] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s66, v6
 s_cmp_ge_i32 s66, s95
 s_cbranch_scc1 .L_ready_gate_reset
@@ -2861,6 +2858,7 @@ ds_write_b32 v0, v1
 .L_v12_claim_broadcast:
 s_or_b64 exec, exec, s[98:99]
 s_waitcnt lgkmcnt(0)
+buffer_wbinvl1_vol
 s_barrier
 v_mov_b32 v0, 0
 ds_read_b32 v1, v0

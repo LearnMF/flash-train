@@ -700,14 +700,16 @@ v_add_co_u32  v[\vgprAddr+1],vcc, 0x8, v[\vgprAddr+1]
 v_lshlrev_b32 v[\vgprAddr+1], 0x1, v[\vgprAddr+1]  // offset *= bytes/element
 .endm
 
-.macro GLOBAL_STRUCT_OFFSET_B vgprAddr:req vgprOffset:req vgprIndex:req // strict routed-input rows
-/* Megatron FC1 has already expanded top-k and stable-sorted every rank-local
- * routed buffer by expert.  The strict expert/rank descriptor guarantees
- * that this tile is one physically contiguous span.  The input pointer is
- * rebased to its first row in the scheduler prologue, so the GEMM body no longer
- * performs one sorted_gather_index VM load and wait for every lane. */
+.macro GLOBAL_STRUCT_OFFSET_B vgprAddr:req vgprOffset:req vgprIndex:req // strict or cross-rank gather
 v_cmp_lt_u32 vcc, v[\vgprIndex], s81               // row < tile_rows
 v_cndmask_b32 v[\vgprAddr+0], 0, v[\vgprIndex], vcc
+s_bitcmp0_b32 s77, 2                               // bit 2 == 0 => strict contiguous span
+s_cbranch_scc1 1f
+_v_add_u32 v[\vgprAddr+0], v202, v[\vgprAddr+0]
+v_lshlrev_b32 v[\vgprAddr+0], 0x2, v[\vgprAddr+0]
+global_load_dword v[\vgprAddr+0], v[\vgprAddr+0], s[68:69] glc
+s_waitcnt vmcnt(0)
+1:
 v_mul_lo_u32 v[\vgprAddr+0], s[sgprStrideB1J], v[\vgprAddr+0]
 _v_add_u32 v[\vgprAddr+0], v[\vgprAddr+0], v[\vgprOffset]
 _v_add_u32 v[\vgprAddr+0], 0x8, v[\vgprAddr+0]
@@ -1314,6 +1316,15 @@ s_cselect_b32 s84, s[sgprSizeK], s84               // merged/exclusive end
 s_mov_b32 s96, 0                                   // scan backoff counter
 
 .L_v12_claim_scan:
+/* Fast-skip already-claimed tiles with non-atomic load before reading tile_info or polling barriers */
+s_mul_i32 s66, s97, s85
+s_add_u32 s66, s66, s94
+v_lshlrev_b32 v2, 2, s66
+global_load_dword v0, v2, s[86:87] glc
+s_waitcnt vmcnt(0)
+v_readfirstlane_b32 s66, v0
+s_cmp_lg_u32 s66, 0
+s_cbranch_scc1 .L_v12_claim_advance
 /* Variant-17 hybrid chunk-ready mode filters candidates using the exact
  * global M-chunk interval before claiming a problem.  The normal routed
  * path keeps the five-field owner-rank interval below. */
@@ -1324,15 +1335,14 @@ s_mul_i32 s66, s[sgprSizeK], 5
 s_add_u32 s66, s66, s97
 s_lshl_b32 s66, s66, 2
 v_mov_b32 v0, s66
-global_load_dword v3, v0, s[sgprAddressC:sgprAddressC+1] glc
+global_load_dword v3, v0, s[sgprAddressC:sgprAddressC+1]
 
 s_mul_i32 s66, s[sgprSizeK], 6
 s_add_u32 s66, s66, s97
 s_lshl_b32 s66, s66, 2
 v_mov_b32 v0, s66
-global_load_dword v4, v0, s[sgprAddressC:sgprAddressC+1] glc
+global_load_dword v4, v0, s[sgprAddressC:sgprAddressC+1]
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s80, v3
 v_readfirstlane_b32 s82, v4
 .L_private_chunk_mask_loop:
@@ -1354,7 +1364,6 @@ s_add_u32 s66, s66, 512
 v_mov_b32 v0, s66
 global_load_dword v6, v0, s[sgprBarrierPtrLow:sgprBarrierPtrHigh] glc
 s_waitcnt vmcnt(0)
-buffer_wbinvl1_vol
 v_readfirstlane_b32 s66, v6
 s_cmp_lt_i32 s66, s95
 s_cbranch_scc1 .L_v12_claim_advance
@@ -1423,7 +1432,7 @@ s_add_u32 s96, s96, 1
 s_and_b32 s66, s96, 63
 s_cmp_eq_u32 s66, 0
 s_cbranch_scc0 .L_v12_claim_scan
-s_sleep 1
+s_sleep 16
 s_branch .L_v12_claim_scan
 
 .L_v12_claim_success:
@@ -1434,6 +1443,7 @@ ds_write_b32 v0, v1
 .L_v12_claim_broadcast:
 s_or_b64 exec, exec, s[98:99]
 s_waitcnt lgkmcnt(0)
+buffer_wbinvl1_vol
 s_barrier
 v_mov_b32 v0, 0
 ds_read_b32 v1, v0
@@ -1562,12 +1572,15 @@ s_lshl_b64 s[66:67], s[66:67], 1
 s_add_u32 s[sgprAddressA+0], s[sgprAddressA+0], s66
 s_addc_u32 s[sgprAddressA+1], s[sgprAddressA+1], s67
 
+s_bitcmp1_b32 s77, 2
+s_cbranch_scc1 .L_skip_b_rebase
 v_readfirstlane_b32 s66, v204
 s_mul_hi_u32 s67, s66, s[sgprSizeL]
 s_mul_i32 s66, s66, s[sgprSizeL]
 s_lshl_b64 s[66:67], s[66:67], 1
 s_add_u32 s[sgprAddressB+0], s[sgprAddressB+0], s66
 s_addc_u32 s[sgprAddressB+1], s[sgprAddressB+1], s67
+.L_skip_b_rebase:
 
 /* Collapse original AG tile mapping: this CTA already owns one 256x256 tile. */
 s_mov_b32 s[sgprSizeI], s84
