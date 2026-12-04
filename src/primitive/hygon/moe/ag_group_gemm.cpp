@@ -1390,7 +1390,9 @@ public:
             }
         };
         if (prefix > 0)
+        {
             submit(0, prefix, false, push_streams_);
+        }
         else
         {
             for (int peer = 0; peer < world_size_; ++peer)
@@ -4515,6 +4517,12 @@ public:
             const void *topk_ptr = full_topk_ids.data_ptr();
             const int64_t topk_version =
                 full_topk_ids.version();
+            const bool effective_stage_signal_layout =
+                use_stage_signal_layout ||
+                (!use_splitk2 &&
+                 (enk_ring_chunk_ready_ || route_spec_.kn_ring_chunk_ready) &&
+                 !strict_rank_tile &&
+                 get_bool_from_env("FTRAIN_AG_STAGE_BUCKET_ORDER", true));
             const bool metadata_cache_hit =
                 use_metadata_cache && metadata_cache_valid_ &&
                 metadata_topk_tensor_.is_same(full_topk_ids) &&
@@ -4524,7 +4532,7 @@ public:
                 metadata_split_local_rank_ == requested_split_local_rank &&
                 metadata_isolate_local_owner_ == isolate_local_owner &&
                 metadata_build_problem_info_ == use_problem_list &&
-                metadata_stage_signal_layout_ == use_stage_signal_layout &&
+                metadata_stage_signal_layout_ == effective_stage_signal_layout &&
                 metadata_stage_signal_zigzag_ == stage_signal_zigzag &&
                 metadata_signal_chunk_rows_ == active_signal_chunk_rows &&
                 metadata_chunks_per_rank_ == active_chunks_per_rank &&
@@ -4563,7 +4571,7 @@ public:
                     strict_rank_tile,
                     requested_split_local_rank,
                     use_problem_list,
-                    use_stage_signal_layout,
+                    effective_stage_signal_layout,
                     stage_signal_zigzag,
                     full_topk_ids.scalar_type(),
                     stream);
@@ -4576,7 +4584,7 @@ public:
                 metadata_split_local_rank_ = requested_split_local_rank;
                 metadata_isolate_local_owner_ = isolate_local_owner;
                 metadata_build_problem_info_ = use_problem_list;
-                metadata_stage_signal_layout_ = use_stage_signal_layout;
+                metadata_stage_signal_layout_ = effective_stage_signal_layout;
                 metadata_stage_signal_zigzag_ = stage_signal_zigzag;
                 metadata_signal_chunk_rows_ = active_signal_chunk_rows;
                 metadata_chunks_per_rank_ = active_chunks_per_rank;
