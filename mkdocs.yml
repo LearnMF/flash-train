@@ -41,5 +41,8 @@ nav:
       - GEMM（FP32）: benchmarks/gemm-fp32.md
       - 跨版本曲线: benchmarks/gemm-fp32-curve.md
   - 使用指南: usage.md
+  - MoE (AGGroupGemm):
+      - 接入说明: moe.md
+      - gfx936 优化进展与手段: moe_aggroupgemm_gfx936_opt.md
   - 架构: architecture.md
   - 开发指南: development.md
