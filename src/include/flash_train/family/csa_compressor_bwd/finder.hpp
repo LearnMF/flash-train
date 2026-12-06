@@ -31,12 +31,8 @@ struct CSACompressorBwdRegistrationOrderFinder final {
                 }
                 return std::string("R128");
             }
-            if ((problem.getRatio() == 2 || problem.getRatio() == 4) && problem.getTotalCompressed() >= 64 &&
-                problem.getTotalCompressed() * ((problem.getHeadDim() + 127) / 128) >= 512) {
-                if (problem.getRatio() == 2) return std::string("ShortR2Rows4");
-                return problem.getCoff() == 2 && problem.getHeadDim() <= 128 && problem.getTotalCompressed() <= 2048
-                           ? std::string("ShortRows1")
-                           : std::string("ShortRows4");
+            if ((problem.getRatio() == 2 || problem.getRatio() == 4) && problem.getTotalCompressed() >= 64) {
+                return std::string("ShortReduced");
             }
             if (problem.getRatio() == 128 && problem.getCoff() == 2 && problem.getHeadDim() >= 256 &&
                 problem.getTotalCompressed() >= 64) {
@@ -45,7 +41,8 @@ struct CSACompressorBwdRegistrationOrderFinder final {
             return problem.getRatio() * problem.getCoff() <= 64 ? std::string("Cached") : std::string("Tiled");
         }();
         std::vector<std::string> candidates{std::string(base) + preferred};
-        for (const char* suffix : {"", "Cached", "Tiled", "R128", "R128Wide", "ShortRows1", "ShortRows4", "ShortR2Rows4"}) {
+        for (const char* suffix :
+             {"", "Cached", "Tiled", "R128", "R128Wide", "ShortReduced", "ShortRows1", "ShortRows4", "ShortR2Rows4"}) {
             if (preferred != suffix) candidates.emplace_back(std::string(base) + suffix);
         }
         // Preserve the established algorithm order, resolving its former internal schedule here.

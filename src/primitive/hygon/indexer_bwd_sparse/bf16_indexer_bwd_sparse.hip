@@ -171,16 +171,78 @@ __device__ __forceinline__ static void idxb_atomic_add_sparse(float* row16, int 
 // Exact HIP BF16 RNE, including NaN/Inf payload handling, without divergent branches.
 __device__ __forceinline__ static hbf16 idxb_rne(float f) { return __ushort_as_bfloat16(hip_dsa_numeric::bf16_rne(f)); }
 
+// Exact IEEE-754 RNE for non-NaN inputs (2 VALU on gfx936 vs 6 VALU with NaN check).
+__device__ __forceinline__ static hbf16 idxb_rne_finite(float f) {
+#if defined(__gfx938__)
+    return __ushort_as_bfloat16(hip_dsa_numeric::bf16_rne(f));
+#elif FTRAIN_DSA_SUPPORTED_DEVICE
+    uint32_t u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return __ushort_as_bfloat16(static_cast<uint16_t>(u >> 16));
+#else
+    return idxb_rne(f);
+#endif
+}
+
+// Exact IEEE-754 RNE pair for non-NaN inputs (5 VALU vs 11 VALU with NaN check).
+__device__ __forceinline__ static uint32_t idxb_bf16_pair_finite(float a, float b) {
+#if defined(__gfx938__)
+    return hip_dsa_numeric::bf16_pair(a, b);
+#elif FTRAIN_DSA_SUPPORTED_DEVICE
+    uint32_t ua = __float_as_uint(a);
+    uint32_t ub = __float_as_uint(b);
+    ua += 0x7fffu + ((ua >> 16) & 1u);
+    ub += 0x7fffu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+    return hip_dsa_numeric::bf16_pair(a, b);
+#endif
+}
+
+// Barrier that drains LDS only (does NOT stall on in-flight global loads or fire-and-forget global atomics!).
+__device__ __forceinline__ static void idxb_lds_bar() {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // The sparse API supplies probabilities aligned with its top-k slots.
-// Match cuDNN ScoreGradSm90: 128 thread-local sums followed by the same
-// ascending serial reduction. Keep predict read-only and overwrite target
-// only after every thread has finished reading it.
+// Keep predict read-only and overwrite target only after every thread has finished reading it.
 template<bool SCORE_GLOBAL = false>
 __device__ __forceinline__ static void indexer_sparse_score_grad(float* trow, const float* predict, float* score,
                                                                  float* red, int topk, float c) {
-    // Match cuDNN SM90's 128-thread score_grad: index_score already
-    // contains the forward probabilities. No second score/softmax pass.
     const float eps = expf(-100.f);
+    if constexpr (SCORE_GLOBAL) {
+        if (topk <= 512) {
+            float local_sum = 0.f;
+            float gi0 = 0.f, gi1 = 0.f, pp0 = 0.f, pp1 = 0.f;
+            const int p0 = threadIdx.x;
+            const int p1 = threadIdx.x + IDXB_THREADS;
+            if (p0 < topk) {
+                const float te = ftrain::idxb_clamp_min(trow[p0], eps);
+                pp0            = predict[p0];
+                gi0            = -te * (pp0 >= eps ? 1.f : 0.f) * c;
+                local_sum     += gi0;
+            }
+            if (p1 < topk) {
+                const float te = ftrain::idxb_clamp_min(trow[p1], eps);
+                pp1            = predict[p1];
+                gi1            = -te * (pp1 >= eps ? 1.f : 0.f) * c;
+                local_sum     += gi1;
+            }
+#    pragma unroll
+            for (int off = 32; off >= 1; off >>= 1) local_sum += __shfl_xor(local_sum, off, 64);
+            if ((threadIdx.x & 63) == 0) red[threadIdx.x >> 6] = local_sum;
+            __syncthreads();
+            const float sum_grad = (red[0] + red[1]) + (red[2] + red[3]);
+            if (p0 < topk) trow[p0] = gi0 - pp0 * sum_grad;
+            if (p1 < topk) trow[p1] = gi1 - pp1 * sum_grad;
+            __syncthreads();
+            return;
+        }
+    }
     if (threadIdx.x < 128) {
         float local_sum = 0.f;
         for (int pos = threadIdx.x; pos < topk; pos += 128) {
@@ -189,17 +251,12 @@ __device__ __forceinline__ static void indexer_sparse_score_grad(float* trow, co
             const float gate        = pp >= eps ? 1.f : 0.f;
             local_sum              += -target_eff * gate * c;
         }
-        red[threadIdx.x] = local_sum;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float sum = 0.f;
 #    pragma unroll
-        for (int i = 0; i < 128; i++) sum += red[i];
-        red[0] = sum;
+        for (int off = 32; off >= 1; off >>= 1) local_sum += __shfl_xor(local_sum, off, 64);
+        if ((threadIdx.x & 63) == 0) red[threadIdx.x >> 6] = local_sum;
     }
     __syncthreads();
-    const float sum_grad = red[0];
+    const float sum_grad = red[0] + red[1];
     if constexpr (SCORE_GLOBAL) {
         float values[8];
 #    pragma unroll
@@ -247,8 +304,9 @@ __device__ __forceinline__ static float idxb_grad_scale(const float* value) { re
 // three blocks budget 85 VGPRs and cost +250% from spills.
 template<int D, int NW, bool FULL_TILES = false, bool SCORE_GLOBAL = false, bool IDX_GLOBAL = false,
          typename GradScale = float, bool CsrSlots = false>
-__global__ static void __launch_bounds__(IDXB_THREADS,
-                                         ((D == 128 && (NW == 2 || (NW == 4 && SCORE_GLOBAL && IDX_GLOBAL))) ? 1 : 2))
+__global__ static void __launch_bounds__(
+    IDXB_THREADS,
+    ((D == 128 && (NW == 2 || (NW == 4 && SCORE_GLOBAL && IDX_GLOBAL))) ? 1 : 2))
     indexer_bwd_sparse_mmac_kernel(const bf16* __restrict__ q,         // (B, Sq, Hq, D)
                                    const bf16* __restrict__ w,         // (B, Sq, Hq)
                                    const bf16* __restrict__ k,         // (B, Sk, D)
@@ -258,11 +316,12 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                                    const int* __restrict__ idxs,       // (B, Sq, topk)
                                    bf16* __restrict__ dq,              // (B, Sq, Hq, D) bf16
                                    bf16* __restrict__ dw,              // (B, Sq, Hq) bf16
-                                   float* __restrict__ dk_float,       // (B, Sk, D) f32 (zeroed by caller)
+                                   float* __restrict__ dk_float,       // (dk_stripes, B, Sk, D) f32 (zeroed by caller)
                                    bf16* __restrict__ dk,              // (B, Sk, D) bf16 output
                                    int* __restrict__ done_count,       // zeroed by caller; last-block cast
                                    int B, int Sq, int Sk, int Hq, int topk, float sm_scale, float loss_coeff,
-                                   GradScale grad_loss, bool topk_indices_global, const unsigned* remap = nullptr) {
+                                   GradScale grad_loss, bool topk_indices_global, const unsigned* remap = nullptr,
+                                   int dk_stripes = 1) {
     constexpr bool FAST = D == 128 && (NW == 1 || NW == 2 || NW == 4);
     // dQ uses the register dS fragment on this measured path, leaving
     // dK as the only reader of mask_lds. Orient that private tile for dK.
@@ -277,7 +336,10 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     // own dK column tiles even when TP leaves only one or two head tiles.
     constexpr int dk_warps = D == 128 ? 4 : NW;
     constexpr int n_dc_w   = (ND + dk_warps - 1) / dk_warps;
-    const int row          = blockIdx.x;
+    constexpr bool SWIZZLE_K = D == 128 && NW == 4 && FULL_TILES && IDXB_CHUNK == 16 && !CsrSlots;
+    constexpr bool SW_DBUF   = SWIZZLE_K && SCORE_GLOBAL && IDX_GLOBAL;
+    // Heaviest causal rows (longest valid prefixes) enter first for optimal wave load balancing.
+    const int row = (SWIZZLE_K && B == 1) ? (Sq - 1 - (int)blockIdx.x) : (int)blockIdx.x;
     if (row >= B * Sq) return;
     const int b    = row / Sq;
     const int lane = threadIdx.x & 63;
@@ -295,17 +357,30 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     const bool dk_warp_ok = (warp < dk_warps);
 
     extern __shared__ char smem_raw[];
-    hbf16* k_lds = (hbf16*)smem_raw;  // (IDXB_CHUNK, KLD)
+    // SWIZZLE_K uses 4 slabs x 544 hbf16 (1088 B/slab -> 0.0% LDS BC, 4352 B/buf).
+    // With SW_DBUF (SCORE_GLOBAL && IDX_GLOBAL), double-buffering k_lds (8704 B + 2560 B mask = 11264 B)
+    // stays at 5 CTAs/CU = 20 waves/CU on gfx936 while removing 1 barrier/chunk AND overlapping ALL dK atomics!
+    constexpr int SW_SLAB = 544;
+    constexpr int SW_BUF  = 4 * SW_SLAB;  // 2176 hbf16 = 4352 B
+    constexpr int SW_KMEM = SW_DBUF ? (2 * SW_BUF) : SW_BUF;
+    hbf16* k_lds = (hbf16*)smem_raw;
     const int* idx_lds =
-        IDX_GLOBAL ? idxs + (size_t)row * topk : (const int*)(k_lds + (size_t)IDXB_CHUNK * KLD);  // [topk]
-    float* score = SCORE_GLOBAL ? target + (size_t)row * topk : (float*)(idx_lds + topk);         // [topk]
-    float* red   = (float*)(k_lds + (size_t)IDXB_CHUNK * KLD) + (IDX_GLOBAL ? 0 : topk) +
-                   (SCORE_GLOBAL ? 0 : topk);  // [IDXB_THREADS]
+        IDX_GLOBAL ? idxs + (size_t)row * topk
+                   : (const int*)(SWIZZLE_K ? (k_lds + SW_KMEM) : (k_lds + (size_t)IDXB_CHUNK * KLD));
+    float* score = SCORE_GLOBAL ? target + (size_t)row * topk : (float*)(idx_lds + topk);
+    // For SWIZZLE_K, red (512 B) and w_lds (256 B) are only used before Pass 2 begins, so they alias k_lds!
+    float* red = SWIZZLE_K
+                     ? (float*)k_lds
+                     : ((float*)(k_lds + (size_t)IDXB_CHUNK * KLD) + (IDX_GLOBAL ? 0 : topk) +
+                        (SCORE_GLOBAL ? 0 : topk));
     // Mask tiles: 4 warps x 2 ntiles x (16 heads x 16 keys).  Row stride
     // 20 bf16 (40B) walks 16 distinct LDS bank groups instead of aliasing
     // 4 rows per bank (stride 16 bf16 = 32B rows).
-    hbf16* mask_lds = (hbf16*)(red + IDXB_THREADS);                      // [4][ntiles][16*20]
-    float* w_lds    = (float*)(mask_lds + 4 * (IDXB_CHUNK / 16) * 320);  // [Hq]
+    hbf16* mask_lds =
+        SWIZZLE_K ? (hbf16*)((char*)(k_lds + SW_KMEM) + (IDX_GLOBAL ? 0 : (size_t)topk * sizeof(int)) +
+                             (SCORE_GLOBAL ? 0 : (size_t)topk * sizeof(float)))
+                  : (hbf16*)(red + IDXB_THREADS);
+    float* w_lds = SWIZZLE_K ? (float*)(k_lds + 512) : (float*)(mask_lds + 4 * (IDXB_CHUNK / 16) * 320);
 
     const int* idx_row = idxs + (size_t)row * topk;
     float* trow        = target + (size_t)row * topk;
@@ -347,13 +422,25 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     // global re-loads disappear (same idea as the dk qdk cache).
     uint64_t qa64[ND];
     if (warp_ok) {
-#    pragma unroll
-        for (int kk = 0; kk < ND; kk++) {
+        if constexpr (SWIZZLE_K) {
             const int qrow  = (r0 + r < Hq) ? (r0 + r) : (Hq - 1);
-            const hbf16* qp = (const hbf16*)(q + ((size_t)row * Hq + qrow) * D + kk * 16);
-            uint64_t v      = *(const uint64_t*)(qp + (g << 2));
-            if (r0 + r >= Hq) v = 0;
-            qa64[kk] = v;
+            const hbf16* qp = (const hbf16*)(q + ((size_t)row * Hq + qrow) * D);
+#    pragma unroll
+            for (int z = 0; z < 4; z++) {
+                uint4 qv = *(const uint4*)(qp + z * 32 + g * 8);
+                if (r0 + r >= Hq) qv = make_uint4(0, 0, 0, 0);
+                qa64[2 * z]     = ((const uint64_t*)&qv)[0];
+                qa64[2 * z + 1] = ((const uint64_t*)&qv)[1];
+            }
+        } else {
+#    pragma unroll
+            for (int kk = 0; kk < ND; kk++) {
+                const int qrow  = (r0 + r < Hq) ? (r0 + r) : (Hq - 1);
+                const hbf16* qp = (const hbf16*)(q + ((size_t)row * Hq + qrow) * D + kk * 16);
+                uint64_t v      = *(const uint64_t*)(qp + (g << 2));
+                if (r0 + r >= Hq) v = 0;
+                qa64[kk] = v;
+            }
         }
     }
 
@@ -361,33 +448,58 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     // consumes the current tile, then commits after all readers finish.
     // This exact mapping is used only by D=128 / four-wave kernels.
     constexpr bool SHARED_INDEX = D == 128 && NW == 4 && FULL_TILES && SCORE_GLOBAL && IDX_GLOBAL && IDXB_CHUNK == 16;
+    // 16-lane contiguous row load (256 B/row = 4 rows/wave -> minimal TA tag lookups & 1.17 GB L2!)
+    // committed directly into the swizzled 0%-BC LDS layout (SW_SLAB=544)!
+    const int sw_u              = threadIdx.x;
+    const int sw_row_k          = sw_u >> 4;  // 0..15 (4 distinct rows/wave)
+    const int sw_d8             = sw_u & 15;  // 0..15 (16 lanes = 256 B contiguous)
+    const int sw_z              = sw_d8 >> 2; // 0..3
+    const int sw_unsw_c         = sw_row_k * 32 + (sw_d8 & 3) * 8;
+    const int sw_flat_dst       = sw_z * SW_SLAB + (sw_unsw_c ^ (((sw_unsw_c >> 6) & 7) << 3));
+    const int sw_kb_raw         = r * 32 + g * 8;
+    const int sw_kbase          = sw_kb_raw ^ ((sw_kb_raw >> 6) << 3);
+    const int sw_vl             = lane ^ ((lane >> 3) & 7);
+    const uint32_t adq_perm_sel = (g & 1) ? 0x03020706u : 0x05040100u;
     int current_idx = -1, future_idx = -1;
     if constexpr (SHARED_INDEX) {
         current_idx = r < topk ? idx_lds[r] : -1;
         future_idx  = 16 + r < topk ? idx_lds[16 + r] : -1;
     }
     auto prefetch_k = [&](int ch, uint4* regs, int shared_idx) {
+        if constexpr (SWIZZLE_K) {
+            const int ki = ch * IDXB_CHUNK + sw_row_k;
+            const int ix = SHARED_INDEX ? __shfl(shared_idx, sw_row_k, 64) : (ki < topk ? idx_lds[ki] : -1);
+            regs[0]      = (ki < topk && ix >= 0 && ix < (topk_indices_global ? B * Sk : Sk))
+                               ? *((const uint4*)(k + ((size_t)(topk_indices_global ? 0 : b) * Sk + ix) * D +
+                                                  sw_d8 * 8))
+                               : make_uint4(0, 0, 0, 0);
+        } else {
 #    pragma unroll
-        for (int j = 0; j < IDXB_CHUNK / 16; j++) {
-            const int u     = threadIdx.x + j * IDXB_THREADS;
-            const int row_k = u / 16, d8 = u % 16, ki = ch * IDXB_CHUNK + row_k;
-            int ix;
-            if constexpr (SHARED_INDEX)
-                ix = __shfl(shared_idx, warp * 4 + lane / 16, 64);
-            else
-                ix = ki < topk ? idx_lds[ki] : 0;
-            // Match cuDNN sparse gather: an invalid slot stages a zero key.
-            // Nonzero probabilities at invalid slots must not read key zero.
-            regs[j] = (ki < topk && ix >= 0 && ix < (topk_indices_global ? B * Sk : Sk))
-                          ? *((const uint4*)(k + ((size_t)(topk_indices_global ? 0 : b) * Sk + ix) * D + d8 * 8))
-                          : make_uint4(0, 0, 0, 0);
+            for (int j = 0; j < IDXB_CHUNK / 16; j++) {
+                const int u     = threadIdx.x + j * IDXB_THREADS;
+                const int row_k = u / 16, d8 = u % 16, ki = ch * IDXB_CHUNK + row_k;
+                int ix;
+                if constexpr (SHARED_INDEX)
+                    ix = __shfl(shared_idx, warp * 4 + lane / 16, 64);
+                else
+                    ix = ki < topk ? idx_lds[ki] : 0;
+                // Match cuDNN sparse gather: an invalid slot stages a zero key.
+                // Nonzero probabilities at invalid slots must not read key zero.
+                regs[j] = (ki < topk && ix >= 0 && ix < (topk_indices_global ? B * Sk : Sk))
+                              ? *((const uint4*)(k + ((size_t)(topk_indices_global ? 0 : b) * Sk + ix) * D + d8 * 8))
+                              : make_uint4(0, 0, 0, 0);
+            }
         }
     };
-    auto commit_k = [&](const uint4* regs) {
+    auto commit_k = [&](const uint4* regs, hbf16* k_dst) {
+        if constexpr (SWIZZLE_K) {
+            *((uint4*)(k_dst + sw_flat_dst)) = regs[0];
+        } else {
 #    pragma unroll
-        for (int j = 0; j < IDXB_CHUNK / 16; j++) {
-            const int u                                        = threadIdx.x + j * IDXB_THREADS;
-            *((uint4*)(k_lds + (u / 16) * KLD + (u % 16) * 8)) = regs[j];
+            for (int j = 0; j < IDXB_CHUNK / 16; j++) {
+                const int u                                        = threadIdx.x + j * IDXB_THREADS;
+                *((uint4*)(k_dst + (u / 16) * KLD + (u % 16) * 8)) = regs[j];
+            }
         }
     };
     indexer_sparse_score_grad<SCORE_GLOBAL>(trow, predict + (size_t)row * topk, score, red, topk, c);
@@ -398,12 +510,33 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     for (int dc = 0; dc < ND; dc++) du_fill_fragment(dqacc[dc], 0.0f);
     float dwacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    // The dk Q operand (matrix_b, h x d) is chunk-invariant: cache each
-    // lane's 4 strided elements for all head groups / d-tiles once per block
-    // instead of re-loading them in every chunk (measured: the per-chunk
-    // scalar strided Q loads dominate the dk pass).
+    // The dk Q operand (matrix_b, h x d) is chunk-invariant: for SWIZZLE_K,
+    // transpose the already-loaded qa64 through k_lds (stride 136 = 4352 B -> 0 global loads, 0 branches, 0% BC!).
     hbf16 qdk[n_dc_w][n_warp][4];
-    if (dk_warp_ok) {
+    if constexpr (SWIZZLE_K) {
+        for (int hc = 0; hc < 4; ++hc) {
+            if (warp == hc) {
+#    pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    uint4 qv;
+                    ((uint64_t*)&qv)[0] = qa64[2 * z];
+                    ((uint64_t*)&qv)[1] = qa64[2 * z + 1];
+                    *(uint4*)(k_lds + (size_t)r * 136 + z * 32 + g * 8) = qv;
+                }
+            }
+            idxb_lds_bar();
+#    pragma unroll
+            for (int dl = 0; dl < 2; ++dl) {
+                const int dc        = warp + dl * 4;
+                const hbf16* qp_lds = k_lds + (size_t)(g << 2) * 136 + dc * 16 + r;
+                qdk[dl][hc][0]      = qp_lds[0];
+                qdk[dl][hc][1]      = qp_lds[136];
+                qdk[dl][hc][2]      = qp_lds[272];
+                qdk[dl][hc][3]      = qp_lds[408];
+            }
+            idxb_lds_bar();
+        }
+    } else if (dk_warp_ok) {
 #    pragma unroll
         for (int dl = 0; dl < n_dc_w; dl++) {
             const int dc = warp + dl * dk_warps;
@@ -422,19 +555,31 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
         }
     }
 
+    // Issue tiny 16-lane score & future-idx loads BEFORE prefetch_k so score_prefetch finishes
+    // without waiting on prefetch_k's 128-bit K gathers!
     if constexpr (FAST) {
-        uint4 first_k[2];
-        prefetch_k(0, first_k, current_idx);
-        commit_k(first_k);
-        __syncthreads();
+        if (n_chunks > 0) {
+            uint4 first_k[2];
+            prefetch_k(0, first_k, current_idx);
+            commit_k(first_k, k_lds);
+            idxb_lds_bar();
+        }
     }
+    int k_cur_off = 0;
     for (int chunk = 0; chunk < n_chunks; chunk++) {
         // The full-tile dispatch requires K % 32 == 0. last_key <= K,
         // so every executed chunk owns 32 physical slots. Holes and
         // arbitrary/repeated key indices retain their original checks.
         const int ck     = FULL_TILES ? IDXB_CHUNK : min(IDXB_CHUNK, topk - chunk * IDXB_CHUNK);
         const int ntiles = FULL_TILES ? (IDXB_CHUNK / 16) : (ck + 15) >> 4;
+        hbf16* k_cur     = SW_DBUF ? (k_lds + k_cur_off) : k_lds;
+        hbf16* k_nxt     = SW_DBUF ? (k_lds + (k_cur_off ^ SW_BUF)) : k_lds;
 
+        float score_prefetch[2];
+        if constexpr (FAST && SCORE_GLOBAL && FULL_TILES) {
+#    pragma unroll
+            for (int nt = 0; nt < IDXB_CHUNK / 16; nt++) score_prefetch[nt] = score[chunk * IDXB_CHUNK + nt * 16 + r];
+        }
         int next_idx = -1, after_idx = -1;
         if constexpr (SHARED_INDEX) {
             next_idx      = future_idx;
@@ -466,22 +611,7 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                     k_lds[(size_t)kk * KLD + d] = hbf16(0);
                 }
             }
-            // The whole block cooperatively fills k_lds above and every warp
-            // then reads *other* threads' rows through the QK matrix loads, so
-            // this barrier is required.  Removing it (a leftover probe edit in
-            // the d26e9fd handoff commit) made the dq/dw/dk of every non-FAST
-            // instance (D != 128, or D == 128 with NW 1/3) depend on warp
-            // timing and intermittently exceed tolerance.
             __syncthreads();
-        }
-
-        // One lane-distributed score read per 16-key tile. These immutable
-        // FP32 grad signals are shared by the 16 heads of every wave.
-        // Prefetch before QK; broadcast bits to the original accumulator layout.
-        float score_prefetch[2];
-        if constexpr (FAST && SCORE_GLOBAL && FULL_TILES) {
-#    pragma unroll
-            for (int nt = 0; nt < 2; nt++) score_prefetch[nt] = score[chunk * IDXB_CHUNK + nt * 16 + r];
         }
         DUFragment<accumulator, 16, 16, 16, float> acc[2];
 #    pragma unroll
@@ -489,15 +619,31 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
             if (nt < ntiles) du_fill_fragment(acc[nt], 0.0f);
         }
         if (warp_ok) {
-            for (int kk = 0; kk < ND; kk++) {
-                DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a;
-                *(uint64_t*)&a.x[0] = qa64[kk];
+            if constexpr (SWIZZLE_K) {
+                const hbf16* k_qk_ptr = k_cur + sw_kbase;
 #    pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    if (nt < ntiles) {
-                        DUFragment<matrix_b, 16, 16, 16, hbf16, col_major> bf;
-                        du_load_matrix_sync(bf, k_lds + (size_t)(nt * 16) * KLD + kk * 16, KLD);
-                        du_mma_sync(acc[nt], a, bf, acc[nt]);
+                for (int z = 0; z < 4; z++) {
+                    const uint4 kv = *(const uint4*)(k_qk_ptr + z * SW_SLAB);
+                    DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a0, a1;
+                    DUFragment<matrix_b, 16, 16, 16, hbf16, col_major> b0, b1;
+                    *(uint64_t*)&a0.x[0] = qa64[2 * z];
+                    *(uint64_t*)&a1.x[0] = qa64[2 * z + 1];
+                    *(uint64_t*)&b0.x[0] = ((const uint64_t*)&kv)[0];
+                    *(uint64_t*)&b1.x[0] = ((const uint64_t*)&kv)[1];
+                    du_mma_sync(acc[0], a0, b0, acc[0]);
+                    du_mma_sync(acc[0], a1, b1, acc[0]);
+                }
+            } else {
+                for (int kk = 0; kk < ND; kk++) {
+                    DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a;
+                    *(uint64_t*)&a.x[0] = qa64[kk];
+#    pragma unroll
+                    for (int nt = 0; nt < 2; nt++) {
+                        if (nt < ntiles) {
+                            DUFragment<matrix_b, 16, 16, 16, hbf16, col_major> bf;
+                            du_load_matrix_sync(bf, k_lds + (size_t)(nt * 16) * KLD + kk * 16, KLD);
+                            du_mma_sync(acc[nt], a, bf, acc[nt]);
+                        }
                     }
                 }
             }
@@ -507,136 +653,80 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
         // Store the per-warp (16 h x 16 k) rounded dS tiles to LDS so the
         // transposed (k x h) operand for the dk MMA can be built.
         if (warp_ok) {
-#    pragma unroll
-            for (int nt = 0; nt < 2; nt++) {
-                if (nt < ntiles) {
-                    hbf16* mt = mask_lds + ((size_t)warp * (IDXB_CHUNK / 16) + nt) * 320;
+            if constexpr (SWIZZLE_K) {
+                hbf16* mt            = mask_lds + (size_t)warp * 320;
+                const int sc_pos     = chunk * IDXB_CHUNK + r;
+                const float sc0      = SCORE_GLOBAL ? score_prefetch[0] : (sc_pos < topk ? score[sc_pos] : 0.0f);
+                const bool finite_ds = __all(isfinite(w_h) && isfinite(sc0) && isfinite(sm_scale));
+                if (finite_ds) {
 #    pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const int col = g + 4 * j;
-                        grad_c[nt][j] = 0;
-                        if (col < ck) {
-                            // CuTe SM90: dS = BF16(grad_signal * w * relu_gate).
-                            // Q/K MMAs accumulate FP32; scale is applied after them.
-                            const int pos = chunk * IDXB_CHUNK + nt * 16 + col;
-                            float dsc;
-                            if constexpr (FAST && SCORE_GLOBAL && FULL_TILES)
-                                dsc = __shfl(score_prefetch[nt], g + 4 * j, 64);
-                            else
-                                dsc = pos < topk ? score[pos] : 0.0f;
-                            const float dot = acc[nt].x[j] * sm_scale;
-                            const hbf16 ds  = idxb_rne(dot > 0.0f ? dsc * w_h : 0.0f);
-                            grad_c[nt][j]   = *(const uint16_t*)&ds;
-                            if constexpr (TRANSPOSE_MASK)
-                                mt[(size_t)col * 20 + r] = ds;
-                            else
-                                mt[(size_t)r * 20 + col] = ds;
-                            dwacc[j] += dsc * (dot > 0.0f ? dot : 0.0f);
+                        const int col            = g + 4 * j;
+                        const float dsc          = __shfl(sc0, col, 64);
+                        const float dot          = acc[0].x[j] * sm_scale;
+                        const float val          = dot > 0.0f ? dsc * w_h : 0.0f;
+                        const hbf16 ds           = idxb_rne_finite(val);
+                        grad_c[0][j]             = *(const uint16_t*)&ds;
+                        mt[(size_t)col * 20 + r] = ds;
+                        dwacc[j] += dsc * (dot > 0.0f ? dot : 0.0f);
+                    }
+                } else {
+#    pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const int col            = g + 4 * j;
+                        const float dsc          = __shfl(sc0, col, 64);
+                        const float dot          = acc[0].x[j] * sm_scale;
+                        const float val          = dot > 0.0f ? dsc * w_h : 0.0f;
+                        const hbf16 ds           = idxb_rne(val);
+                        grad_c[0][j]             = *(const uint16_t*)&ds;
+                        mt[(size_t)col * 20 + r] = ds;
+                        dwacc[j] += dsc * (dot > 0.0f ? dot : 0.0f);
+                    }
+                }
+            } else {
+#    pragma unroll
+                for (int nt = 0; nt < 2; nt++) {
+                    if (nt < ntiles) {
+                        hbf16* mt = mask_lds + ((size_t)warp * (IDXB_CHUNK / 16) + nt) * 320;
+#    pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            const int col = g + 4 * j;
+                            grad_c[nt][j] = 0;
+                            if (col < ck) {
+                                // CuTe SM90: dS = BF16(grad_signal * w * relu_gate).
+                                // Q/K MMAs accumulate FP32; scale is applied after them.
+                                const int pos = chunk * IDXB_CHUNK + nt * 16 + col;
+                                float dsc;
+                                if constexpr (FAST && SCORE_GLOBAL && FULL_TILES)
+                                    dsc = __shfl(score_prefetch[nt], g + 4 * j, 64);
+                                else
+                                    dsc = pos < topk ? score[pos] : 0.0f;
+                                const float dot = acc[nt].x[j] * sm_scale;
+                                const hbf16 ds  = idxb_rne(dot > 0.0f ? dsc * w_h : 0.0f);
+                                grad_c[nt][j]   = *(const uint16_t*)&ds;
+                                if constexpr (TRANSPOSE_MASK)
+                                    mt[(size_t)col * 20 + r] = ds;
+                                else
+                                    mt[(size_t)r * 20 + col] = ds;
+                                dwacc[j] += dsc * (dot > 0.0f ? dot : 0.0f);
+                            }
                         }
                     }
                 }
             }
         }
-        __syncthreads();
+        // Drain mask_lds writes only (do NOT stall on prefetch_k or prior dK global atomics!).
+        if constexpr (SWIZZLE_K) idxb_lds_bar();
+        else __syncthreads();
 
-        if constexpr (D == 128 && NW == 4 && FULL_TILES && SCORE_GLOBAL && IDX_GLOBAL && IDXB_CHUNK == 16 &&
-                      !CsrSlots) {
-            idxb_floatx4 av0 = {0, 0, 0, 0}, av1 = {0, 0, 0, 0};
-            // ---- dk: acc += A(k x h) @ Q(h x d); direct per-warp atomics ----
-            // Each warp computes the full h-sum for its own disjoint set of
-            // (nt, dc) tiles, so no cross-warp LDS staging / extra barriers are
-            // needed; Q is read from global (L1-cached) as the matrix_b operand.
-            {
-                DUFragment<accumulator, 16, 16, 16, float> dkacc[2][n_dc_w];
-#    pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-#    pragma unroll
-                    for (int dl = 0; dl < n_dc_w; dl++) du_fill_fragment(dkacc[nt][dl], 0.0f);
-                }
-#    pragma unroll
-                for (int hc = 0; hc < n_warp; hc++) {
-                    const int hbase = hc * 16;
-#    pragma unroll
-                    for (int nt = 0; nt < 2; nt++) {
-                        if (nt < ntiles) {
-                            DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adk;
-                            const hbf16* mt = mask_lds + ((size_t)hc * (IDXB_CHUNK / 16) + nt) * 320;
-                            if constexpr (TRANSPOSE_MASK) {
-                                // Four adjacent heads occupy one aligned 8B
-                                // vector. Preserve the rounded dS bits exactly.
-                                *(uint64_t*)&adk.x[0] = *(const uint64_t*)(mt + (size_t)r * 20 + g * 4);
-                            } else {
-#    pragma unroll
-                                for (int j = 0; j < 4; j++) {
-                                    // A element (row = t = r, col = h) of (t x h).
-                                    // Tile already holds w_h * relu(S) in bf16
-                                    // (phantom-head rows are zero), so load directly.
-                                    adk.x[j] = mt[(size_t)(g * 4 + j) * 20 + r];
-                                }
-                            }
-#    pragma unroll
-                            for (int dl = 0; dl < n_dc_w; dl++) {
-                                const int dc = warp + dl * dk_warps;
-                                if (dc < ND) {
-                                    DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> bf;
-                                    // Phantom heads (h >= Hq, e.g. H=8 with a
-                                    // 16-head tile) must NOT read past the Hq
-                                    // block of q (out-of-bounds at the last row)
-                                    // and their contributions must be zero: the
-                                    // adk operand already carries a zero weight
-                                    // there, so 0 * stale (possibly NaN) would
-                                    // otherwise poison the whole dk row.
-                                    const int hg0    = hbase + (g << 2);
-                                    const int hcl    = (hg0 < Hq) ? hg0 : (Hq - 1);
-                                    const hbf16* qp2 = (const hbf16*)(q + ((size_t)row * Hq + hcl) * D + dc * 16 + r);
-                                    bf.x[0]          = (hg0 < Hq) ? qdk[dl][hc][0] : hbf16(0);
-                                    bf.x[1]          = (hg0 + 1 < Hq) ? qdk[dl][hc][1] : hbf16(0);
-                                    bf.x[2]          = (hg0 + 2 < Hq) ? qdk[dl][hc][2] : hbf16(0);
-                                    bf.x[3]          = (hg0 + 3 < Hq) ? qdk[dl][hc][3] : hbf16(0);
-
-                                    du_mma_sync(dkacc[nt][dl], adk, bf, dkacc[nt][dl]);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Stage both destination indices before the first atomic. The
-                // global-index path otherwise waits for prior atomic returns to
-                // load the second index. Keep compiler-managed return lifetimes.
-                int prefetched_kidx[2];
-                if constexpr (FAST && NW == 4) {
-#    pragma unroll
-                    for (int nt = 0; nt < 2; ++nt)
-                        prefetched_kidx[nt] =
-                            SHARED_INDEX ? current_idx : (nt < ntiles ? idx_lds[chunk * IDXB_CHUNK + nt * 16 + r] : -1);
-                    asm volatile("" ::"v"(prefetched_kidx[0]), "v"(prefetched_kidx[1]) : "memory");
-                }
-                av0 = {sm_scale * dkacc[0][0].x[0], sm_scale * dkacc[0][0].x[1], sm_scale * dkacc[0][0].x[2],
-                       sm_scale * dkacc[0][0].x[3]};
-                av1 = {sm_scale * dkacc[0][1].x[0], sm_scale * dkacc[0][1].x[1], sm_scale * dkacc[0][1].x[2],
-                       sm_scale * dkacc[0][1].x[3]};
-                uint64_t address = (uint64_t)dk_float +
-                                   (((uint64_t)(topk_indices_global ? 0 : b) * Sk + (uint32_t)prefetched_kidx[0]) * D +
-                                    warp * 16 + 4 * g) *
-                                       sizeof(float);
-                const uint64_t mask = __ballot(r < ck && prefetched_kidx[0] >= 0 &&
-                                               prefetched_kidx[0] < (topk_indices_global ? B * Sk : Sk));
-                uint64_t saved;
-                asm volatile("s_and_saveexec_b64 %[saved], %[mask]\n\t"
-                         "global_atomic_add_f32_x4 %[v0], %[addr], %[v0], off glc\n\t"
-                         "global_atomic_add_f32_x4 %[v1], %[addr], %[v1], off offset:256 glc\n\t"
-                         "s_mov_b64 exec, %[saved]"
-                 : [v0] "+v"(av0),[v1] "+v"(av1),[saved] "=&s"(saved),[addr] "+v"(address)
-                 : [mask] "s"(mask) : "exec","memory");
-            }
+        {
             // ---- dq: acc += A(h x k) @ K(k x d); dw: dscore*relu ----
             if (warp_ok) {
 #    pragma unroll
                 for (int nt = 0; nt < 2; nt++) {
                     if (nt < ntiles) {
                         DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adq;
-                        const int kbase = chunk * IDXB_CHUNK + nt * 16;
-                        hbf16* mt0      = mask_lds + ((size_t)warp * (IDXB_CHUNK / 16) + nt) * 320;
+                        hbf16* mt0 = mask_lds + ((size_t)warp * (IDXB_CHUNK / 16) + nt) * 320;
                         if constexpr (FAST) {
                             // The stored dK tile and register dQ operand contain
                             // exactly the same rounded dS values, as in CuTe.
@@ -644,8 +734,8 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                             unsigned a         = unsigned(eb[0]) | (unsigned(eb[1]) << 16);
                             unsigned b         = unsigned(eb[2]) | (unsigned(eb[3]) << 16);
                             unsigned ap = __shfl_xor(a, 16), bp = __shfl_xor(b, 16);
-                            unsigned lo    = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
-                            unsigned hi    = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
+                            unsigned lo    = __builtin_amdgcn_perm(ap, a, adq_perm_sel);
+                            unsigned hi    = __builtin_amdgcn_perm(bp, b, adq_perm_sel);
                             unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
                             if (g & 2)
                                 lo = other;
@@ -656,14 +746,32 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                         } else {
 #    pragma unroll
                             for (int j = 0; j < 4; j++) {
-                                // matrix_a fragment element (row = r, col = g*4+j) of the
-                                // (h x t) A operand. The LDS tile holds BF16(grad_signal *
-                                // w_h * ReLU_gate), shared with the dK contraction.
                                 const int col = g * 4 + j;
                                 adq.x[j]      = (col < ck) ? mt0[(size_t)r * 20 + col] : hbf16(0);
                             }
                         }
-                        if constexpr (FAST) {
+                        if constexpr (SWIZZLE_K) {
+                            typedef unsigned int mat4 __attribute__((ext_vector_type(4)));
+                            mat4 packed[4];
+                            const hbf16* k_dq_ptr = k_cur + sw_vl * 8;
+#    pragma unroll
+                            for (int z = 0; z < 4; z++) {
+                                auto vp   = (__attribute__((address_space(3))) __fp16*)(k_dq_ptr + z * SW_SLAB);
+                                auto vv   = __builtin_amdgcn_ds_read_m32x16f16_alt(vp, 0);
+                                packed[z] = __builtin_bit_cast(mat4, vv);
+                            }
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#    pragma unroll
+                            for (int z = 0; z < 4; z++) {
+                                DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+                                ((uint32_t*)&b0.x[0])[0] = packed[z][0];
+                                ((uint32_t*)&b0.x[0])[1] = packed[z][1];
+                                ((uint32_t*)&b1.x[0])[0] = packed[z][2];
+                                ((uint32_t*)&b1.x[0])[1] = packed[z][3];
+                                du_mma_sync(dqacc[2 * z], adq, b0, dqacc[2 * z]);
+                                du_mma_sync(dqacc[2 * z + 1], adq, b1, dqacc[2 * z + 1]);
+                            }
+                        } else if constexpr (FAST) {
                             typedef unsigned int mat4 __attribute__((ext_vector_type(4)));
                             mat4 packed[4];
 #    pragma unroll
@@ -695,78 +803,13 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                 }
             }
 
-            asm volatile("s_waitcnt vmcnt(0)" : "+v"(av0), "+v"(av1)::"memory");
-        } else {
-            // ---- dq: acc += A(h x k) @ K(k x d); dw: dscore*relu ----
-            if (warp_ok) {
-#    pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    if (nt < ntiles) {
-                        DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adq;
-                        const int kbase = chunk * IDXB_CHUNK + nt * 16;
-                        hbf16* mt0      = mask_lds + ((size_t)warp * (IDXB_CHUNK / 16) + nt) * 320;
-                        if constexpr (FAST) {
-                            // The stored dK tile and register dQ operand contain
-                            // exactly the same rounded dS values, as in CuTe.
-                            const uint16_t* eb = grad_c[nt];
-                            unsigned a         = unsigned(eb[0]) | (unsigned(eb[1]) << 16);
-                            unsigned b         = unsigned(eb[2]) | (unsigned(eb[3]) << 16);
-                            unsigned ap = __shfl_xor(a, 16), bp = __shfl_xor(b, 16);
-                            unsigned lo    = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
-                            unsigned hi    = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
-                            unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
-                            if (g & 2)
-                                lo = other;
-                            else
-                                hi = other;
-                            ((unsigned*)&adq.x[0])[0] = lo;
-                            ((unsigned*)&adq.x[0])[1] = hi;
-                        } else {
-#    pragma unroll
-                            for (int j = 0; j < 4; j++) {
-                                // matrix_a fragment element (row = r, col = g*4+j) of the
-                                // (h x t) A operand. The LDS tile holds BF16(grad_signal *
-                                // w_h * ReLU_gate), shared with the dK contraction.
-                                const int col = g * 4 + j;
-                                adq.x[j]      = (col < ck) ? mt0[(size_t)r * 20 + col] : hbf16(0);
-                            }
-                        }
-                        if constexpr (FAST) {
-                            typedef unsigned int mat4 __attribute__((ext_vector_type(4)));
-                            mat4 packed[4];
-#    pragma unroll
-                            for (int z = 0; z < 4; z++) {
-                                const unsigned addr = (unsigned)(size_t)(k_lds + (size_t)(nt * 16) * KLD + z * 32 +
-                                                                         (lane / 4) * KLD + (lane % 4) * 8);
-                                asm volatile("ds_read_m32x16_b16_alt %0, %1" : "=v"(packed[z]) : "v"(addr) : "memory");
-                            }
-                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#    pragma unroll
-                            for (int z = 0; z < 4; z++) {
-                                DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
-                                ((uint32_t*)&b0.x[0])[0] = packed[z][0];
-                                ((uint32_t*)&b0.x[0])[1] = packed[z][1];
-                                ((uint32_t*)&b1.x[0])[0] = packed[z][2];
-                                ((uint32_t*)&b1.x[0])[1] = packed[z][3];
-                                du_mma_sync(dqacc[2 * z], adq, b0, dqacc[2 * z]);
-                                du_mma_sync(dqacc[2 * z + 1], adq, b1, dqacc[2 * z + 1]);
-                            }
-                        } else {
-#    pragma unroll
-                            for (int dc = 0; dc < ND; dc++) {
-                                DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> bf;
-                                du_load_matrix_sync(bf, k_lds + (size_t)(nt * 16) * KLD + dc * 16, KLD);
-                                du_mma_sync(dqacc[dc], adq, bf, dqacc[dc]);
-                            }
-                        }
-                    }
-                }
+            // Double-buffered SWIZZLE_K: commit next_k into the OTHER k_lds slot BEFORE dK & its global atomics!
+            if constexpr (SW_DBUF) {
+                if (chunk + 1 < n_chunks) commit_k(next_k, k_nxt);
+                if constexpr (SHARED_INDEX) asm volatile("" : "+v"(after_idx));
             }
 
-            // ---- dk: acc += A(k x h) @ Q(h x d); direct per-warp atomics ----
-            // Each warp computes the full h-sum for its own disjoint set of
-            // (nt, dc) tiles, so no cross-warp LDS staging / extra barriers are
-            // needed; Q is read from global (L1-cached) as the matrix_b operand.
+            // ---- dk: acc += A(k x h) @ Q(h x d); direct per-warp fire-and-forget atomics ----
             if (dk_warp_ok) {
                 DUFragment<accumulator, 16, 16, 16, float> dkacc[2][n_dc_w];
 #    pragma unroll
@@ -783,15 +826,10 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                             DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adk;
                             const hbf16* mt = mask_lds + ((size_t)hc * (IDXB_CHUNK / 16) + nt) * 320;
                             if constexpr (TRANSPOSE_MASK) {
-                                // Four adjacent heads occupy one aligned 8B
-                                // vector. Preserve the rounded dS bits exactly.
                                 *(uint64_t*)&adk.x[0] = *(const uint64_t*)(mt + (size_t)r * 20 + g * 4);
                             } else {
 #    pragma unroll
                                 for (int j = 0; j < 4; j++) {
-                                    // A element (row = t = r, col = h) of (t x h).
-                                    // Tile already holds w_h * relu(S) in bf16
-                                    // (phantom-head rows are zero), so load directly.
                                     adk.x[j] = mt[(size_t)(g * 4 + j) * 20 + r];
                                 }
                             }
@@ -800,30 +838,24 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                                 const int dc = warp + dl * dk_warps;
                                 if (dc < ND) {
                                     DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> bf;
-                                    // Phantom heads (h >= Hq, e.g. H=8 with a
-                                    // 16-head tile) must NOT read past the Hq
-                                    // block of q (out-of-bounds at the last row)
-                                    // and their contributions must be zero: the
-                                    // adk operand already carries a zero weight
-                                    // there, so 0 * stale (possibly NaN) would
-                                    // otherwise poison the whole dk row.
-                                    const int hg0    = hbase + (g << 2);
-                                    const int hcl    = (hg0 < Hq) ? hg0 : (Hq - 1);
-                                    const hbf16* qp2 = (const hbf16*)(q + ((size_t)row * Hq + hcl) * D + dc * 16 + r);
-                                    bf.x[0]          = (hg0 < Hq) ? qdk[dl][hc][0] : hbf16(0);
-                                    bf.x[1]          = (hg0 + 1 < Hq) ? qdk[dl][hc][1] : hbf16(0);
-                                    bf.x[2]          = (hg0 + 2 < Hq) ? qdk[dl][hc][2] : hbf16(0);
-                                    bf.x[3]          = (hg0 + 3 < Hq) ? qdk[dl][hc][3] : hbf16(0);
-
+                                    if constexpr (SWIZZLE_K) {
+                                        bf.x[0] = qdk[dl][hc][0];
+                                        bf.x[1] = qdk[dl][hc][1];
+                                        bf.x[2] = qdk[dl][hc][2];
+                                        bf.x[3] = qdk[dl][hc][3];
+                                    } else {
+                                        const int hg0 = hbase + (g << 2);
+                                        bf.x[0]       = (hg0 < Hq) ? qdk[dl][hc][0] : hbf16(0);
+                                        bf.x[1]       = (hg0 + 1 < Hq) ? qdk[dl][hc][1] : hbf16(0);
+                                        bf.x[2]       = (hg0 + 2 < Hq) ? qdk[dl][hc][2] : hbf16(0);
+                                        bf.x[3]       = (hg0 + 3 < Hq) ? qdk[dl][hc][3] : hbf16(0);
+                                    }
                                     du_mma_sync(dkacc[nt][dl], adk, bf, dkacc[nt][dl]);
                                 }
                             }
                         }
                     }
                 }
-                // Stage both destination indices before the first atomic. The
-                // global-index path otherwise waits for prior atomic returns to
-                // load the second index. Keep compiler-managed return lifetimes.
                 int prefetched_kidx[2];
                 if constexpr (FAST && NW == 4) {
 #    pragma unroll
@@ -832,8 +864,8 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                             SHARED_INDEX ? current_idx : (nt < ntiles ? idx_lds[chunk * IDXB_CHUNK + nt * 16 + r] : -1);
                     asm volatile("" ::"v"(prefetched_kidx[0]), "v"(prefetched_kidx[1]) : "memory");
                 }
-// Flush this warp's disjoint tiles directly to the f32 workspace
-// (each (k, d) gets exactly one atomicAdd per block).
+                const size_t dk_stripe_off =
+                    (dk_stripes > 1) ? ((size_t)(row & (dk_stripes - 1)) * (size_t)Sk * D) : 0u;
 #    pragma unroll
                 for (int nt = 0; nt < 2; nt++) {
                     if (nt < ntiles) {
@@ -846,7 +878,8 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                                 const auto slot = size_t(row) * topk + chunk * IDXB_CHUNK + nt * 16 + r;
                                 destination = dk_float + (remap ? size_t(remap[slot]) : slot) * D;
                             } else {
-                                destination = dk_float + ((size_t)(topk_indices_global ? 0 : b) * Sk + kidx) * D;
+                                destination =
+                                    dk_float + dk_stripe_off + ((size_t)(topk_indices_global ? 0 : b) * Sk + kidx) * D;
                             }
 #    pragma unroll
                             for (int dl = 0; dl < n_dc_w; dl++) {
@@ -874,13 +907,25 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                 }
             }
         }
-        __syncthreads();
-        if constexpr (FAST) {
-            if (chunk + 1 < n_chunks) commit_k(next_k);
-            __syncthreads();
+        if constexpr (SW_DBUF) {
+            // Single LDS-only barrier: publishes k_nxt & releases mask_lds without stalling on dK global atomics!
+            idxb_lds_bar();
+            k_cur_off ^= SW_BUF;
             if constexpr (SHARED_INDEX) {
                 current_idx = next_idx;
                 future_idx  = after_idx;
+            }
+        } else {
+            if constexpr (SWIZZLE_K) idxb_lds_bar();
+            else __syncthreads();
+            if constexpr (FAST) {
+                if (chunk + 1 < n_chunks) commit_k(next_k, k_lds);
+                if constexpr (SWIZZLE_K) idxb_lds_bar();
+                else __syncthreads();
+                if constexpr (SHARED_INDEX) {
+                    current_idx = next_idx;
+                    future_idx  = after_idx;
+                }
             }
         }
     }
@@ -889,6 +934,11 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
     if (h < Hq) {
         bf16* dqbase = dq + (size_t)row * Hq * D + (size_t)h * D;
         if constexpr (FAST) {
+            float dq_chk = 0.0f;
+#    pragma unroll
+            for (int dc = 0; dc < ND; dc++)
+                dq_chk += (dqacc[dc].x[0] + dqacc[dc].x[1]) + (dqacc[dc].x[2] + dqacc[dc].x[3]);
+            const bool dq_fin = __all(isfinite(dq_chk) && isfinite(sm_scale));
 // ALT B loads produce adjacent output columns in pairs.
 // Preserve the final conversion, then exchange pairs for 128-bit stores.
 #    pragma unroll
@@ -896,7 +946,8 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
                 uint32_t v[4], x[4], y[4];
 #    pragma unroll
                 for (int z = 0; z < 4; z++)
-                    v[z] = hip_dsa_numeric::bf16_pair(sm_scale * dqacc[dc].x[z], sm_scale * dqacc[dc + 1].x[z]);
+                    v[z] = dq_fin ? idxb_bf16_pair_finite(sm_scale * dqacc[dc].x[z], sm_scale * dqacc[dc + 1].x[z])
+                                  : hip_dsa_numeric::bf16_pair(sm_scale * dqacc[dc].x[z], sm_scale * dqacc[dc + 1].x[z]);
 #    pragma unroll
                 for (int z = 0; z < 4; z++) {
                     uint32_t peer = __shfl_xor(v[z ^ 1], 16);
@@ -970,11 +1021,10 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
 
 template<int D, int NW, bool FULL_TILES = false, bool SCORE_GLOBAL = false, bool IDX_GLOBAL = false,
          typename GradScale = float, bool CsrSlots = false>
-__global__ static void __launch_bounds__(IDXB_THREADS,
-                                         ((D == 128 && (NW == 2 || (NW == 4 && SCORE_GLOBAL && IDX_GLOBAL))) ? 1 : 2))
+__global__ static void __launch_bounds__(IDXB_THREADS, ((D == 128 && NW == 2) ? 1 : 2))
     indexer_bwd_sparse_mmac_kernel(const bf16*, const bf16*, const bf16*, float*, const float*, const int*, bf16*,
                                    bf16*, float*, bf16*, int*, int, int, int, int, int, float, float, GradScale, bool,
-                                   const unsigned* = nullptr) {
+                                   const unsigned* = nullptr, int = 1) {
 }
 
 #endif
@@ -2131,10 +2181,20 @@ static __global__ __launch_bounds__(256, 1) void idxb_ordered_sparse_dk(
 
 // Large dk outputs should not be converted by one last CTA.
 template<bool SWIZZLED = false>
-__global__ static void indexer_dk_cast_kernel(const float* src, bf16* dst, size_t n4) {
+__global__ static void indexer_dk_cast_kernel(const float* src, bf16* dst, size_t n4, int stripes = 1) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
-        const float4 v        = idxb_cast_load<SWIZZLED>((const float4*)src, i);
+        float4 v = idxb_cast_load<SWIZZLED>((const float4*)src, i);
+        if (stripes > 1) {
+            const float4* base = (const float4*)src;
+            for (int s = 1; s < stripes; ++s) {
+                const float4 vs = idxb_cast_load<SWIZZLED>(base + (size_t)s * n4, i);
+                v.x += vs.x;
+                v.y += vs.y;
+                v.z += vs.z;
+                v.w += vs.w;
+            }
+        }
         const uint64_t packed = (uint64_t)float_to_bf16(v.x) | ((uint64_t)float_to_bf16(v.y) << 16) |
                                 ((uint64_t)float_to_bf16(v.z) << 32) | ((uint64_t)float_to_bf16(v.w) << 48);
         ((uint64_t*)dst)[i]   = packed;
@@ -3150,6 +3210,10 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
         }
     } else if constexpr ((Implementation::kCachedScores || Implementation::kCachedScoresCast)) {
         shm -= (size_t)topk * (sizeof(float) + sizeof(int));
+        if constexpr (NW == 4) {
+            // Double-buffered SWIZZLE_K: 2*4352 B k_lds + 2560 B mask_lds = 11264 B (5 CTAs/CU = 20 waves/CU!)
+            shm = 2 * 4352 + 4 * (IDXB_CHUNK / 16) * 320 * 2;
+        }
         {
             const hipError_t status =
                 hipFuncSetAttribute((const void*)indexer_bwd_sparse_mmac_kernel<128, NW, true, true, true, GradScale>,
@@ -3183,7 +3247,30 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
                                           index_score, topk_indices, (bf16*)dq, (bf16*)dw, (float*)dk_float, (bf16*)dk,
                                           kernel_done_count, B, Sq, Sk, Hq, topk, sm_scale, loss_coeff, grad_loss,
                                           topk_indices_global);
-    } else if constexpr ((Implementation::kAligned || Implementation::kAlignedCast)) {
+    } else if constexpr (Implementation::kAlignedCast) {
+        // Double-buffered SWIZZLE_K + SCORE_GLOBAL + IDX_GLOBAL + 8-stripe dK:
+        // 2*4352 B k_lds + 2560 B mask_lds = 11264 B (5 CTAs/CU = 20 waves/CU on gfx936!)
+        const size_t sw_shm  = 2 * 4352 + 4 * (IDXB_CHUNK / 16) * 320 * 2;
+        const int dk_stripes = ftrain::bf16IndexerBwdSparseDkStripes(B, Sq, Sk, D);
+        {
+            const hipError_t status =
+                hipFuncSetAttribute((const void*)indexer_bwd_sparse_mmac_kernel<128, 4, true, true, true, GradScale>,
+                                    hipFuncAttributeMaxDynamicSharedMemorySize, (int)sw_shm);
+            if (status != hipSuccess) {
+                throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "hipFuncSetAttribute failed: %s",
+                                        hipGetErrorString(status));
+            }
+        }
+        INDEXER_BWD_SPARSE_CHECKED_LAUNCH((indexer_bwd_sparse_mmac_kernel<128, 4, true, true, true, GradScale>), grid,
+                                          IDXB_THREADS, sw_shm, stream, (const bf16*)index_q, (const bf16*)weights,
+                                          (const bf16*)index_k, attn_score, index_score, topk_indices, (bf16*)dq,
+                                          (bf16*)dw, (float*)dk_float, (bf16*)dk, kernel_done_count, B, Sq, Sk, Hq,
+                                          topk, sm_scale, loss_coeff, grad_loss, topk_indices_global, nullptr,
+                                          dk_stripes);
+    } else if constexpr (Implementation::kAligned) {
+        // Single-buffered SWIZZLE_K: 4352 B k_lds + idx_lds + score + mask_lds (11008 B <= 12 KB!)
+        const size_t sw_shm = 4352 + (size_t)topk * (sizeof(int) + sizeof(float)) + 4 * (IDXB_CHUNK / 16) * 320 * 2;
+        if (sw_shm > shm) shm = sw_shm;
         {
             const hipError_t status =
                 hipFuncSetAttribute((const void*)indexer_bwd_sparse_mmac_kernel<128, 4, true, false, false, GradScale>,
@@ -3222,15 +3309,16 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
     }
 
     if constexpr (parallel_cast) {
-        const size_t n4 = dk_elements / 4;
+        const size_t n4      = dk_elements / 4;
+        const int dk_stripes = Implementation::kAlignedCast ? ftrain::bf16IndexerBwdSparseDkStripes(B, Sq, Sk, D) : 1;
         // Match the producer's constexpr FAST layout (D128, NW1/2/4).
         // This decodes the accumulator storage; the two casts are not interchangeable algorithms.
         if constexpr (WIDTH == 128 && (NW == 1 || NW == 2 || NW == 4)) {
             INDEXER_BWD_SPARSE_CHECKED_LAUNCH((indexer_dk_cast_kernel<true>), dim3((n4 + 255) / 256), 256, 0, stream,
-                                              (const float*)dk_float, (bf16*)dk, n4);
+                                              (const float*)dk_float, (bf16*)dk, n4, dk_stripes);
         } else {
             INDEXER_BWD_SPARSE_CHECKED_LAUNCH((indexer_dk_cast_kernel<false>), dim3((n4 + 255) / 256), 256, 0, stream,
-                                              (const float*)dk_float, (bf16*)dk, n4);
+                                              (const float*)dk_float, (bf16*)dk, n4, dk_stripes);
         }
     }
     return true;

@@ -32,6 +32,10 @@ inline constexpr bool bf16IndexerBwdSparseUsesQueryTiles(int batch, int rows, in
     return batch == 1 && ((rows >= 2048 && keys == 1024 && topk == 1024) ||
                           (rows == 4096 && keys == 4096 && topk == 2048));
 }
+inline constexpr int bf16IndexerBwdSparseDkStripes(int batch, int query_length, int key_length, int head_dim) noexcept {
+    // 8 stripes x (1024 x 128 x 4 B) = 4 MB fits comfortably in 8 MB L2 alongside Q/K and cuts 2048-way atomic L1 stall 8x.
+    return (batch == 1 && head_dim == 128 && query_length >= 1024 && key_length <= 2048) ? 8 : 1;
+}
 void bf16IndexerBwdSparseZeroWorkspace(FTrainStream stream, void* memory, std::uint64_t bytes);
 std::uint64_t bf16IndexerBwdSparseCsrWorkspaceBytes(int rows, int keys);
 using Bf16IndexerBwdSparseLaunch = bool (*)(FTrainStream stream, const void* index_q, const void* weights,

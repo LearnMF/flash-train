@@ -665,10 +665,12 @@ TEST_F(Bf16SparseAttnBwdOrdinaryModeTest, HiddenSchedulesAreNamedAndFilteredBefo
             if (had_memory) setenv(DSA_BWD_WORKSPACE, memory.c_str(), 1); else unsetenv(DSA_BWD_WORKSPACE);
         }
     } restore;
+    const bool is_gfx93x = sparse_attn_bwd::isDeviceArch(0, {"gfx936", "gfx938"});
     struct Case { std::int64_t t, h, d, v, sk, k; bool lengths, cached, low; const char* suffix; };
     const Case cases[] = {
         {4096, 64,  512, 512, 5120, 1152, true,  true,  false, "CachedCompact"         },
         {4096, 64,  512, 512, 5120, 1152, false, true,  false, "CachedGrouped"         },
+        {4096, 64,  512, 512, 5120, 640,  false, true,  false, is_gfx93x ? "Csa2Fast" : "Cached"},
         {4095, 64,  512, 512, 5120, 1152, true,  true,  false, "CachedLocalAligned"    },
         {4097, 64,  512, 512, 5121, 1152, true,  true,  false, "CachedLocal"           },
         {2047, 64,  512, 512, 5120, 1152, true,  true,  false, "Cached"                },
@@ -705,7 +707,7 @@ TEST_F(Bf16SparseAttnBwdOrdinaryModeTest, HiddenSchedulesAreNamedAndFilteredBefo
         const auto records = SparseAttnBwdFamily::makeRecords();
         ASSERT_EQ(names.front(), std::string("Bf16SparseAttnBwd") + test.suffix);
         ASSERT_EQ(std::set<std::string>(names.begin(),names.end()).size(), names.size());
-        ASSERT_EQ(names.size(), 19U);
+        ASSERT_EQ(names.size(), 20U);
         EXPECT_EQ(names.back(), "Bf16SparseAttnBwdLongOrdered");
         bool first_applicable = true;
         for (const auto& name : names) {
@@ -723,6 +725,12 @@ TEST_F(Bf16SparseAttnBwdOrdinaryModeTest, HiddenSchedulesAreNamedAndFilteredBefo
                 }
                 if (name == "Bf16SparseAttnBwdLongOrdered") {
                     EXPECT_FALSE(record->isApplicable(problem, Constraints{0}).isSuccess());
+                }
+                if (name == "Bf16SparseAttnBwdCsa2Fast") {
+                    EXPECT_EQ(record->isApplicable(problem, Constraints{0}).isSuccess(),
+                              is_gfx93x && test.cached && !test.lengths && test.d == 512 && test.v == 512 &&
+                              test.h == 64 && test.k == 640 && test.t >= 256 && test.sk > test.t &&
+                              (test.sk - test.t) <= 2048);
                 }
                 if (name == "Bf16SparseAttnBwdCachedCompact") {
                     EXPECT_EQ(record->isApplicable(problem,Constraints{0}).isSuccess(),

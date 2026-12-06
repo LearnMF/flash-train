@@ -658,6 +658,36 @@ FTRAIN_API FTrainStatus ftrainKdaBackwardGetWorkspaceBytes(const FTrainKdaBackwa
 FTRAIN_API FTrainStatus ftrainKdaBackward(const FTrainKdaBackwardTensors* tensors, FTrainKdaAttributes attributes,
                                           void* workspace, uint64_t workspace_bytes, FTrainStream stream);
 
+/** @brief Executes BF16 CSA2 sparse attention forward while saving FP16 scaled logits for backward fusion. */
+FTRAIN_API FTrainStatus ftrainSparseAttnFwdIndexerCsa2SaveScores(
+    const void* q, const void* kv, const float* attn_sink, const int* topk_idxs, void* out, float* max_logits,
+    float* lse, float* lse_indexer, void* scores_fp16, int T, int T_kv, float softmax_scale, FTrainStream stream);
+
+/** @brief Queries workspace bytes for fused CSA2 sparse attention backward (+ optional teacher target). */
+FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastQueryWorkspace(int tokens, int kv_tokens, uint64_t* workspace_bytes);
+
+/** @brief Executes BF16 CSA2 sparse attention backward while fusing teacher target computation in one pass. */
+FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastWithTarget(
+    const void* q, const void* kv, const void* out, const void* dout, const float* lse, const float* attn_sink,
+    const int* topk_idxs, const float* index_lse, void* dq, void* dkv, float* dsink, float* target_out, void* workspace,
+    int T, int T_kv, float softmax_scale, FTrainStream stream);
+
+/** @brief Executes BF16 CSA2 sparse attention backward + target using saved FP16 forward logits (fuses stats + dQ). */
+FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastFromScoresWithTarget(
+    const void* q, const void* kv, const void* out, const void* dout, const float* lse, const float* attn_sink,
+    const int* topk_idxs, const float* index_lse, const void* scores_fp16, void* dq, void* dkv, float* dsink,
+    float* target_out, void* workspace, int T, int T_kv, float softmax_scale, FTrainStream stream);
+
+/** @brief Computes sparse indexer softmax predictions and mean KL divergence from Top-K values and target. */
+FTRAIN_API FTrainStatus ftrainIndexerPredictAndKlLoss(const float* topk_vals, const int* topk_idxs, const float* target,
+                                                      float* predict, float* loss, int T, int K, FTrainStream stream);
+
+/** @brief Fused BF16 indexer forward + per-row Top-K (+ optional causal sliding-window indices). */
+FTRAIN_API FTrainStatus ftrainIndexerFwdTopkIndices(const void* q, const void* k, const void* w, int* out_ids,
+                                                    float* out_vals, int* out_indices, int B, int T, int S, int H,
+                                                    int D, int ratio, float sm_scale, int top_k, int window_size,
+                                                    FTrainStream stream);
+
 #ifdef __cplusplus
 }
 #endif

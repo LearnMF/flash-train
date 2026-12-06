@@ -30,6 +30,7 @@ std::vector<std::shared_ptr<const Primitive<CSACompressorBwdProblem>>> CSACompre
             std::make_shared<Bf16CSACompressorBwdShortRows1>(),
             std::make_shared<Bf16CSACompressorBwdShortRows4>(),
             std::make_shared<Bf16CSACompressorBwdShortR2Rows4>(),
+            std::make_shared<Bf16CSACompressorBwdShortReduced>(),
             std::make_shared<Bf16CSACompressorBwdOrdered>()};
 }
 

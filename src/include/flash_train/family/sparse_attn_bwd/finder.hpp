@@ -73,6 +73,10 @@ struct SparseAttnBwdRegistrationOrderFinder final {
                 } else {
                     schedule = S % 8 == 0 ? "CachedLocalAligned" : "CachedLocal";
                 }
+            } else if (D == 512 && problem.getValueDim() == 512 && H == 64 && K == 640 && T >= 256 && S > T &&
+                       (S - T) <= 2048 && problem.getTopkLengthAddress() == nullptr &&
+                       sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
+                schedule = "Csa2Fast";
             } else if (D == 512 && H == 128 && K < 1024) {
                 schedule = "CachedNoPrefetch";
             }
@@ -93,7 +97,7 @@ struct SparseAttnBwdRegistrationOrderFinder final {
             candidates.insert(candidates.begin(), "Bf16SparseAttnBwdLongOrdered");
         }
         for (const char* suffix :
-             {"", "Packed", "Cached", "CachedLowMemory", "RegisterFused", "PackedSplit", "CachedNoPrefetch",
+             {"", "Packed", "Cached", "Csa2Fast", "CachedLowMemory", "RegisterFused", "PackedSplit", "CachedNoPrefetch",
               "CachedLocal", "CachedLocalAligned", "CachedGrouped", "CachedCompact", "CachedGlmPair", "CachedGlmLocal",
               "CachedPadded", "CachedGlobalIndices", "CachedNoPrefetchGlobalIndices", "CachedGlm",
               "CachedGlmGlobalIndices"}) {

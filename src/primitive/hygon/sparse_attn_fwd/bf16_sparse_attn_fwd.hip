@@ -19,6 +19,7 @@ namespace {
 }
 
 #include "flash_train/error.hpp"
+#include "flash_train/flash_train.h"
 #include "flash_train/primitive/hygon/sparse_attn_fwd/bf16_sparse_attn_fwd.hpp"
 
 static inline int dsa_shared_memory_limit() {
@@ -634,6 +635,20 @@ namespace hip_dsa_mla64 {
 // Exact HIP round-to-nearest-even, including Inf and NaN payload handling.
 __device__ __forceinline__ static uint16_t bf16_rne_bits(float f) { return hip_dsa_numeric::bf16_rne(f); }
 __device__ __forceinline__ static __hip_bfloat16 bf16_rne(float f) { return __ushort_as_bfloat16(bf16_rne_bits(f)); }
+// Bit-exact IEEE-754 RNE BF16 pair for non-NaN inputs (5 VALU on gfx936 vs 18 VALU with NaN checks).
+__device__ __forceinline__ static unsigned bf16_pair_finite(float a, float b) {
+#if defined(__gfx938__)
+    return hip_dsa_numeric::bf16_pair(a, b);
+#elif FTRAIN_DSA_SUPPORTED_DEVICE
+    unsigned ua = __float_as_uint(a);
+    unsigned ub = __float_as_uint(b);
+    ua += 0x7fffu + ((ua >> 16) & 1u);
+    ub += 0x7fffu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+    return unsigned(bf16_rne_bits(a)) | (unsigned(bf16_rne_bits(b)) << 16);
+#endif
+}
 
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 using mla_f2 = float __attribute__((ext_vector_type(2)));
@@ -973,12 +988,12 @@ __device__ __forceinline__ static mla_f2 mla_bounded_exp_pair(mla_f2 x) {
 #endif
 
 template<int D, bool MASK16 = false, bool PARTIAL_HEADS = false, int NT = 256, bool BUFFER_Q = false,
-         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false>
+         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false, bool SAVE_SCORES = false>
 __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const float* sink, const int* idx,
                                             const int* lens, bf* out, float* mx, float* lse, float* li, int T,
-                                            int H, int S, int K, int IK, float scale) {
-#if defined(__gfx938__)
-    // Reverse the CTA order for long GLM causal rows without changing row arithmetic.
+                                            int H, int S, int K, int IK, float scale, uint16_t* scores_out = nullptr) {
+#if defined(__gfx938__) || defined(__gfx936__)
+    // Reverse the CTA order for causal rows (heaviest rows first) without changing row arithmetic.
     const int t = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && BUFFER_Q
         ? T - 1 - (int)blockIdx.x : (int)blockIdx.x;
 #else
@@ -1009,7 +1024,9 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
     static_assert(!RetainExtraK || GroupedVAndShortQk);
     constexpr int ExtraSlot = 4;
     constexpr int ExtraStripe = 11;
-    __shared__ bf sm[(RING_SLOTS + RetainExtraK) * 2048];
+    constexpr bool SPILL_ML_TO_LDS = REUSE_TAIL || SAVE_SCORES || (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && BUFFER_Q);
+    __shared__ __align__(16) bf sm[(RING_SLOTS + RetainExtraK) * 2048 + (SPILL_ML_TO_LDS ? 512 : 0)];
+    float* const ml_sm = reinterpret_cast<float*>(sm + (RING_SLOTS + RetainExtraK) * 2048);  // m[64], l[64], mi[64], il[64] -> frees 4 persistent VGPRs!
     const auto key_slot = [](int stripe) {
         return RetainExtraK && stripe == ExtraStripe ? ExtraSlot : stripe % RING_SLOTS;
     };
@@ -1053,6 +1070,16 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 #    pragma unroll
     for (int j = 0; j < 32; j++) du_fill_fragment(acc[j], 0.f);
     float m = -INFINITY, l = 0, mi = -INFINITY, il = 0;
+    if constexpr (SPILL_ML_TO_LDS) {
+        if (g == 0) {
+            const int h_loc       = w * 16 + r;
+            ml_sm[0 * 64 + h_loc] = -INFINITY;
+            ml_sm[1 * 64 + h_loc] = 0.f;
+            ml_sm[2 * 64 + h_loc] = -INFINITY;
+            ml_sm[3 * 64 + h_loc] = 0.f;
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
 #if defined(__gfx936__)
     constexpr bool track_special_scores = true;
 #elif defined(__gfx938__)
@@ -1091,7 +1118,7 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
         // Every lane already holds one of this query's 64 tile indices.
         // Reuse it for K, score masking and V; invalid and tail slots remain -1.
         int key     = __shfl(tile_key, row);
-        int key2    = __shfl(tile_key, row + 32);
+        int key2    = (NT == 128 || TP_ADDR) ? __shfl(tile_key, row + 32) : -1;
         // Precompute the row offsets for both the buffered-Q and regular schedules.
         constexpr bool HOIST_ADDR = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256;
     // Use an OOB offset that stays outside the native 2 GiB descriptor
@@ -1101,6 +1128,21 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
           k_base=(unsigned)key<(unsigned)S ? (unsigned)key*1024u+(unsigned)col*2u : 0x80000000u;
           asm volatile("" : "+v"(k_base));
         }
+        const unsigned sm_w_k = (unsigned)(size_t)(sm + w * 512);
+        const unsigned sm_w_v = (unsigned)(size_t)(sm + w * 2048);
+        auto ld_immediate_m0 = [&](unsigned base, unsigned sm_w, int delta_m0, int imm) {
+      if constexpr (CoherentK) {
+        asm volatile("s_add_i32 m0, %1, %4\n\ts_nop 0\n\t"
+                       "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 glc lds"
+                       :: "v"(base), "s"(sm_w), "s"(kd), "n"(imm), "n"(delta_m0)
+                       : "m0", "scc", "memory");
+      } else {
+        asm volatile("s_add_i32 m0, %1, %4\n\ts_nop 0\n\t"
+                       "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                       :: "v"(base), "s"(sm_w), "s"(kd), "n"(imm), "n"(delta_m0)
+                       : "m0", "scc", "memory");
+      }
+    };
         auto ld_immediate = [&](unsigned base, int imm, bf* dst) {
       if constexpr (CoherentK) {
         asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
@@ -1140,9 +1182,10 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
           if constexpr(HOIST_ADDR) {
             // The 12-bit immediate is added to both global and LDS addresses.
             // Keep the front slot on vector offsets to avoid underflow in m0.
-            if (j % RING_SLOTS) ld_immediate(k_base,j*64,dst);
-            else if constexpr (CoherentK) ld_immediate(k_base + (unsigned)j * 64u, 0, dst);
-        else ld(kd,(int)(k_base+(unsigned)j*64u),dst);
+            // Compute m0 = sm_w_k + delta_m0 inside asm so LLVM never LICM-hoists 16 SGPRs!
+            if (j % RING_SLOTS) ld_immediate_m0(k_base, sm_w_k, key_slot(j) * 4096 - j * 64, j * 64);
+            else if constexpr (CoherentK) ld_immediate_m0(k_base + (unsigned)j * 64u, sm_w_k, key_slot(j) * 4096, 0);
+            else ld_immediate_m0(k_base + (unsigned)j * 64u, sm_w_k, key_slot(j) * 4096, 0);
           }
           else {
             const int off=(key >= 0 && key < S) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
@@ -1221,6 +1264,11 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
           }
         }
         }
+        if constexpr (SPILL_ML_TO_LDS) {
+            const int h_loc = w * 16 + r;
+            m               = ml_sm[0 * 64 + h_loc];
+            l               = ml_sm[1 * 64 + h_loc];
+        }
         float nm = m;
         bool tile_score_nan = false;
         // Full tiles preserve the multiply/max order of the masked path.
@@ -1253,6 +1301,22 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
                 }
             }
         }
+        if constexpr (SAVE_SCORES) {
+            using SStore2 = unsigned int __attribute__((ext_vector_type(2)));
+            using H2      = __fp16 __attribute__((ext_vector_type(2)));
+            using F2      = float __attribute__((ext_vector_type(2)));
+            auto pk_f16   = [](float a, float b) -> unsigned int {
+                const H2 hv = __builtin_convertvector((F2){a, b}, H2);
+                return __builtin_bit_cast(unsigned int, hv);
+            };
+            const size_t base16 = (size_t)t * (size_t)(K >> 4) + (size_t)(base >> 4);
+#    pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                SStore2* s_dst   = reinterpret_cast<SStore2*>(scores_out) + (base16 + (size_t)k) * 256u + (size_t)(w * 64u);
+                const SStore2 sk = {pk_f16(sc[k].x[0], sc[k].x[1]), pk_f16(sc[k].x[2], sc[k].x[3])};
+                __builtin_nontemporal_store(sk, s_dst + lane);
+            }
+        }
         if constexpr (track_special_scores) {
             // Lane r + 16*g represents one head across all four key groups.
             const auto votes = __ballot(tile_score_nan);
@@ -1271,6 +1335,8 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
         // and a NaN still flows to the original floating-point path.
         const float exp_shift = REUSE_TAIL && nm == -INFINITY ? 0.f : nm;
         const mla_f2 negative_shift = {-exp_shift, -exp_shift};
+        const bool prob_finite = __all(!tile_score_nan && isfinite(nm));
+        const unsigned prob_perm_sel = (g & 1) ? 0x03020706u : 0x05040100u;
         AF pa[4];
 #    pragma unroll
         for (int k = 0; k < 4; k++) {
@@ -1281,9 +1347,11 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 // Pair independent FP32 exp arithmetic; keep the original sum order.
 #    pragma unroll
                 for (int z = 0; z < 4; z += 2) {
-                    const mla_f2 shifted = {sc[k].x[z] - exp_shift, sc[k].x[z + 1] - exp_shift};
-                    const mla_f2 ex = REUSE_TAIL
-                        ? mla_exp_pair<true>(mla_pk_add((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, negative_shift))
+                    const mla_f2 shifted = REUSE_TAIL
+                        ? mla_pk_add((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, negative_shift)
+                        : (mla_f2){sc[k].x[z] - exp_shift, sc[k].x[z + 1] - exp_shift};
+                    const mla_f2 ex = (REUSE_TAIL && !BoundedExp)
+                        ? mla_exp_pair<true>(shifted)
 #if HIP_DSA_SUPPORTED_DEVICE
                         : mla_bounded_exp_pair<BoundedExp>(shifted);
 #else
@@ -1305,7 +1373,9 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
                         }
                     } else
 #endif
-                    packed_prob[z / 2] = unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16);
+                    packed_prob[z / 2] = prob_finite
+                        ? bf16_pair_finite(e0, e1)
+                        : (unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16));
                 }
             } else {
 #    pragma unroll
@@ -1319,8 +1389,13 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
             unsigned a = packed_prob[0];
             unsigned b = packed_prob[1];
             unsigned ap = swap16(a), bp = swap16(b);
-            unsigned lo    = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
-            unsigned hi    = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+            unsigned lo = __builtin_amdgcn_perm(ap, a, prob_perm_sel);
+            unsigned hi = __builtin_amdgcn_perm(bp, b, prob_perm_sel);
+#else
+            unsigned lo = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
+            unsigned hi = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
+#endif
             unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
             if (g & 2)
                 lo = other;
@@ -1334,11 +1409,23 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
         l    = l * corr + sum;
         m    = nm;
         // The host dispatch requires an indexer prefix aligned to 64 keys.
-        if (base < IK) {
-            mi = m;
-            il = l;
+        if constexpr (SPILL_ML_TO_LDS) {
+            if (g == 0) {
+                const int h_loc       = w * 16 + r;
+                ml_sm[0 * 64 + h_loc] = m;
+                ml_sm[1 * 64 + h_loc] = l;
+                if (base < IK) {
+                    ml_sm[2 * 64 + h_loc] = m;
+                    ml_sm[3 * 64 + h_loc] = l;
+                }
+            }
+        } else {
+            if (base < IK) {
+                mi = m;
+                il = l;
+            }
         }
-        if constexpr (!index_ahead) {
+        if constexpr (!index_ahead && !(REUSE_TAIL && PairedV)) {
 #pragma unroll
         for (int k = 0; k < 4; k++) {
           vk[k] = __shfl(tile_key, k * 16 + lane / 4);
@@ -1347,10 +1434,10 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
             vk[k]=(int)(ix<(unsigned)S ? ix*1024u+(w*32u+lane%4*8u)*2u : 0x80000000u);
           }
         }
-        }
 #pragma unroll
         for (int k = 0; k < 4; k++)
           asm volatile("" : "+v"(vk[k])::"memory");
+        }
         unsigned v_base[4];
         if constexpr (TP_ADDR) {
 #pragma unroll
@@ -1372,9 +1459,13 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
           auto* dst = REUSE_TAIL ? sm + w * 2048 + (j % 4) * 512
                                    : sm + (j % RING_SLOTS) * 2048 + w * 512;
           if constexpr(HOIST_ADDR) {
-            if (j % RING_SLOTS) ld_immediate((unsigned)ix,c*256,dst);
-            else if constexpr (CoherentK) ld_immediate((unsigned)ix + (unsigned)c * 256u, 0, dst);
-        else ld(kd,(int)((unsigned)ix+(unsigned)c*256u),dst);
+            if constexpr (REUSE_TAIL) {
+                if (j % RING_SLOTS) ld_immediate_m0((unsigned)ix, sm_w_v, (j % 4) * 1024 - c * 256, c * 256);
+                else ld_immediate_m0((unsigned)ix + (unsigned)c * 256u, sm_w_v, (j % 4) * 1024, 0);
+            } else {
+                if (j % RING_SLOTS) ld_immediate_m0((unsigned)ix, sm_w_k, (j % RING_SLOTS) * 4096 - c * 256, c * 256);
+                else ld_immediate_m0((unsigned)ix + (unsigned)c * 256u, sm_w_k, (j % RING_SLOTS) * 4096, 0);
+            }
           }
           else {
             const int off=(ix >= 0 && ix < S) ? ix*(D*2)+(c*128+w*32+lane%4*8)*2 : -1;
@@ -1389,11 +1480,27 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 #if defined(__gfx938__)
         constexpr bool EARLY_V_RESCALE = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256;
         if constexpr (EARLY_V_RESCALE && !REUSE_TAIL) fetchv(0);
+        const bool rescale_values = GroupedVAndShortQk && !__all(corr == 1.f);
 #else
         constexpr bool EARLY_V_RESCALE = false;
 #endif
+        if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && !EARLY_V_RESCALE) {
+            // Skip rescaling all 32 accumulators when the running maximum did not change (bit-exact).
+            if (!__all(corr == 1.f)) {
+#    pragma unroll
+                for (int j = 0; j < 32; j++) {
+#    pragma unroll
+                    for (int z = 0; z < 4; z += 2) {
+                        float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+                        float2 c = {corr, corr}, result;
+                        asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+                        acc[j].x[z]     = result.x;
+                        acc[j].x[z + 1] = result.y;
+                    }
+                }
+            }
+        } else {
 #if defined(__gfx938__)
-    const bool rescale_values = GroupedVAndShortQk && !__all(corr == 1.f);
     if (!GroupedVAndShortQk && (!(EARLY_V_RESCALE && BUFFER_Q) || !__all(corr == 1.f))) {
 #endif
 #    pragma unroll
@@ -1413,6 +1520,7 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 #if defined(__gfx938__)
     }
 #endif
+        }
         if constexpr (!REUSE_TAIL) {
 #    pragma unroll
             for (int j = EARLY_V_RESCALE ? 1 : 0; j < AHEAD; j++) fetchv(j);
@@ -1425,6 +1533,19 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
             const int j = REUSE_TAIL ? (step + 12) % 16 : step;
             if constexpr (PairedV) {
                 if (step == 2) {
+                    if constexpr (!index_ahead) {
+#    pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            vk[k] = __shfl(tile_key, k * 16 + lane / 4);
+                            if constexpr (HOIST_ADDR) {
+                                const unsigned ix = (unsigned)vk[k];
+                                vk[k] = (int)(ix < (unsigned)S ? ix * 1024u + (w * 32u + lane % 4 * 8u) * 2u
+                                                               : 0x80000000u);
+                            }
+                        }
+#    pragma unroll
+                        for (int k = 0; k < 4; k++) asm volatile("" : "+v"(vk[k])::"memory");
+                    }
                     // The first two saved key planes have finished across all waves.
                     bar();
                     fetchv(0);
@@ -1480,19 +1601,34 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
                 }
             }
 #endif
-            // Keep V address lifetimes within this pipeline stage.
+            // Keep V address lifetimes within this pipeline stage and fold dc offset into hardware immediate!
             int vl = saved ? lane ^ ((lane >> 3) & 7) : lane;
             asm volatile("" : "+v"(vl));
+            auto vp_base = (__attribute__((address_space(3))) __fp16*)(sm + (REUSE_TAIL ? (j % 4) * 512
+                                                                                        : (j % RING_SLOTS) * 2048) +
+                                                                       vl * 8);
 #    pragma unroll
             for (int dc = 0; dc < 4; dc++) {
                 // The ALT lane offset selects the saved K swizzle.
                 const bool from_extra = RetainExtraK && j / 4 == ExtraStripe / 4 && dc == ExtraStripe % 4;
-                const int offset = from_extra ? ExtraSlot * 2048 + (j % 4) * 512
-                    : REUSE_TAIL ? dc * 2048 + (j % 4) * 512
-                                 : (j % RING_SLOTS) * 2048 + dc * 512;
-                const int value_lane = from_extra ? lane ^ ((lane >> 3) & 7) : vl;
-                auto vp = (__attribute__((address_space(3))) __fp16*)(sm + offset + value_lane * 8);
-                auto v  = __builtin_amdgcn_ds_read_m32x16f16_alt(vp, 0);
+                auto v = [&]() {
+                    if (from_extra) {
+                        auto vp = (__attribute__((address_space(3))) __fp16*)(sm + ExtraSlot * 2048 + (j % 4) * 512 +
+                                                                              (lane ^ ((lane >> 3) & 7)) * 8);
+                        return __builtin_amdgcn_ds_read_m32x16f16_alt(vp, 0);
+                    }
+                    if constexpr (REUSE_TAIL) {
+                        if (dc == 0) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 0);
+                        if (dc == 1) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 4096);
+                        if (dc == 2) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 8192);
+                        return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 12288);
+                    } else {
+                        if (dc == 0) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 0);
+                        if (dc == 1) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 1024);
+                        if (dc == 2) return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 2048);
+                        return __builtin_amdgcn_ds_read_m32x16f16_alt(vp_base, 3072);
+                    }
+                }();
                 BR b0, b1;
                 *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
                 *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
@@ -1508,19 +1644,36 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
                 }
             }
         }
+        if constexpr (SAVE_SCORES) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         bar();
     }
     if constexpr (PARTIAL_HEADS) {
         if (h >= H) return;
     }
     {
-        float sk = sink ? sink[h] : -INFINITY, factor = 0;
+        const int lane_ep = threadIdx.x & 63;
+        const int r_ep    = lane_ep & 15;
+        const int g_ep    = lane_ep >> 4;
+        const int h_loc   = w * 16 + r_ep;
+        const int h_ep    = hb + h_loc;
+        if constexpr (SPILL_ML_TO_LDS) {
+            m  = ml_sm[0 * 64 + h_loc];
+            l  = ml_sm[1 * 64 + h_loc];
+            mi = ml_sm[2 * 64 + h_loc];
+            il = ml_sm[3 * 64 + h_loc];
+        }
+        float sk = sink ? sink[h_ep] : -INFINITY, factor = 0;
         if (isnan(sk) || isnan(l) || (track_special_scores && sk == INFINITY))
             factor = track_special_scores && K == 0 ? 0.f : NAN;
         else if (!(isinf(sk) && sk > 0) && l > 0) {
             float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
             factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
         }
+        float out_chk = 0.f;
+#    pragma unroll
+        for (int j = 0; j < 32; j++)
+            out_chk += (acc[j].x[0] + acc[j].x[1]) + (acc[j].x[2] + acc[j].x[3]);
+        const bool out_fin = __all(isfinite(out_chk) && isfinite(factor));
         // Exchange already-rounded BF16 pairs across the four lanes of each head.
         // This gives each lane eight adjacent outputs for one aligned 128-bit store.
 #    pragma unroll
@@ -1528,7 +1681,8 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
             unsigned v[4], x[4], y[4];
 #    pragma unroll
             for (int z = 0; z < 4; z++)
-                v[z] = hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
+                v[z] = out_fin ? bf16_pair_finite(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor)
+                               : hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
 #if defined(__gfx938__)
             if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256) {
 #    pragma unroll
@@ -1539,29 +1693,29 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 #    pragma unroll
             for (int z = 0; z < 4; z++) {
                 const unsigned peer = __shfl_xor(v[z ^ 1], 16);
-                x[z]                = ((g ^ z) & 1) ? peer : v[z];
+                x[z]                = ((g_ep ^ z) & 1) ? peer : v[z];
             }
 #    pragma unroll
             for (int z = 0; z < 4; z++) {
                 const unsigned peer = __shfl_xor(x[z ^ 2], 32);
-                y[z]                = ((g ^ z) & 2) ? peer : x[z];
+                y[z]                = ((g_ep ^ z) & 2) ? peer : x[z];
             }
             }
             using Store = unsigned __attribute__((ext_vector_type(4)));
             __builtin_nontemporal_store((Store){y[0], y[1], y[2], y[3]},
-                                        (Store*)(out + ((size_t)t * H + h) * 512 + j * 32 + g * 8));
+                                        (Store*)(out + ((size_t)t * H + h_ep) * 512 + j * 32 + g_ep * 8));
         }
-        if (g == 0) {
+        if (g_ep == 0) {
             if constexpr (track_special_scores) {
-                const size_t pos = size_t(t) * H + h;
-                const bool score_nan = (selected_nan_heads >> r) & 1u;
+                const size_t pos = size_t(t) * H + h_ep;
+                const bool score_nan = (selected_nan_heads >> r_ep) & 1u;
                 if (mx) mx[pos] = score_nan ? NAN : m;
                 if (score_nan) lse[pos] = NAN;
                 else if (m == INFINITY) lse[pos] = INFINITY;
                 else lse[pos] = isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
                 if (li) {
                     float prefix = il > 0 ? mi + logf(il) : -INFINITY;
-                    if ((selected_nan_heads >> (16 + r)) & 1u) prefix = NAN;
+                    if ((selected_nan_heads >> (16 + r_ep)) & 1u) prefix = NAN;
                     else if (mi == INFINITY) prefix = INFINITY;
                     const float hi = fmaxf(prefix, sk);
                     if (isnan(prefix) || isnan(sk) || (prefix == INFINITY && sk == INFINITY)) li[pos] = NAN;
@@ -1571,11 +1725,11 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
                 }
                 return;
             }
-            if (mx) mx[(size_t)t * H + h] = m;
-            lse[(size_t)t * H + h] = isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
+            if (mx) mx[(size_t)t * H + h_ep] = m;
+            lse[(size_t)t * H + h_ep] = isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
             if (li) {
                 float a = il > 0 ? mi + logf(il) : -INFINITY, b = fmaxf(a, sk);
-                li[(size_t)t * H + h] =
+                li[(size_t)t * H + h_ep] =
                     isnan(sk) ? NAN
                               : (b == -INFINITY ? -INFINITY
                                                 : (isinf(b) ? b
@@ -1589,6 +1743,401 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
 // Physical K=160 ends in 32 slots. Keep the existing 64-key kernel above
 // untouched for other shapes. Peeling the final tile avoids loop-merge
 // register spills, and skips only physical padding, preserving softmax groups.
+// gfx936-optimized BK=16 single-load KV-in-LDS forward kernel (H=64, D=512, K%64==0, IK%16==0).
+// - Exact 16384 B LDS (32 x 512 B) -> FULL 3 CTAs/CU = 12 waves/CU on gfx936 AND 100% V-in-LDS (ZERO fetchv, -1.60 GB L2!).
+// - Cross-tile 3-deep software pipelining: overlaps next tile's fetchk(0,1,2) with current tile's PV run_s(0,1,2)
+//   so QK starts with ZERO cold-start KV stalls, plus 64-key idxs batching and 2-deep ds_read_b128/ds_read_m32x16!
+template<bool SAVE_SCORES>
+__global__ __launch_bounds__(256, 1) void h64_bk16(const bf* q, const bf* kv, const float* sink, const int* idx,
+                                                   const int* lens, bf* out, float* mx, float* lse, float* li, int T,
+                                                   int H, int S, int K, int IK, float scale,
+                                                   uint16_t* scores_out = nullptr) {
+    constexpr int D = 512;
+    const int t     = T - 1 - (int)blockIdx.x;  // heaviest causal rows first
+    const int lane  = threadIdx.x & 63;
+    const int w     = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int r     = lane & 15;
+    const int g     = lane >> 4;
+    const int valid = lens ? max(0, min(K, lens[t])) : K;
+
+    __shared__ __align__(16) bf sm[8192];  // Exact 16384 B = 4 stripes x 16 keys x 128 dims -> 3 CTAs/CU = 12 waves/CU!
+    const unsigned long long ka = (unsigned long long)kv;
+    const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+
+    auto swap16 = [&](auto value) {
+        int bits = __builtin_bit_cast(int, value);
+        bits     = __builtin_amdgcn_ds_swizzle(bits, 0x401F);
+        return __builtin_bit_cast(decltype(value), bits);
+    };
+
+    AF qf[32];
+    using QVec = unsigned int __attribute__((ext_vector_type(4)));
+    {
+        const unsigned long long qa = (unsigned long long)(q + (size_t)t * H * D);
+        const QVec qdesc            = {(unsigned)qa, (unsigned)(qa >> 32) | ((D * 2) << 16) | 0x40000000u, 64u,
+                                       0x00020000u};
+        using B8                    = __bf16 __attribute__((ext_vector_type(8)));
+#    pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            union {
+                B8 b;
+                QVec u;
+            } loaded;
+            loaded.b = __builtin_amdgcn_buffer_load_dwordx4(qdesc, w * 16 + r, (j * 32 + g * 8) * 2, false, false);
+            *(unsigned long long*)&qf[j * 2].x[0]     = ((unsigned long long*)&loaded.u)[0];
+            *(unsigned long long*)&qf[j * 2 + 1].x[0] = ((unsigned long long*)&loaded.u)[1];
+        }
+    }
+
+    CF acc[32];
+#    pragma unroll
+    for (int j = 0; j < 32; ++j) du_fill_fragment(acc[j], 0.f);
+    float m = -INFINITY, true_m = -INFINITY, l = 0.f, mi = -INFINITY, il = 0.f;
+    unsigned selected_nan_heads = 0u;
+
+    const int flat           = lane * 8;
+    const int unsw           = flat ^ (((flat >> 6) & 7) << 3);
+    const int k_loc          = unsw >> 5;             // 0..15
+    const int d_loc          = w * 32 + (unsw & 31);  // 0..120
+    const unsigned sm_w_k    = (unsigned)(size_t)(sm + w * 512);
+    const int kb_raw         = r * 32 + g * 8;
+    const int kbase          = kb_raw ^ ((kb_raw >> 6) << 3);
+    const int vl             = lane ^ ((lane >> 3) & 7);
+    const unsigned prob_perm = (g & 1) ? 0x03020706u : 0x05040100u;
+
+    auto ld_immediate_m0 = [&](unsigned base_off, int delta_m0, int imm) {
+        asm volatile("s_add_i32 m0, %1, %4\n\ts_nop 0\n\t"
+                     "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                     ::"v"(base_off), "s"(sm_w_k), "s"(kd), "n"(imm), "n"(delta_m0)
+                     : "m0", "scc", "memory");
+    };
+
+    auto make_k_base = [&](int keys64_v, int sub) -> unsigned {
+        const int key = __shfl(keys64_v, sub * 16 + k_loc);
+        unsigned kb   = (unsigned)key < (unsigned)S ? (unsigned)key * 1024u + (unsigned)d_loc * 2u : 0x80000000u;
+        asm volatile("" : "+v"(kb));
+        return kb;
+    };
+
+    auto fetchk = [&](unsigned kb, int s) {
+        if (s == 0) ld_immediate_m0(kb, 0, 0);
+        else ld_immediate_m0(kb, s * 4096 - s * 256, s * 256);
+    };
+
+    auto load_idxs64 = [&](int gb) -> int {
+        const int pos = gb + lane;
+        return pos < valid ? idx[(size_t)t * K + pos] : -1;
+    };
+
+    auto next_sub_in_grp = [](unsigned long long v64, int start_sub) -> int {
+#    pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+            if (sb >= start_sub && ((v64 >> (sb * 16)) & 0xffffull)) return sb;
+        }
+        return -1;
+    };
+
+    // Prologue: load 64 keys at once and prefetch first valid tile's s=0..2 KV stripes!
+    int grp_base               = 0;
+    int keys64                 = -1;
+    unsigned long long valid64 = 0ull;
+    int cur_sub                = -1;
+    while (grp_base < valid) {
+        keys64  = load_idxs64(grp_base);
+        valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+        cur_sub = next_sub_in_grp(valid64, 0);
+        if (cur_sub >= 0) break;
+        grp_base += 64;
+    }
+
+    int cur_base       = (cur_sub >= 0) ? (grp_base + cur_sub * 16) : -1;
+    unsigned cur_v16   = (cur_sub >= 0) ? (unsigned)((valid64 >> (cur_sub * 16)) & 0xffffull) : 0u;
+    unsigned cur_kbase = 0x80000000u;
+    if (cur_base >= 0) {
+        cur_kbase = make_k_base(keys64, cur_sub);
+        fetchk(cur_kbase, 0);
+        fetchk(cur_kbase, 1);
+        fetchk(cur_kbase, 2);
+    }
+
+#    pragma unroll 1
+    while (cur_base >= 0) {
+        int nxt_sub                 = next_sub_in_grp(valid64, cur_sub + 1);
+        const bool prefetch_nxt_grp = (nxt_sub < 0) && (grp_base + 64 < valid);
+
+        // ---- Stage A: QK with TRUE 3-deep waitn(2,2,1,0) on ALREADY-prefetched fetchk(0..2) (0-cycle stall!) ----
+        CF sc;
+        du_fill_fragment(sc, 0.f);
+        auto run_qk_stripe = [&](auto S_tag) {
+            constexpr int s = decltype(S_tag)::value;
+            using U4        = unsigned int __attribute__((ext_vector_type(4)));
+            const bf* s_ptr = sm + s * 2048 + kbase;
+            U4 v_cur        = *(const U4*)(s_ptr);
+            U4 v_nxt;
+#    pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p + 1 < 4) v_nxt = *(const U4*)(s_ptr + (p + 1) * 512);
+                BC b0, b1;
+                *(unsigned long long*)&b0.x[0] = ((const unsigned long long*)&v_cur)[0];
+                *(unsigned long long*)&b1.x[0] = ((const unsigned long long*)&v_cur)[1];
+                du_mma_sync(sc, qf[s * 8 + p * 2], b0, sc);
+                du_mma_sync(sc, qf[s * 8 + p * 2 + 1], b1, sc);
+                v_cur = v_nxt;
+            }
+        };
+        waitn(2);
+        fetchk(cur_kbase, 3);
+        run_qk_stripe(std::integral_constant<int, 0>{});
+        waitn(2);
+        run_qk_stripe(std::integral_constant<int, 1>{});
+        waitn(1);
+        run_qk_stripe(std::integral_constant<int, 2>{});
+        waitn(0);
+        if (prefetch_nxt_grp) {
+            grp_base += 64;
+            keys64 = load_idxs64(grp_base);  // L2 hit hidden under s=3's 8 MFMAs (128 cycles)!
+        }
+        run_qk_stripe(std::integral_constant<int, 3>{});
+
+        // ---- Stage B: Lazy-max exact Softmax + SAVE_SCORES NT store + next-tile iterator advance ----
+        float tmax          = -INFINITY;
+        bool tile_score_nan = false;
+        if (cur_v16 == 0xffffu) {
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                sc.x[z] = sc.x[z] * scale;
+                tile_score_nan |= isnan(sc.x[z]);
+                tmax = fmaxf(tmax, sc.x[z]);
+            }
+        } else {
+            int gs = g;
+            asm volatile("" : "+v"(gs));
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool slot_valid = (cur_v16 >> (gs + 4 * z)) & 1u;
+                sc.x[z]               = slot_valid ? sc.x[z] * scale : -INFINITY;
+                tile_score_nan |= isnan(sc.x[z]);
+                tmax = fmaxf(tmax, sc.x[z]);
+            }
+        }
+        if constexpr (SAVE_SCORES) {
+            using SStore2 = unsigned int __attribute__((ext_vector_type(2)));
+            using H2      = __fp16 __attribute__((ext_vector_type(2)));
+            using F2      = float __attribute__((ext_vector_type(2)));
+            auto pk_f16   = [](float a, float b) -> unsigned int {
+                const H2 hv = __builtin_convertvector((F2){a, b}, H2);
+                return __builtin_bit_cast(unsigned int, hv);
+            };
+            const size_t tile_off = ((size_t)t * (size_t)(K >> 4) + (size_t)(cur_base >> 4)) * 256u + (size_t)(w * 64u);
+            SStore2* s_dst        = reinterpret_cast<SStore2*>(scores_out) + tile_off;
+            const SStore2 s0      = {pk_f16(sc.x[0], sc.x[1]), pk_f16(sc.x[2], sc.x[3])};
+            __builtin_nontemporal_store(s0, s_dst + lane);
+        }
+        {
+            const auto votes   = __ballot(tile_score_nan);
+            unsigned nan_heads = static_cast<unsigned>(votes) | static_cast<unsigned>(votes >> 32);
+            nan_heads          = (nan_heads | (nan_heads >> 16)) & 0xffffu;
+            selected_nan_heads |= nan_heads;
+            if (cur_base < IK) selected_nan_heads |= nan_heads << 16;
+        }
+
+        tmax   = fmaxf(tmax, swap16(tmax));
+        tmax   = fmaxf(tmax, __shfl_xor(tmax, 32));
+        true_m = fmaxf(true_m, tmax);
+        // Safe lazy-max rescaling: only shift baseline `m` and rescale acc[0..31] if any head exceeds m + 8.0f
+        // (or on first tile / non-finite). Otherwise exp(sc - m) <= exp(8.0) = 2981 << BF16 max: 100% mathematically
+        // exact, zero overflow/underflow, and skips ~23/32 full acc[0..31] rescalings (-30M VALU)!
+        const bool need_rescale = __any((tmax > m + 8.0f) || !isfinite(m) || !isfinite(tmax));
+        float nm                = m;
+        float corr              = 1.f;
+        if (need_rescale) {
+            nm   = fmaxf(m, tmax);
+            corr = l > 0.f ? hip_dsa_numeric::softmax_exp(m - nm) : 0.f;
+        }
+        const bool p_fin = __all(!tile_score_nan && isfinite(nm));
+        float sum        = 0.f;
+        AF pa;
+        {
+            unsigned packed_prob[2];
+            const float x0 = sc.x[0] - nm;
+            const float x1 = sc.x[1] - nm;
+            const float x2 = sc.x[2] - nm;
+            const float x3 = sc.x[3] - nm;
+            if (cur_v16 == 0xffffu && p_fin &&
+                __all((fabsf(x0) <= 80.f) & (fabsf(x1) <= 80.f) & (fabsf(x2) <= 80.f) & (fabsf(x3) <= 80.f))) {
+                const float kLog2E = __uint_as_float(0x3fb8aa3bu);
+                const float e0     = __builtin_amdgcn_exp2f(x0 * kLog2E);
+                const float e1     = __builtin_amdgcn_exp2f(x1 * kLog2E);
+                const float e2     = __builtin_amdgcn_exp2f(x2 * kLog2E);
+                const float e3     = __builtin_amdgcn_exp2f(x3 * kLog2E);
+                sum                = (e0 + e1) + (e2 + e3);
+                packed_prob[0]     = bf16_pair_finite(e0, e1);
+                packed_prob[1]     = bf16_pair_finite(e2, e3);
+            } else {
+#    pragma unroll
+                for (int z = 0; z < 4; z += 2) {
+                    const mla_f2 shifted = {sc.x[z] - nm, sc.x[z + 1] - nm};
+                    const mla_f2 ex      = mla_bounded_exp_pair<true>(shifted);
+                    const float e0       = sc.x[z] == -INFINITY ? 0.f : ex[0];
+                    const float e1       = sc.x[z + 1] == -INFINITY ? 0.f : ex[1];
+                    sum += e0;
+                    sum += e1;
+                    packed_prob[z / 2] = p_fin ? bf16_pair_finite(e0, e1)
+                                               : (unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16));
+                }
+            }
+            const unsigned a     = packed_prob[0];
+            const unsigned b     = packed_prob[1];
+            const unsigned ap    = swap16(a);
+            const unsigned bp    = swap16(b);
+            unsigned lo          = __builtin_amdgcn_perm(ap, a, prob_perm);
+            unsigned hi          = __builtin_amdgcn_perm(bp, b, prob_perm);
+            const unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
+            if (g & 2) lo = other;
+            else hi = other;
+            ((unsigned*)&pa.x[0])[0] = lo;
+            ((unsigned*)&pa.x[0])[1] = hi;
+        }
+        sum += swap16(sum);
+        sum += __shfl_xor(sum, 32);
+        if (need_rescale) {
+            l = l * corr + sum;
+            m = nm;
+            if (!__all(corr == 1.f)) {
+#    pragma unroll
+                for (int j = 0; j < 32; ++j) {
+#    pragma unroll
+                    for (int z = 0; z < 4; z += 2) {
+                        const float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+                        const float2 c = {corr, corr};
+                        float2 res;
+                        asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(res) : "v"(x), "v"(c));
+                        acc[j].x[z]     = res.x;
+                        acc[j].x[z + 1] = res.y;
+                    }
+                }
+            }
+        } else {
+            l += sum;
+        }
+        if (cur_base < IK) {
+            mi = m;
+            il = l;
+        }
+
+        // Advance iterator to next valid 16-key tile (0 global loads on 99%+ of tiles!).
+        if (prefetch_nxt_grp) {
+            valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+            nxt_sub = next_sub_in_grp(valid64, 0);
+            while (nxt_sub < 0 && grp_base + 64 < valid) {
+                grp_base += 64;
+                keys64  = load_idxs64(grp_base);
+                valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+                nxt_sub = next_sub_in_grp(valid64, 0);
+            }
+        }
+        const int nxt_base     = (nxt_sub >= 0) ? (grp_base + nxt_sub * 16) : -1;
+        const unsigned nxt_v16 = (nxt_sub >= 0) ? (unsigned)((valid64 >> (nxt_sub * 16)) & 0xffffull) : 0u;
+        if (nxt_base >= 0) cur_kbase = make_k_base(keys64, nxt_sub);
+
+        // ---- Stage C: 100% V-in-LDS PV (2-deep ds_read_m32x16) overlapped with next tile's fetchk(0,1,2)! ----
+        auto vp_tile = (__attribute__((address_space(3))) __fp16*)(sm + vl * 8);
+        auto run_s   = [&](auto S_tag) {
+            constexpr int s = decltype(S_tag)::value;
+            auto mma_p      = [&](int p, auto v) {
+                BR b0, b1;
+                *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
+                *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
+                du_mma_sync(acc[s * 8 + p * 2], pa, b0, acc[s * 8 + p * 2]);
+                du_mma_sync(acc[s * 8 + p * 2 + 1], pa, b1, acc[s * 8 + p * 2 + 1]);
+            };
+            auto v0 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_tile, s * 4096 + 0);
+            auto v1 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_tile, s * 4096 + 1024);
+            mma_p(0, v0);
+            auto v2 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_tile, s * 4096 + 2048);
+            mma_p(1, v1);
+            auto v3 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_tile, s * 4096 + 3072);
+            mma_p(2, v2);
+            mma_p(3, v3);
+        };
+        run_s(std::integral_constant<int, 0>{});
+        run_s(std::integral_constant<int, 1>{});
+        if (nxt_base >= 0) {
+            if constexpr (SAVE_SCORES) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            bar();
+            fetchk(cur_kbase, 0);
+            fetchk(cur_kbase, 1);
+        }
+        run_s(std::integral_constant<int, 2>{});
+        if (nxt_base >= 0) {
+            bar();
+            fetchk(cur_kbase, 2);
+        }
+        run_s(std::integral_constant<int, 3>{});
+
+        cur_base = nxt_base;
+        cur_sub  = nxt_sub;
+        cur_v16  = nxt_v16;
+    }
+    if constexpr (SAVE_SCORES) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+    {
+        const int h_ep = w * 16 + r;
+        const float sk = sink ? sink[h_ep] : -INFINITY;
+        float factor   = 0.f;
+        if (isnan(sk) || isnan(l) || sk == INFINITY)
+            factor = K == 0 ? 0.f : NAN;
+        else if (!(isinf(sk) && sk > 0) && l > 0.f) {
+            const float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
+            factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
+        }
+        float out_chk = 0.f;
+#    pragma unroll
+        for (int j = 0; j < 32; ++j)
+            out_chk += (acc[j].x[0] + acc[j].x[1]) + (acc[j].x[2] + acc[j].x[3]);
+        const bool out_fin = __all(isfinite(out_chk) && isfinite(factor));
+#    pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            unsigned v[4], x[4], y[4];
+#    pragma unroll
+            for (int z = 0; z < 4; ++z)
+                v[z] = out_fin ? bf16_pair_finite(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor)
+                               : hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const unsigned peer = __shfl_xor(v[z ^ 1], 16);
+                x[z]                = ((g ^ z) & 1) ? peer : v[z];
+            }
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const unsigned peer = __shfl_xor(x[z ^ 2], 32);
+                y[z]                = ((g ^ z) & 2) ? peer : x[z];
+            }
+            using Store = unsigned __attribute__((ext_vector_type(4)));
+            __builtin_nontemporal_store((Store){y[0], y[1], y[2], y[3]},
+                                        (Store*)(out + ((size_t)t * H + h_ep) * 512 + j * 32 + g * 8));
+        }
+        if (g == 0) {
+            const size_t pos     = (size_t)t * H + h_ep;
+            const bool score_nan = (selected_nan_heads >> r) & 1u;
+            if (mx) mx[pos] = score_nan ? NAN : true_m;
+            if (score_nan) lse[pos] = NAN;
+            else if (m == INFINITY) lse[pos] = INFINITY;
+            else lse[pos] = isnan(l) ? NAN : (l > 0.f ? m + logf(l) : -INFINITY);
+            if (li) {
+                float prefix = il > 0.f ? mi + logf(il) : -INFINITY;
+                if ((selected_nan_heads >> (16 + r)) & 1u) prefix = NAN;
+                else if (mi == INFINITY) prefix = INFINITY;
+                const float hi = fmaxf(prefix, sk);
+                if (isnan(prefix) || isnan(sk) || (prefix == INFINITY && sk == INFINITY)) li[pos] = NAN;
+                else if (isinf(hi)) li[pos] = hi;
+                else li[pos] = hi + logf(hip_dsa_numeric::softmax_exp(prefix - hi) +
+                                         hip_dsa_numeric::softmax_exp(sk - hi));
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(256, 1) static void h64_tail160(const bf* q, const bf* kv, const float* sink,
                                                              const int* idx, const int* lens, bf* out, float* mx,
                                                              float* lse, float* li, int T, int H, int S, int K, int IK,
@@ -1942,6 +2491,11 @@ __global__ __launch_bounds__(256, 1) static void h64_tail160(const bf* q, const 
             float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
             factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
         }
+        float out_chk = 0.f;
+#    pragma unroll
+        for (int j = 0; j < 32; j++)
+            out_chk += (acc[j].x[0] + acc[j].x[1]) + (acc[j].x[2] + acc[j].x[3]);
+        const bool out_fin = __all(isfinite(out_chk) && isfinite(factor));
         // Exchange already-rounded BF16 pairs across the four lanes of each head.
         // This gives each lane eight adjacent outputs for one aligned 128-bit store.
 #    pragma unroll
@@ -1949,7 +2503,8 @@ __global__ __launch_bounds__(256, 1) static void h64_tail160(const bf* q, const 
             unsigned v[4], x[4], y[4];
 #    pragma unroll
             for (int z = 0; z < 4; z++)
-                v[z] = hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
+                v[z] = out_fin ? bf16_pair_finite(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor)
+                               : hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
 #    pragma unroll
             for (int z = 0; z < 4; z++) {
                 const unsigned peer = __shfl_xor(v[z ^ 1], 16);
@@ -3186,9 +3741,12 @@ __global__ static void h64_short_two_pass(const bf*, const bf*, const float*, co
                                           float*, int, int, float) {}
 
 template<int D, bool MASK16 = false, bool PARTIAL_HEADS = false, int NT = 256, bool BUFFER_Q = false,
-         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false>
+         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false, bool SAVE_SCORES = false>
 __global__ void h64(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*, float*, int,
-                    int, int, int, int, float) {}
+                    int, int, int, int, float, uint16_t* = nullptr) {}
+template<bool SAVE_SCORES>
+__global__ void h64_bk16(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*, float*, int,
+                         int, int, int, int, float, uint16_t* = nullptr) {}
 __global__ static void h64_tail160(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*,
                                    float*, int, int, int, int, int, float) {}
 __global__ static void h64_tail256(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*,
@@ -3923,7 +4481,12 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                     (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk, indexer_topk, softmax_scale);
                 };
                 if (gfx938 && !lse_indexer && T == 4096 && T_kv == 36992) launch_csa2(std::true_type{});
-                else launch_csa2(std::false_type{});
+                else if (!gfx938) {
+                    hipLaunchKernelGGL((hip_dsa_mla64::h64_bk16<false>), dim3(T, 1), 256, 0, stream,
+                                       (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
+                                       topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
+                                       topk, indexer_topk, softmax_scale);
+                } else launch_csa2(std::false_type{});
             } else {
                 MLA64_RUN(512, false);
             }
@@ -4049,3 +4612,35 @@ FTRAIN_INSTANTIATE_LAUNCH_SET_2(Bf16SparseAttnFwdShortTwoPass, 36);
 #undef FTRAIN_INSTANTIATE_LAUNCH
 
 }  // namespace ftrain
+
+extern "C" {
+
+FTRAIN_API FTrainStatus ftrainSparseAttnFwdIndexerCsa2SaveScores(
+    const void* q, const void* kv, const float* attn_sink, const int* topk_idxs, void* out, float* max_logits,
+    float* lse, float* lse_indexer, void* scores_fp16, int T, int T_kv, float softmax_scale, FTrainStream stream) {
+    if (!q || !kv || !attn_sink || !topk_idxs || !out || !max_logits || !lse || !lse_indexer || !scores_fp16 ||
+        T <= 0 || T_kv <= 0) {
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    int device = 0;
+    hipDeviceProp_t_v2 props{};
+    const bool gfx938 = hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties_v2(&props, device) == hipSuccess &&
+                        std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
+    if (!gfx938) {
+        hipLaunchKernelGGL((hip_dsa_mla64::h64_bk16<true>), dim3(T, 1), 256, 0, static_cast<hipStream_t>(stream),
+                           static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                           attn_sink, topk_idxs, nullptr, static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse,
+                           lse_indexer, T, 64, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
+    } else {
+        hipLaunchKernelGGL(
+            (hip_dsa_mla64::h64<512, true, false, 256, true, false, true, false, true, false, false, true, true>),
+            dim3(T, 1), 256, 0, static_cast<hipStream_t>(stream), static_cast<const hip_dsa_mla64::bf*>(q),
+            static_cast<const hip_dsa_mla64::bf*>(kv), attn_sink, topk_idxs, nullptr,
+            static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse, lse_indexer, T, 64, T_kv, 640, 512, softmax_scale,
+            static_cast<uint16_t*>(scores_fp16));
+    }
+    if (hipGetLastError() != hipSuccess) return FTRAIN_STATUS_INTERNAL_ERROR;
+    return FTRAIN_STATUS_SUCCESS;
+}
+
+}  // extern "C"

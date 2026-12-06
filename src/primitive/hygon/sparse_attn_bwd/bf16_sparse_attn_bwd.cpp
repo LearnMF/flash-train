@@ -406,6 +406,12 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
                     S * D * sizeof(std::uint16_t) <= 0x80000000ULL &&
                     K * H * sizeof(std::uint32_t) <= 0x80000000ULL &&
                     isDsaSupportedDevice(constraints.getDeviceId());
+    } else if constexpr (Implementation::kCsa2Fast) {
+        supported = !problem.usesOrderedBackward() && problem.usesCachedBackward() && D == 512 && V == 512 &&
+                    H == 64 && K == 640 && T >= 256 && S > T && (S - T) <= 2048 &&
+                    S * D * sizeof(std::uint16_t) <= 0x80000000ULL &&
+                    problem.getTopkLengthAddress() == nullptr &&
+                    sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
     } else if constexpr (Implementation::kFused) {
         supported = true;
     } else if constexpr (Implementation::kRegisterFused) {
@@ -555,6 +561,9 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
             problem.usesLowMemoryWorkspace(), topk_length_ != nullptr, Implementation::kLongOrdered);
         workspace_bytes_ = ordered_workspace_.bytes;
         return;
+    } else if constexpr (Implementation::kCsa2Fast) {
+        workspace_bytes_ = getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens_, kv_tokens_);
+        return;
     } else {
     launch_ = bindBf16SparseAttnBwd<Implementation>(heads_, head_dim_, backward_width_, kv_tokens_, selection_width_);
 
@@ -597,6 +606,14 @@ void Bf16SparseAttnBwdBase<Implementation>::executeImpl(const Resources& resourc
             selection_width_, softmax_scale_, ordered_workspace_);
         return;
     }
+    if constexpr (Implementation::kCsa2Fast) {
+        if (!launchBf16SparseAttnBwdCsa2Fast(resources.getStream(), q_, kv_, out_, dout_, lse_, attn_sink_,
+                                             topk_indices_, dq_, dkv_, dsink_, resources.getWorkspace(), tokens_,
+                                             kv_tokens_, softmax_scale_)) {
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Csa2Fast backward failed to submit its kernels");
+        }
+        return;
+    }
     float* const dkv_float =
         reinterpret_cast<float*>(static_cast<unsigned char*>(resources.getWorkspace()) + dkv_float_offset_);
     int* const done_count =
@@ -632,6 +649,7 @@ template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdOrdered>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdLongOrdered>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdPacked>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCached>;
+template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCsa2Fast>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCachedLowMemory>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdRegisterFused>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdPackedSplit>;

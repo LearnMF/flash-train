@@ -17,6 +17,7 @@ std::vector<std::shared_ptr<const Primitive<SparseAttnBwdProblem>>> SparseAttnBw
     return {std::make_shared<Bf16SparseAttnBwd>(),
             std::make_shared<Bf16SparseAttnBwdPacked>(),
             std::make_shared<Bf16SparseAttnBwdCached>(),
+            std::make_shared<Bf16SparseAttnBwdCsa2Fast>(),
             std::make_shared<Bf16SparseAttnBwdCachedLowMemory>(),
             std::make_shared<Bf16SparseAttnBwdRegisterFused>(),
             std::make_shared<Bf16SparseAttnBwdPackedSplit>(),

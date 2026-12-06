@@ -38,7 +38,11 @@ from ._flash_train_torch import (
     dense_attn_score_thd as _dense_attn_score_thd_op,
     sparse_attn_fwd as _sparse_attn_fwd_op,
     sparse_attn_fwd_indexer as _sparse_attn_fwd_indexer_op,
+    _sparse_attn_fwd_indexer_with_scores as _sparse_attn_fwd_indexer_with_scores_op,
     sparse_attn_bwd as _sparse_attn_bwd_op,
+    _sparse_attn_bwd_with_target as _sparse_attn_bwd_with_target_op,
+    _indexer_predict_and_kl_loss as _indexer_predict_and_kl_loss_op,
+    _indexer_fwd_topk_indices as _indexer_fwd_topk_indices_op,
     sparse_attn_target as _sparse_attn_target_op,
     sparse_indexer_predict as _sparse_indexer_predict_op,
     indexer_bwd_dense as _indexer_bwd_dense_op,
@@ -220,18 +224,33 @@ def sparse_attn_fwd_indexer(
     topk_length: Optional[torch.Tensor] = None,
     d_v: int = 512,
     indexer_topk: int = 0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_scores: bool = False,
+):
     """Fused forward with the indexer region.
 
     Returns ``(out (T,H,d_v), max_logits (T,H), lse (T,H), lse_indexer (T,H))``
     with ``max_logits``/``lse``/``lse_indexer`` in FP32, matching the
-    ``hip_dsa`` wrapper.
+    ``hip_dsa`` wrapper. When ``return_scores=True``, appends an optional FP16
+    score cache tensor (or ``None`` on fallback) for fused backward consumption.
     """
     q, kv = _contiguous_inputs(q, kv)
     if d_v != 512:
         raise ValueError("sparse attention forward only supports d_v=512")
     if indexer_topk <= 0:
         raise ValueError("sparse_attn_fwd_indexer requires indexer_topk > 0")
+    if return_scores:
+        out, max_logits, lse, lse_indexer, attn_scores = _sparse_attn_fwd_indexer_with_scores_op(
+            q=q,
+            kv=kv,
+            attn_sink=attn_sink,
+            topk_idxs=topk_idxs,
+            softmax_scale=softmax_scale,
+            indexer_topk=indexer_topk,
+            topk_length=topk_length,
+        )
+        return out, max_logits, lse, lse_indexer, (
+            attn_scores if (attn_scores is not None and attn_scores.numel() > 0) else None
+        )
     out, max_logits, lse, lse_indexer = _sparse_attn_fwd_indexer_op(
         q=q,
         kv=kv,
@@ -538,6 +557,32 @@ class DSANamespace:
     # -- sparse attention ---------------------------------------------------
 
     @staticmethod
+    def sparse_attn_fwd_indexer_wrapper(
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor,
+        *,
+        softmax_scale: float = 1.0,
+        topk_length: Optional[torch.Tensor] = None,
+        d_v: int = 512,
+        indexer_topk: int = 0,
+        return_scores: bool = False,
+    ):
+        """Sparse attention forward with indexer statistics (+ optional FP16 saved scores for backward fusion)."""
+        return sparse_attn_fwd_indexer(
+            q,
+            kv,
+            attn_sink,
+            topk_idxs,
+            softmax_scale=softmax_scale,
+            topk_length=topk_length,
+            d_v=d_v,
+            indexer_topk=indexer_topk,
+            return_scores=return_scores,
+        )
+
+    @staticmethod
     def sparse_attention_backward_wrapper(
         q: torch.Tensor,
         kv: torch.Tensor,
@@ -549,9 +594,28 @@ class DSANamespace:
         *,
         softmax_scale: float = 1.0,
         topk_length: Optional[torch.Tensor] = None,
+        index_lse: Optional[torch.Tensor] = None,
+        indexer_topk: int = 512,
+        attn_scores: Optional[torch.Tensor] = None,
     ) -> dict:
-        """Sparse attention backward; returns ``{'dq', 'dkv', 'd_sink'}``."""
+        """Sparse attention backward; returns ``{'dq', 'dkv', 'd_sink'}`` (plus ``'target'`` when ``index_lse`` is passed)."""
         q, kv, out = _contiguous_inputs(q, kv, out)
+        if index_lse is not None:
+            dq, dkv, dsink, target = _sparse_attn_bwd_with_target_op(
+                q=q,
+                kv=kv,
+                out=out,
+                dout=dout,
+                lse=lse,
+                attn_sink=attn_sink,
+                topk_idxs=topk_idxs,
+                index_lse=index_lse.contiguous(),
+                softmax_scale=softmax_scale,
+                indexer_topk=int(indexer_topk),
+                topk_length=topk_length,
+                attn_scores=attn_scores,
+            )
+            return {"dq": dq, "dkv": dkv, "d_sink": dsink, "target": target}
         dq, dkv, dsink = _sparse_attn_bwd_op(
             q=q,
             kv=kv,
@@ -564,6 +628,21 @@ class DSANamespace:
             topk_length=topk_length,
         )
         return {"dq": dq, "dkv": dkv, "d_sink": dsink}
+
+    @staticmethod
+    def indexer_predict_and_kl_loss(
+        topk_values: torch.Tensor,
+        topk_idxs: torch.Tensor,
+        target: torch.Tensor,
+    ) -> dict:
+        """Fused softmax predictions and mean KL divergence from Top-K values; returns ``{'predict', 'loss'}``."""
+        topk_values, topk_idxs, target = _contiguous_inputs(topk_values, topk_idxs, target)
+        predict, loss = _indexer_predict_and_kl_loss_op(
+            topk_values=topk_values,
+            topk_idxs=topk_idxs,
+            target=target,
+        )
+        return {"predict": predict, "loss": loss}
 
     # -- indexer ------------------------------------------------------------
 
@@ -614,6 +693,57 @@ class DSANamespace:
         else:
             scores = _indexer_fwd_op(q=q, k=k, w=w, ratio=ratio, sm_scale=sm_scale)
         return {"scores": scores}
+
+    @staticmethod
+    def indexer_fwd_topk_wrapper(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        w: torch.Tensor,
+        *,
+        ratio: int = 4,
+        sm_scale: float = 1.0,
+        top_k: int = 512,
+        window_size: int = 0,
+        return_val: bool = True,
+    ) -> dict:
+        """Fused indexer forward + per-row Top-K (+ optional causal sliding-window indices).
+
+        Accepts either unbatched ``q[T,H,D], k[S,D] (or [S,1,D]), w[T,H]`` or
+        batched ``q[B,T,H,D], k[B,S,1,D], w[B,T,H]``. Returns
+        ``{'indices', 'values', 'attn_indices'}`` (``values`` is ``None`` when
+        ``return_val=False``; ``attn_indices`` is ``None`` when ``window_size==0``).
+        """
+        q, k, w = _contiguous_inputs(q, k, w)
+        unbatched = q.ndim == 3
+        if unbatched:
+            q_in = q.unsqueeze(0)
+            k_in = k.unsqueeze(0).unsqueeze(2) if k.ndim == 2 else k.unsqueeze(0)
+            w_in = w.unsqueeze(0)
+        else:
+            q_in = q
+            k_in = k.unsqueeze(2) if k.ndim == 3 else k
+            w_in = w
+        ids, vals, attn_indices = _indexer_fwd_topk_indices_op(
+            q=q_in,
+            k=k_in,
+            w=w_in,
+            ratio=int(ratio),
+            sm_scale=float(sm_scale),
+            top_k=int(top_k),
+            window_size=int(window_size),
+            return_val=bool(return_val),
+        )
+        if unbatched:
+            ids = ids.squeeze(0)
+            if return_val:
+                vals = vals.squeeze(0)
+            if window_size > 0:
+                attn_indices = attn_indices.squeeze(0)
+        return {
+            "indices": ids,
+            "values": vals if return_val else None,
+            "attn_indices": attn_indices if window_size > 0 else None,
+        }
 
     @staticmethod
     def dense_indexer_score(

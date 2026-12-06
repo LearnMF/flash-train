@@ -768,6 +768,115 @@ __global__ void __launch_bounds__(128)
     }
 }
 
+// Coarse-chunked short-window backward: hoists APE into registers and emits
+// one partial dAPE row per CTA chunk to eliminate L2 atomic contention.
+template<int Ratio, bool Overlap>
+__global__ void __launch_bounds__(128)
+    csa_compressor_short_reduced_kernel(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
+                                        const float* __restrict__ ape, const int* __restrict__ cu,
+                                        const int* __restrict__ cuc, const csc_bf16* __restrict__ go,
+                                        csc_bf16* __restrict__ gkv, csc_bf16* __restrict__ gs,
+                                        float* __restrict__ partial, int nb_total, int n_seq, int d,
+                                        int total_tokens) {
+    constexpr int Win = Ratio * (Overlap ? 2 : 1);
+    const int j = blockIdx.y * 128 + threadIdx.x, W = (Overlap ? 2 : 1) * d;
+    if (j >= d) return;
+
+    float a[Win], da[Win] = {};
+#pragma unroll
+    for (int k = 0; k < Win; ++k) {
+        const int col = Overlap && k >= Ratio ? d + j : j;
+        a[k]          = ape[(size_t)(k % Ratio) * W + col];
+    }
+
+    const int base      = nb_total / gridDim.x;
+    const int rem       = nb_total % gridDim.x;
+    const int row_begin = blockIdx.x * base + (blockIdx.x < rem ? blockIdx.x : rem);
+    const int row_end   = row_begin + base + (blockIdx.x < rem ? 1 : 0);
+    const int nb_valid  = max(0, min(nb_total, cuc[n_seq]));
+    const int pad0      = cu[n_seq];
+    const bool has_pad  = (pad0 >= 0 && pad0 < total_tokens);
+
+    int seq = (row_begin < nb_valid && n_seq > 1) ? csc_segment_of_block(cuc, n_seq, row_begin) : 0;
+#pragma unroll 1
+    for (int bb = row_begin; bb < row_end; ++bb) {
+        if (bb < nb_valid && n_seq > 1) {
+            while (seq + 1 < n_seq && cuc[seq + 1] <= bb) ++seq;
+        }
+        const int seq_cuc_end = (bb < nb_valid) ? cuc[seq + 1] : -1;
+        if (bb == 0 || has_pad || bb >= nb_valid || bb + 1 == seq_cuc_end) {
+            csc_zero_unconsumed(gkv, gs, cu, cuc, bb, nb_total, n_seq, Ratio, d, Overlap ? 2 : 1, j, total_tokens);
+        }
+        if (bb >= nb_valid) continue;
+
+        const int64_t bis   = (int64_t)bb - cuc[seq];
+        const int64_t begin = cu[seq], end = cu[seq + 1], tok = begin + bis * Ratio;
+        const bool valid = cuc[seq] >= 0 && begin >= 0 && end >= begin && end <= total_tokens && tok >= begin &&
+                           tok + Ratio <= end && (int64_t)seq_cuc_end - cuc[seq] == (end - begin) / Ratio;
+        if (!valid) continue;
+        const int tok0 = (int)tok;
+        float p[Win], u[Win], mx = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            if (Overlap && k < Ratio) {
+                if (bis > 0) {
+                    const size_t off = (size_t)(tok0 - Ratio + k) * W + j;
+                    p[k]             = csc_bf16_to_float(score[off]) + a[k];
+                    u[k]             = csc_bf16_to_float(kv[off]);
+                } else {
+                    p[k] = -INFINITY;
+                    u[k] = 0.0f;
+                }
+            } else {
+                const int col    = Overlap ? (d + j) : j;
+                const int row    = Overlap ? (k - Ratio) : k;
+                const size_t off = (size_t)(tok0 + row) * W + col;
+                p[k]             = csc_bf16_to_float(score[off]) + a[k];
+                u[k]             = csc_bf16_to_float(kv[off]);
+            }
+            mx = fmaxf(mx, p[k]);
+        }
+        float den = 0.f;
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            p[k]  = expf(p[k] - mx);
+            den  += p[k];
+        }
+        if (d == 1) {
+            float terms[Win];
+#pragma unroll
+            for (int k = 0; k < Win; ++k) terms[k] = p[k];
+            den = csc_contiguous_sum(terms);
+        }
+        const float g = csc_bf16_to_float(go[(size_t)bb * d + j]);
+        float sum     = 0.f, terms[Win];
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            p[k]     /= den;
+            terms[k]  = csc_fmul_rn(csc_fmul_rn(g, u[k]), p[k]);
+            sum      += terms[k];
+        }
+        if (d == 1) sum = csc_contiguous_sum(terms);
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            if (!(Overlap && k < Ratio && bis == 0)) {
+                const int col = Overlap && k >= Ratio ? d + j : j;
+                const int row = k % Ratio, token = Overlap && k < Ratio ? tok0 - Ratio + k : tok0 + row;
+                const size_t off  = (size_t)token * W + col;
+                const float ds    = csc_ffma_rn(p[k], -sum, csc_fmul_rn(csc_fmul_rn(g, u[k]), p[k]));
+                gkv[off]          = csc_float_to_bf16_rne(g * p[k]);
+                gs[off]           = csc_float_to_bf16_rne(ds);
+                da[k]            += ds;
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < Win; ++k) {
+        const int col = Overlap && k >= Ratio ? d + j : j;
+        partial[((size_t)blockIdx.x * Ratio + (k % Ratio)) * W + col] = da[k];
+    }
+}
+
 // Each dAPE element is reduced across disjoint CTA partials in fixed order.
 __global__ void csc_reduce_ordered_ape(const float* partial, float* output, int rows, int columns) {
     const int lane = threadIdx.x, column = blockIdx.x * 32 + (lane & 31), part = lane >> 5;
@@ -823,9 +932,48 @@ namespace ftrain {
 
 
 template<bool Overlap>
+bool launchBf16CSACompressorBwdShortReduced(FTrainStream stream, const void* kv, const void* score,
+    const float* ape, const int* cu, const int* cuc, const void* go, void* gkv, void* gs,
+    float* gape, float* partial, int rows, int num_sequences, int ratio, int dim, int total_tokens) {
+    const int width   = (Overlap ? 2 : 1) * dim;
+    const int columns = ratio * width;
+    const int chunks  = csaShortReducedChunks(rows, dim);
+    const auto* k     = static_cast<const csc_bf16*>(kv);
+    const auto* s     = static_cast<const csc_bf16*>(score);
+    const auto* dy    = static_cast<const csc_bf16*>(go);
+    auto* dk          = static_cast<csc_bf16*>(gkv);
+    auto* ds          = static_cast<csc_bf16*>(gs);
+    if (ratio == 2) {
+        hipLaunchKernelGGL((csa_compressor_short_reduced_kernel<2, Overlap>),
+                           dim3(chunks, (dim + 127) / 128), 128, 0, stream,
+                           k, s, ape, cu, cuc, dy, dk, ds, partial, rows, num_sequences, dim, total_tokens);
+    } else if (ratio == 4) {
+        hipLaunchKernelGGL((csa_compressor_short_reduced_kernel<4, Overlap>),
+                           dim3(chunks, (dim + 127) / 128), 128, 0, stream,
+                           k, s, ape, cu, cuc, dy, dk, ds, partial, rows, num_sequences, dim, total_tokens);
+    } else {
+        return false;
+    }
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(csc_reduce_ordered_ape, dim3((columns + 31u) / 32u), 256, 0, stream,
+                       partial, gape, chunks, columns);
+    return hipGetLastError() == hipSuccess;
+}
+
+template bool launchBf16CSACompressorBwdShortReduced<false>(FTrainStream, const void*, const void*, const float*,
+    const int*, const int*, const void*, void*, void*, float*, float*, int, int, int, int, int);
+template bool launchBf16CSACompressorBwdShortReduced<true>(FTrainStream, const void*, const void*, const float*,
+    const int*, const int*, const void*, void*, void*, float*, float*, int, int, int, int, int);
+
+template<bool Overlap>
 bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, const void* score,
     const float* ape, const int* cu, const int* cuc, const void* go, void* gkv, void* gs,
     float* gape, float* partial, int rows, int num_sequences, int ratio, int dim, int total_tokens) {
+    if ((ratio == 2 || ratio == 4) && rows >= 64) {
+        return launchBf16CSACompressorBwdShortReduced<Overlap>(
+            stream, kv, score, ape, cu, cuc, go, gkv, gs, gape, partial, rows, num_sequences, ratio, dim,
+            total_tokens);
+    }
     const int width = (Overlap ? 2 : 1) * dim;
     const int columns = ratio * width;
     const int group = csaOrderedGroupSize(ratio, rows, dim);

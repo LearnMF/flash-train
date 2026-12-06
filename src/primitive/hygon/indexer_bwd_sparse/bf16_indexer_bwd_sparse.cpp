@@ -402,8 +402,11 @@ void Bf16IndexerBwdSparseBase<Implementation>::configure(const IndexerBwdSparseP
     }
     workspace_bytes_    = 0;
     dk_float_offset_    = workspace_bytes_;
-    workspace_bytes_   += static_cast<std::uint64_t>(problem.getBatch()) * static_cast<std::uint64_t>(key_length_) *
-                          static_cast<std::uint64_t>(head_dim_) * sizeof(float);
+    const int dk_stripes =
+        Implementation::kAlignedCast ? bf16IndexerBwdSparseDkStripes(batch_, query_length_, key_length_, head_dim_) : 1;
+    workspace_bytes_   += static_cast<std::uint64_t>(dk_stripes) * static_cast<std::uint64_t>(problem.getBatch()) *
+                          static_cast<std::uint64_t>(key_length_) * static_cast<std::uint64_t>(head_dim_) *
+                          sizeof(float);
     done_count_offset_  = workspace_bytes_;
     workspace_bytes_   += ((Implementation::kPaddedBufferCast || Implementation::kPaddedFlatCast)
                                ? static_cast<std::uint64_t>(batch_) * query_length_ + 2
@@ -418,7 +421,11 @@ void Bf16IndexerBwdSparseBase<Implementation>::executeImpl(const Resources& reso
     int* const done_count =
         reinterpret_cast<int*>(static_cast<unsigned char*>(resources.getWorkspace()) + done_count_offset_);
     if constexpr (!Implementation::kOrdered && !Implementation::kOrderedCsr) {
-        const auto dk_float_bytes = std::uint64_t(batch_) * key_length_ * head_dim_ * sizeof(float);
+        const int dk_stripes = Implementation::kAlignedCast
+                                   ? bf16IndexerBwdSparseDkStripes(batch_, query_length_, key_length_, head_dim_)
+                                   : 1;
+        const auto dk_float_bytes =
+            std::uint64_t(dk_stripes) * std::uint64_t(batch_) * key_length_ * head_dim_ * sizeof(float);
         bf16IndexerBwdSparseZeroWorkspace(resources.getStream(), dk_float, dk_float_bytes);
         bf16IndexerBwdSparseZeroWorkspace(
             resources.getStream(), done_count,

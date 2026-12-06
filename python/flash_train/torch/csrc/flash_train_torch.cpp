@@ -690,12 +690,10 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
                     static_cast<std::uint8_t>(grad_ape_dims.size()), ratio, head_dim, coff, workspace, bytes,
                     currentHipStream(), query_bytes);
             };
-            const char* mode = std::getenv("USE_DETERMINISTIC");
-            if (mode == nullptr || std::strcmp(mode, "1") != 0) return invoke(nullptr, 0, nullptr);
-
             std::uint64_t bytes = 0;
-            const auto query = invoke(nullptr, 0, &bytes);
+            const auto query    = invoke(nullptr, 0, &bytes);
             if (query != 0) return query;
+            if (bytes == 0) return invoke(nullptr, 0, nullptr);
             TORCH_CHECK(bytes <= std::uint64_t(std::numeric_limits<std::int64_t>::max()),
                         "CSA workspace exceeds the Tensor size range");
             const auto workspace = torch::empty({static_cast<std::int64_t>(bytes)}, grad_ape.options().dtype(at::kByte));
@@ -2256,6 +2254,200 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
     return {dq, dkv, dsink};
 }
 
+at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
+                            const at::Tensor& topk_indices, double softmax_scale, bool topk_indices_global);
+
+std::vector<at::Tensor> sparseAttnBwdWithTarget(const at::Tensor& q, const at::Tensor& kv, const at::Tensor& out,
+                                                const at::Tensor& grad_out, const at::Tensor& lse,
+                                                const at::Tensor& attn_sink, const at::Tensor& topk_indices,
+                                                const at::Tensor& index_lse, double softmax_scale,
+                                                std::int64_t indexer_topk,
+                                                const std::optional<at::Tensor>& topk_length,
+                                                const std::optional<at::Tensor>& attn_scores) {
+    checkDeviceTensor(q, "q");
+    const c10::OptionalDeviceGuard device_guard(c10::impl::VirtualGuardImpl(q.device().type()).getDevice() == q.device()
+                                                    ? std::nullopt
+                                                    : std::optional<c10::Device>(q.device()));
+    checkDeviceTensor(kv, "kv");
+    checkDeviceTensor(out, "out");
+    TORCH_CHECK(grad_out.is_cuda() && grad_out.device() == q.device(), "dout must be on q's device");
+    checkDeviceTensor(lse, "lse");
+    checkDeviceTensor(attn_sink, "attn_sink");
+    checkDeviceTensor(topk_indices, "topk_indices");
+    checkDeviceTensor(index_lse, "index_lse");
+    TORCH_CHECK(q.dim() == 3 && (kv.dim() == 2 || kv.dim() == 3) && topk_indices.dim() == 2 && index_lse.dim() == 2,
+                "sparse_attn_bwd_with_target expects q (T,H,D), kv (T_kv,[1,]D), topk_idxs (T,K), index_lse (T,H)");
+    TORCH_CHECK(indexer_topk > 0 && indexer_topk <= topk_indices.size(1),
+                "indexer_topk must be in (0, topk_indices.size(1)]");
+    if (topk_length.has_value()) { checkDeviceTensor(*topk_length, "topk_length"); }
+    if (attn_scores.has_value() && attn_scores->defined()) { checkDeviceTensor(*attn_scores, "attn_scores"); }
+
+    const at::Tensor dout = grad_out.contiguous();
+    const std::int64_t T  = q.size(0);
+    const std::int64_t H  = q.size(1);
+    const std::int64_t D  = q.size(2);
+    const std::int64_t K  = topk_indices.size(1);
+    const std::int64_t S  = kv.size(0);
+    const bool kv_d512    = (kv.dim() == 2 && kv.size(1) == 512) || (kv.dim() == 3 && kv.size(1) == 1 && kv.size(2) == 512);
+    const char* det_env   = std::getenv("USE_DETERMINISTIC");
+    const bool is_det     = det_env && std::strcmp(det_env, "1") == 0;
+    const char* arch      = at::cuda::getDeviceProperties(q.get_device())->gcnArchName;
+    const bool is_gfx936  = std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
+    const bool is_gfx938  = std::strncmp(arch, "gfx938", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
+
+    const bool csa2_fast_ok = !is_det && (is_gfx936 || is_gfx938) && !topk_length.has_value() &&
+                              q.scalar_type() == at::kBFloat16 && kv.scalar_type() == at::kBFloat16 &&
+                              out.scalar_type() == at::kBFloat16 && dout.scalar_type() == at::kBFloat16 &&
+                              lse.scalar_type() == at::kFloat && attn_sink.scalar_type() == at::kFloat &&
+                              index_lse.scalar_type() == at::kFloat && topk_indices.scalar_type() == at::kInt &&
+                              T >= 64 && H == 64 && D == 512 && K == 640 && indexer_topk == 512 && S > T && kv_d512 &&
+                              index_lse.size(0) == T && index_lse.size(1) == H;
+
+    if (csa2_fast_ok) {
+        at::Tensor dq     = torch::empty_like(q);
+        at::Tensor dkv    = torch::empty_like(kv);
+        at::Tensor dsink  = torch::empty_like(attn_sink);
+        at::Tensor target = torch::empty({T, indexer_topk}, lse.options());
+        std::uint64_t ws_bytes = 0;
+        const FTrainStatus qst =
+            ftrainSparseAttnBwdCsa2FastQueryWorkspace(static_cast<int>(T), static_cast<int>(S), &ws_bytes);
+        TORCH_CHECK(qst == FTRAIN_STATUS_SUCCESS, "sparse_attn_bwd_with_target workspace query failed");
+        const at::Tensor workspace =
+            torch::empty({static_cast<std::int64_t>(ws_bytes)}, dq.options().dtype(at::kByte));
+        const bool use_saved_scores = attn_scores.has_value() && attn_scores->defined() &&
+                                      attn_scores->scalar_type() == at::kHalf && attn_scores->is_contiguous() &&
+                                      attn_scores->numel() == T * K * H;
+        const FTrainStatus st =
+            use_saved_scores
+                ? ftrainSparseAttnBwdCsa2FastFromScoresWithTarget(
+                      q.data_ptr(), kv.data_ptr(), out.data_ptr(), dout.data_ptr(), lse.data_ptr<float>(),
+                      attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), index_lse.data_ptr<float>(),
+                      attn_scores->data_ptr(), dq.data_ptr(), dkv.data_ptr(), dsink.data_ptr<float>(),
+                      target.data_ptr<float>(), workspace.data_ptr(), static_cast<int>(T), static_cast<int>(S),
+                      static_cast<float>(softmax_scale), static_cast<FTrainStream>(currentHipStream()))
+                : ftrainSparseAttnBwdCsa2FastWithTarget(
+                      q.data_ptr(), kv.data_ptr(), out.data_ptr(), dout.data_ptr(), lse.data_ptr<float>(),
+                      attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), index_lse.data_ptr<float>(),
+                      dq.data_ptr(), dkv.data_ptr(), dsink.data_ptr<float>(), target.data_ptr<float>(),
+                      workspace.data_ptr(), static_cast<int>(T), static_cast<int>(S),
+                      static_cast<float>(softmax_scale), static_cast<FTrainStream>(currentHipStream()));
+        TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "sparse_attn_bwd_with_target fast path failed with status ",
+                    static_cast<unsigned int>(st));
+        return {dq, dkv, dsink, target};
+    }
+
+    auto grads              = sparseAttnBwd(q, kv, out, dout, lse, attn_sink, topk_indices, softmax_scale, topk_length);
+    const at::Tensor kv_2d  = (kv.dim() == 3 ? kv.squeeze(1) : kv).contiguous();
+    const at::Tensor ids_k  = topk_indices.narrow(1, 0, indexer_topk).contiguous();
+    const at::Tensor target = sparseAttnTarget(q.unsqueeze(0), kv_2d.unsqueeze(0), index_lse.unsqueeze(0),
+                                               ids_k.unsqueeze(0), softmax_scale, false)
+                                  .squeeze(0);
+    return {grads[0], grads[1], grads[2], target};
+}
+
+std::vector<at::Tensor> indexerPredictAndKlLoss(const at::Tensor& topk_values, const at::Tensor& topk_indices,
+                                                const at::Tensor& target) {
+    checkDeviceTensor(topk_values, "topk_values");
+    const c10::OptionalDeviceGuard device_guard(
+        c10::impl::VirtualGuardImpl(topk_values.device().type()).getDevice() == topk_values.device()
+            ? std::nullopt
+            : std::optional<c10::Device>(topk_values.device()));
+    checkDeviceTensor(topk_indices, "topk_indices");
+    checkDeviceTensor(target, "target");
+    TORCH_CHECK(topk_values.scalar_type() == at::kFloat && topk_indices.scalar_type() == at::kInt &&
+                    target.scalar_type() == at::kFloat,
+                "indexer_predict_and_kl_loss expects FP32 topk_values, INT32 topk_indices, FP32 target");
+    TORCH_CHECK(topk_values.sizes() == topk_indices.sizes() && topk_values.sizes() == target.sizes(),
+                "indexer_predict_and_kl_loss inputs must have matching shapes");
+    TORCH_CHECK(topk_values.dim() >= 2, "indexer_predict_and_kl_loss expects rank >= 2");
+    const std::int64_t K = topk_values.size(-1);
+    const std::int64_t T = topk_values.numel() / K;
+    at::Tensor predict   = torch::empty_like(topk_values);
+    at::Tensor loss      = torch::empty({}, topk_values.options());
+    if (T == 0 || K == 0) {
+        loss.zero_();
+        return {predict, loss};
+    }
+    const FTrainStatus st = ftrainIndexerPredictAndKlLoss(
+        topk_values.data_ptr<float>(), topk_indices.data_ptr<int>(), target.data_ptr<float>(),
+        predict.data_ptr<float>(), loss.data_ptr<float>(), static_cast<int>(T), static_cast<int>(K),
+        static_cast<FTrainStream>(currentHipStream()));
+    TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "indexer_predict_and_kl_loss failed with status ",
+                static_cast<unsigned int>(st));
+    return {predict, loss};
+}
+
+std::vector<at::Tensor> indexerFwdTopkIndices(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w,
+                                              std::int64_t ratio, double sm_scale, std::int64_t top_k,
+                                              std::int64_t window_size, bool return_val) {
+    checkDeviceTensor(q, "q");
+    const c10::OptionalDeviceGuard device_guard(
+        c10::impl::VirtualGuardImpl(q.device().type()).getDevice() == q.device()
+            ? std::nullopt
+            : std::optional<c10::Device>(q.device()));
+    checkDeviceTensor(k, "k");
+    checkDeviceTensor(w, "w");
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && w.dim() == 3,
+                "indexer_fwd_topk_indices expects q (B,T,H,D), k (B,S,1,D), w (B,T,H)");
+    TORCH_CHECK(k.size(2) == 1 && q.size(0) == k.size(0) && q.size(0) == w.size(0) && q.size(1) == w.size(1) &&
+                    q.size(2) == w.size(2) && q.size(3) == k.size(3),
+                "indexer_fwd_topk_indices shape mismatch");
+    TORCH_CHECK(ratio > 0 && top_k > 0 && window_size >= 0, "invalid ratio, top_k, or window_size");
+
+    const std::int64_t B = q.size(0);
+    const std::int64_t T = q.size(1);
+    const std::int64_t S = k.size(1);
+    const std::int64_t H = q.size(2);
+    const std::int64_t D = q.size(3);
+
+    const char* det_env = std::getenv("USE_DETERMINISTIC");
+    const bool is_det   = det_env && std::strcmp(det_env, "1") == 0;
+    const char* arch    = at::cuda::getDeviceProperties(q.get_device())->gcnArchName;
+    const bool arch_ok  = (std::strncmp(arch, "gfx936", 6) == 0 || std::strncmp(arch, "gfx938", 6) == 0) &&
+                          (arch[6] == '\0' || arch[6] == ':');
+
+    const bool fast_ok = !is_det && arch_ok && q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
+                         w.scalar_type() == at::kBFloat16 && H == 64 && D == 128 && top_k == 512 && S <= 1024 &&
+                         T > 0 && S > 0;
+    if (fast_ok) {
+        auto iopt              = q.options().dtype(at::kInt);
+        auto fopt              = q.options().dtype(at::kFloat);
+        at::Tensor out_ids     = torch::empty({B, T, top_k}, iopt);
+        at::Tensor out_vals    = return_val ? torch::empty({B, T, top_k}, fopt) : at::Tensor();
+        at::Tensor out_indices = window_size > 0 ? torch::empty({B, T, top_k + window_size}, iopt) : at::Tensor();
+        const FTrainStatus st  = ftrainIndexerFwdTopkIndices(
+            q.data_ptr(), k.data_ptr(), w.data_ptr(), out_ids.data_ptr<int>(),
+            return_val ? out_vals.data_ptr<float>() : nullptr,
+            window_size > 0 ? out_indices.data_ptr<int>() : nullptr, static_cast<int>(B), static_cast<int>(T),
+            static_cast<int>(S), static_cast<int>(H), static_cast<int>(D), static_cast<int>(ratio),
+            static_cast<float>(sm_scale), static_cast<int>(top_k), static_cast<int>(window_size),
+            static_cast<FTrainStream>(currentHipStream()));
+        TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "indexer_fwd_topk_indices fast path failed with status ",
+                    static_cast<unsigned int>(st));
+        return {out_ids, out_vals, out_indices};
+    }
+
+    // Universal fallback: indexer_fwd + indexer_topk (+ causal sliding window).
+    at::Tensor scores     = indexerFwd(q, k, w, ratio, sm_scale);
+    at::Tensor scores_2d  = scores.reshape({B * T, S});
+    at::Tensor rows       = torch::arange(T, q.options().dtype(at::kInt));
+    at::Tensor limits     = torch::div(rows + 1, ratio, "floor").to(at::kInt).clamp_max(S);
+    if (B > 1) limits = limits.unsqueeze(0).expand({B, T}).reshape({B * T}).contiguous();
+    auto tk               = indexerTopK(scores_2d, limits, top_k, 1, return_val);
+    at::Tensor out_ids    = tk[0].reshape({B, T, top_k});
+    at::Tensor out_vals   = return_val ? tk[1].reshape({B, T, top_k}) : at::Tensor();
+    at::Tensor out_indices;
+    if (window_size > 0) {
+        at::Tensor offs    = torch::arange(window_size - 1, -1, -1, q.options().dtype(at::kInt));
+        at::Tensor sliding = rows.unsqueeze(1) - offs.unsqueeze(0);
+        sliding            = (sliding + S).masked_fill(sliding < 0, -1);
+        if (B > 1) sliding = sliding.unsqueeze(0).expand({B, T, window_size});
+        else sliding = sliding.unsqueeze(0);
+        out_indices = torch::cat({out_ids, sliding}, 2);
+    }
+    return {out_ids, out_vals, out_indices};
+}
+
 py::object thdAttentionIndices(
     const at::Tensor& cu, int64_t start, int rows, int halo, int window, int ratio, int columns,
     const std::optional<at::Tensor>& topk, const std::optional<at::Tensor>& compressed,
@@ -2430,6 +2622,59 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
     TORCH_CHECK(status == 0, "flash_train.torch.sparse_attn_fwd_indexer failed with status ",
                 static_cast<unsigned int>(status));
     return {out, max_logits, lse, lse_indexer};
+}
+
+std::vector<at::Tensor> sparseAttnFwdIndexerWithScores(const at::Tensor& q, const at::Tensor& kv,
+                                                       const at::Tensor& attn_sink, const at::Tensor& topk_indices,
+                                                       double softmax_scale, std::int64_t indexer_topk,
+                                                       const std::optional<at::Tensor>& topk_length) {
+    checkDeviceTensor(q, "q");
+    const c10::OptionalDeviceGuard device_guard(c10::impl::VirtualGuardImpl(q.device().type()).getDevice() == q.device()
+                                                    ? std::nullopt
+                                                    : std::optional<c10::Device>(q.device()));
+    checkDeviceTensor(kv, "kv");
+    checkDeviceTensor(attn_sink, "attn_sink");
+    checkDeviceTensor(topk_indices, "topk_indices");
+    TORCH_CHECK(q.dim() == 3 && (kv.dim() == 2 || kv.dim() == 3) && topk_indices.dim() == 2 && indexer_topk > 0,
+                "sparse_attn_fwd_indexer_with_scores expects the sparse_attn_fwd ports and indexer_topk > 0");
+    if (topk_length.has_value()) { checkDeviceTensor(*topk_length, "topk_length"); }
+
+    const std::int64_t T = q.size(0);
+    const std::int64_t H = q.size(1);
+    const std::int64_t D = q.size(2);
+    const std::int64_t K = topk_indices.size(1);
+    const std::int64_t S = kv.size(0);
+    const bool kv_d512   = (kv.dim() == 2 && kv.size(1) == 512) || (kv.dim() == 3 && kv.size(1) == 1 && kv.size(2) == 512);
+    const char* det_env  = std::getenv("USE_DETERMINISTIC");
+    const bool is_det    = det_env && std::strcmp(det_env, "1") == 0;
+    const char* arch     = at::cuda::getDeviceProperties(q.get_device())->gcnArchName;
+    const bool is_gfx936 = std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
+    const bool is_gfx938 = std::strncmp(arch, "gfx938", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
+
+    const bool save_scores_ok = !is_det && (is_gfx936 || is_gfx938) && !topk_length.has_value() &&
+                                q.scalar_type() == at::kBFloat16 && kv.scalar_type() == at::kBFloat16 &&
+                                attn_sink.scalar_type() == at::kFloat && topk_indices.scalar_type() == at::kInt &&
+                                T >= 64 && H == 64 && D == 512 && K == 640 && indexer_topk == 512 && S > 0 &&
+                                S * 1024 <= INT32_MAX && kv_d512;
+    if (save_scores_ok) {
+        at::Tensor out         = torch::empty({T, H, 512}, q.options());
+        at::Tensor max_logits  = torch::empty({T, H}, q.options().dtype(at::kFloat));
+        at::Tensor lse         = torch::empty({T, H}, q.options().dtype(at::kFloat));
+        at::Tensor lse_indexer = torch::empty({T, H}, q.options().dtype(at::kFloat));
+        at::Tensor scores_fp16 = torch::empty({T, K, H}, q.options().dtype(at::kHalf));
+        const FTrainStatus st  = ftrainSparseAttnFwdIndexerCsa2SaveScores(
+            q.data_ptr(), kv.data_ptr(), attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), out.data_ptr(),
+            max_logits.data_ptr<float>(), lse.data_ptr<float>(), lse_indexer.data_ptr<float>(), scores_fp16.data_ptr(),
+            static_cast<int>(T), static_cast<int>(S), static_cast<float>(softmax_scale),
+            static_cast<FTrainStream>(currentHipStream()));
+        TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "sparse_attn_fwd_indexer_with_scores failed with status ",
+                    static_cast<unsigned int>(st));
+        return {out, max_logits, lse, lse_indexer, scores_fp16};
+    }
+
+    auto res = sparseAttnFwdIndexer(q, kv, attn_sink, topk_indices, softmax_scale, indexer_topk, topk_length);
+    res.push_back(at::Tensor());
+    return res;
 }
 
 at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
@@ -2788,6 +3033,26 @@ PYBIND11_MODULE(_flash_train_torch, m) {
     m.def("sparse_attn_bwd", &sparseAttnBwd, "Sparse attention backward", py::arg("q"), py::arg("kv"), py::arg("out"),
           py::arg("dout"), py::arg("lse"), py::arg("attn_sink"), py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0,
           py::arg("topk_length") = py::none());
+
+    m.def("_sparse_attn_bwd_with_target", &sparseAttnBwdWithTarget,
+          "Sparse attention backward fused with normalized indexer target computation", py::arg("q"), py::arg("kv"),
+          py::arg("out"), py::arg("dout"), py::arg("lse"), py::arg("attn_sink"), py::arg("topk_idxs"),
+          py::arg("index_lse"), py::arg("softmax_scale") = 1.0, py::arg("indexer_topk") = 512,
+          py::arg("topk_length") = py::none(), py::arg("attn_scores") = py::none());
+
+    m.def("_sparse_attn_fwd_indexer_with_scores", &sparseAttnFwdIndexerWithScores,
+          "Sparse attention forward with indexer statistics and optional FP16 saved scores for backward fusion",
+          py::arg("q"), py::arg("kv"), py::arg("attn_sink"), py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0,
+          py::arg("indexer_topk") = 0, py::arg("topk_length") = py::none());
+
+    m.def("_indexer_predict_and_kl_loss", &indexerPredictAndKlLoss,
+          "Fused sparse indexer softmax predictions and mean KL divergence from Top-K values", py::arg("topk_values"),
+          py::arg("topk_idxs"), py::arg("target"));
+
+    m.def("_indexer_fwd_topk_indices", &indexerFwdTopkIndices,
+          "Fused BF16 indexer forward + per-row Top-K (+ optional causal sliding-window indices)", py::arg("q"),
+          py::arg("k"), py::arg("w"), py::arg("ratio") = 4, py::arg("sm_scale") = 1.0, py::arg("top_k") = 512,
+          py::arg("window_size") = 0, py::arg("return_val") = true);
 
     m.def("sparse_attn_fwd", &sparseAttnFwd, "Sparse attention forward", py::arg("q"), py::arg("kv"),
           py::arg("attn_sink"), py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0,

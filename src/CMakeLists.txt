@@ -276,10 +276,12 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
             primitive/hygon/sparse_indexer_predict/mixed_fp32_sparse_indexer_predict.hip
             primitive/hygon/sparse_indexer_predict/fp16_sparse_indexer_predict.hip
             primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd.hip
+            primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd_csa2_fast.hip
             primitive/hygon/sparse_attn_bwd/fp32_sparse_attn_bwd.hip
             primitive/hygon/sparse_attn_bwd/mixed_fp32_sparse_attn_bwd.hip
             primitive/hygon/sparse_attn_bwd/fp16_sparse_attn_bwd.hip
             primitive/hygon/indexer_fwd/bf16_indexer_fwd.hip
+            primitive/hygon/indexer_fwd/bf16_indexer_fwd_topk_csa2_fast.hip
             primitive/hygon/indexer_fwd/fp32_indexer_fwd.hip
             primitive/hygon/indexer_fwd/mixed_fp32_indexer_fwd.hip
             primitive/hygon/indexer_fwd/fp16_indexer_fwd.hip
@@ -369,7 +371,9 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
   # GLM D=576/H=64/TopK=2048 backward spills without this option (gfx936).
   # Keep the register-allocation option local to the BF16 backward source.
   set_source_files_properties(
+    primitive/hygon/indexer_fwd/bf16_indexer_fwd_topk_csa2_fast.hip
     primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd.hip
+    primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd_csa2_fast.hip
     PROPERTIES COMPILE_OPTIONS "-mllvm;-enable-num-vgprs-512=true")
   # Per-architecture generic availability macros: for every architecture
   # whose complete device target set was built, FTRAIN_HAS_<ARCH_UPPER> is

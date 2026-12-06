@@ -77,7 +77,8 @@ Result Bf16CSACompressorBwdBase<Implementation>::isApplicable(const CSACompresso
            (problem.getHeadDim() == 128 || problem.getHeadDim() == 512)) ||
           (Implementation::kR128Wide && problem.getRatio() == 128 && problem.getHeadDim() == 512) ||
           ((Implementation::kShortRows1 || Implementation::kShortRows4) &&
-           problem.getRatio() == Implementation::kShortRatio))) {
+           problem.getRatio() == Implementation::kShortRatio) ||
+          (Implementation::kShortReduced && (problem.getRatio() == 2 || problem.getRatio() == 4)))) {
         return Result(FTRAIN_STATUS_UNSUPPORTED, "algorithm does not support this problem");
     }
 
@@ -174,15 +175,25 @@ void Bf16CSACompressorBwdBase<Implementation>::configure(const CSACompressorBwdP
     ratio_                    = static_cast<int>(problem.getRatio());
     head_dim_                 = static_cast<int>(problem.getHeadDim());
     coff_                     = static_cast<int>(problem.getCoff());
-    if constexpr (!Implementation::kOrdered) launch_ = bindBf16CSACompressorBwd<Implementation>(coff_);
+    if constexpr (!Implementation::kOrdered && !Implementation::kShortReduced) {
+        launch_ = bindBf16CSACompressorBwd<Implementation>(coff_);
+    }
     total_tokens_             = static_cast<int>(problem.getTotalTokens());
     const std::uint64_t width = static_cast<std::uint64_t>(problem.getWidth());
     grad_kv_bytes_            = byteSize(static_cast<std::uint64_t>(total_tokens_) * width, 2);
     grad_score_bytes_         = grad_kv_bytes_;
     grad_ape_bytes_           = byteSize(static_cast<std::uint64_t>(problem.getRatio()) * width, sizeof(float));
     if constexpr (Implementation::kOrdered) {
-        const int group = csaOrderedGroupSize(ratio_, total_comp_, head_dim_);
-        workspace_bytes_ = ((std::uint64_t(total_comp_) + group - 1) / group) * grad_ape_bytes_;
+        if ((ratio_ == 2 || ratio_ == 4) && total_comp_ >= 64) {
+            workspace_bytes_ = static_cast<std::uint64_t>(csaShortReducedChunks(total_comp_, head_dim_)) * grad_ape_bytes_;
+        } else {
+            const int group  = csaOrderedGroupSize(ratio_, total_comp_, head_dim_);
+            workspace_bytes_ = ((std::uint64_t(total_comp_) + group - 1) / group) * grad_ape_bytes_;
+        }
+    } else if constexpr (Implementation::kShortReduced) {
+        workspace_bytes_ =
+            total_comp_ > 0 ? static_cast<std::uint64_t>(csaShortReducedChunks(total_comp_, head_dim_)) * grad_ape_bytes_
+                            : 0;
     }
 }
 
@@ -200,6 +211,13 @@ void Bf16CSACompressorBwdBase<Implementation>::executeImpl(const Resources& reso
     if constexpr (Implementation::kOrdered) {
         const auto launch = coff_ == 2 ? launchBf16CSACompressorBwdOrdered<true>
                                        : launchBf16CSACompressorBwdOrdered<false>;
+        launched = launch(resources.getStream(), kv_, score_, ape_, cu_seqlens_, cu_seqlens_comp_,
+                          grad_compressed_, grad_kv_, grad_score_, grad_ape_,
+                          static_cast<float*>(resources.getWorkspace()), total_comp_, num_sequences_,
+                          ratio_, head_dim_, total_tokens_);
+    } else if constexpr (Implementation::kShortReduced) {
+        const auto launch = coff_ == 2 ? launchBf16CSACompressorBwdShortReduced<true>
+                                       : launchBf16CSACompressorBwdShortReduced<false>;
         launched = launch(resources.getStream(), kv_, score_, ape_, cu_seqlens_, cu_seqlens_comp_,
                           grad_compressed_, grad_kv_, grad_score_, grad_ape_,
                           static_cast<float*>(resources.getWorkspace()), total_comp_, num_sequences_,
@@ -225,6 +243,7 @@ template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdR128Wide>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdShortRows1>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdShortRows4>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdShortR2Rows4>;
+template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdShortReduced>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdCachedCapacity2>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdCachedCapacity8>;
 template class Bf16CSACompressorBwdBase<Bf16CSACompressorBwdCachedCapacity16>;

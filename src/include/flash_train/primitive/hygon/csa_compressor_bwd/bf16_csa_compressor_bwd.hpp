@@ -24,6 +24,17 @@ inline int csaOrderedGroupSize(int ratio, int rows, int dim) noexcept {
     return (ratio == 2 || ratio == 4) && rows >= 64 && std::int64_t(rows) * ((dim + 127) / 128) >= 512 ? 4 : 1;
 }
 
+inline int csaShortReducedChunks(int rows, int dim) noexcept {
+    const int col_blocks    = (dim + 127) / 128;
+    const int target_chunks = col_blocks <= 1 ? 512 : (col_blocks <= 2 ? 384 : 256);
+    return rows < target_chunks ? rows : target_chunks;
+}
+
+template<bool Overlap>
+bool launchBf16CSACompressorBwdShortReduced(FTrainStream stream, const void* kv, const void* score,
+    const float* ape, const int* cu, const int* cuc, const void* go, void* gkv, void* gs,
+    float* gape, float* partial, int rows, int num_sequences, int ratio, int dim, int total_tokens);
+
 template<bool Overlap>
 bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, const void* score,
     const float* ape, const int* cu, const int* cuc, const void* go, void* gkv, void* gs,
@@ -54,9 +65,10 @@ class Bf16CSACompressorBwdBase : public Primitive<CSACompressorBwdProblem> {
     static constexpr bool kTiled      = false;
     static constexpr bool kR128       = false;
     static constexpr bool kR128Wide   = false;
-    static constexpr bool kShortRows1 = false;
-    static constexpr bool kShortRows4 = false;
-    static constexpr int kShortRatio   = 4;
+    static constexpr bool kShortRows1    = false;
+    static constexpr bool kShortRows4    = false;
+    static constexpr bool kShortReduced  = false;
+    static constexpr int kShortRatio     = 4;
 
     const char* getName() const noexcept override;
     std::unique_ptr<PrimitiveBase> clone() const override;
@@ -149,6 +161,12 @@ class Bf16CSACompressorBwdShortR2Rows4 final : public Bf16CSACompressorBwdBase<B
     static constexpr const char* kName = "CSACompressorBwdShortR2Rows4";
     static constexpr bool kShortRows4    = true;
     static constexpr int kShortRatio   = 2;
+};
+
+class Bf16CSACompressorBwdShortReduced final : public Bf16CSACompressorBwdBase<Bf16CSACompressorBwdShortReduced> {
+  public:
+    static constexpr const char* kName   = "CSACompressorBwdShortReduced";
+    static constexpr bool kShortReduced  = true;
 };
 
 class Bf16CSACompressorBwdCachedCapacity8 final : public Bf16CSACompressorBwdBase<Bf16CSACompressorBwdCachedCapacity8> {

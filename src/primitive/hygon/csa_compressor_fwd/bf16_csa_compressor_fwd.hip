@@ -308,10 +308,117 @@ __global__ void __launch_bounds__(128)
     }
 }
 
+// Vectorized 4-bf16/thread fast forward for ratio=4, coff=2 (win=8) with d % 4 == 0.
+// Uses coalesced 64-bit BF16x4 / 128-bit float4 APE loads, fast exp2f on finite deltas, and 1 reciprocal per lane!
+__global__ void __launch_bounds__(128)
+    csa_compressor_fwd_r4_ov_vec4_kernel(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
+                                         const float* __restrict__ ape, const int* __restrict__ cu,
+                                         const int* __restrict__ cuc, csc_bf16* __restrict__ out, int nb_total,
+                                         int n_seq, int d, int W, int total_tokens) {
+    const int bb = blockIdx.x;
+    const int j4 = blockIdx.y * blockDim.x + threadIdx.x;
+    const int j  = j4 * 4;
+    if (bb >= nb_total || j >= d) return;
+
+    const int nb_valid  = max(0, min(nb_total, cuc[n_seq]));
+    const int seq       = bb < nb_valid ? csc_segment_of_block(cuc, n_seq, bb) : 0;
+    const int64_t bis   = bb < nb_valid ? (int64_t)bb - cuc[seq] : 0;
+    const int64_t begin = cu[seq], end = cu[seq + 1];
+    const int64_t tok   = begin + bis * 4;
+    const bool valid    = cuc[seq] >= 0 && begin >= 0 && end >= begin && end <= total_tokens && tok >= begin &&
+                       tok + 4 <= total_tokens &&
+                       (bb >= nb_valid || (tok + 4 <= end && (int64_t)cuc[seq + 1] - cuc[seq] == (end - begin) / 4));
+    if (!valid) {
+        *(uint64_t*)(out + (size_t)bb * d + j) = 0ull;
+        return;
+    }
+    const int tok0 = (int)tok;
+    auto unpack4   = [](uint64_t bits, float (&dst)[4]) {
+        dst[0] = csc_bf16_to_float((uint16_t)(bits));
+        dst[1] = csc_bf16_to_float((uint16_t)(bits >> 16));
+        dst[2] = csc_bf16_to_float((uint16_t)(bits >> 32));
+        dst[3] = csc_bf16_to_float((uint16_t)(bits >> 48));
+    };
+
+    float s[8][4], u[8][4];
+    float mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (bis > 0) {
+            const size_t off = (size_t)(tok0 - 4 + k) * W + j;
+            float sc4[4];
+            unpack4(*(const uint64_t*)(score + off), sc4);
+            unpack4(*(const uint64_t*)(kv + off), u[k]);
+            const float4 ap = *(const float4*)(ape + (size_t)k * W + j);
+            s[k][0]         = sc4[0] + ap.x;
+            s[k][1]         = sc4[1] + ap.y;
+            s[k][2]         = sc4[2] + ap.z;
+            s[k][3]         = sc4[3] + ap.w;
+        } else {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s[k][c] = -INFINITY;
+                u[k][c] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) mx[c] = fmaxf(mx[c], s[k][c]);
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const size_t off = (size_t)(tok0 + k) * W + (d + j);
+        float sc4[4];
+        unpack4(*(const uint64_t*)(score + off), sc4);
+        unpack4(*(const uint64_t*)(kv + off), u[4 + k]);
+        const float4 ap = *(const float4*)(ape + (size_t)k * W + (d + j));
+        s[4 + k][0]     = sc4[0] + ap.x;
+        s[4 + k][1]     = sc4[1] + ap.y;
+        s[4 + k][2]     = sc4[2] + ap.z;
+        s[4 + k][3]     = sc4[3] + ap.w;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) mx[c] = fmaxf(mx[c], s[4 + k][c]);
+    }
+
+    float den[4] = {0.f, 0.f, 0.f, 0.f};
+    float sum[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float delta = s[k][c] - mx[c];
+            const float p     = (delta > -80.f || delta == -INFINITY) ? __expf(delta) : expf(delta);
+            s[k][c]           = p;
+            den[c]           += p;
+        }
+    }
+    float inv_den[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) inv_den[c] = 1.0f / den[c];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sum[c] += csc_fmul_rn(u[k][c], s[k][c] * inv_den[c]);
+        }
+    }
+    const uint32_t lo                    = hip_dsa_numeric::bf16_pair(sum[0], sum[1]);
+    const uint32_t hi                    = hip_dsa_numeric::bf16_pair(sum[2], sum[3]);
+    *(uint64_t*)(out + (size_t)bb * d + j) = (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
 template<int Capacity, bool Backward, bool OVERLAP>
 static void csc_launch_cached(hipStream_t stream, const void* kv, const void* score, const float* ape, const int* cu,
                               const int* cuc, void* out, const void* go, void* gkv, void* gs, float* gape, int nb_total,
                               int n_seq, int ratio, int d, int coff, int total_tokens) {
+    if constexpr (Capacity == 8 && !Backward && OVERLAP) {
+        if (ratio == 4 && coff == 2 && (d & 3) == 0 && d > 0) {
+            const int d4 = d >> 2;
+            hipLaunchKernelGGL(csa_compressor_fwd_r4_ov_vec4_kernel, dim3(nb_total, (d4 + 127) / 128), dim3(128), 0,
+                               stream, (const csc_bf16*)kv, (const csc_bf16*)score, ape, cu, cuc, (csc_bf16*)out,
+                               nb_total, n_seq, d, coff * d, total_tokens);
+            return;
+        }
+    }
 #define CSC_CACHED(O)                                                                                             \
     hipLaunchKernelGGL((csa_compressor_cached_kernel<Capacity, Backward, O>), dim3(nb_total, (d + 127) / 128),    \
                        dim3(128), 0, stream, (const csc_bf16*)kv, (const csc_bf16*)score, ape, cu, cuc,           \
