@@ -2138,6 +2138,420 @@ __global__ __launch_bounds__(256, 1) void h64_bk16(const bf* q, const bf* kv, co
     }
 }
 
+// Split-D BK=16 single-load KV-in-LDS forward kernel for TP=2/4/8 (H in {8, 16, 32}, D=512, K%64==0, IK%16==0).
+// - All 4 waves (256 threads) collaborate on the exact same 16 KB KV-in-LDS (0% BC, ZERO fetchv!).
+// - H=32: NW_H=2 head groups x NW_D=2 D-halves (256 dims/wave); H=16/8: NW_H=1 x NW_D=4 D-quarters (128 dims/wave).
+// - Exact 20480 B LDS (16384 B KV + 4096 B QK reduction) -> FULL 3 CTAs/CU = 12 waves/CU on gfx936/gfx938!
+template<int H_FIXED, bool SAVE_SCORES>
+__global__ __launch_bounds__(256, 1) void h_bk16_splitd(const bf* q, const bf* kv, const float* sink, const int* idx,
+                                                        const int* lens, bf* out, float* mx, float* lse, float* li,
+                                                        int T, int S, int K, int IK, float scale,
+                                                        uint16_t* scores_out = nullptr) {
+    constexpr int D       = 512;
+    constexpr int NW_H    = (H_FIXED == 32) ? 2 : 1;
+    constexpr int NW_D    = 4 / NW_H;
+    constexpr int S_PER_W = 4 / NW_D;
+    constexpr int FRAGS   = S_PER_W * 8;
+
+    const int t     = T - 1 - (int)blockIdx.x;
+    const int lane  = threadIdx.x & 63;
+    const int w     = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int wh    = w % NW_H;
+    const int wd    = w / NW_H;
+    const int s0    = wd * S_PER_W;
+    const int r     = lane & 15;
+    const int g     = lane >> 4;
+    const int h_idx = wh * 16 + r;
+    const bool h_ok = (H_FIXED >= 16) || (h_idx < H_FIXED);
+    const int valid = lens ? max(0, min(K, lens[t])) : K;
+
+    __shared__ __align__(16) bf sm[8192];
+    __shared__ __align__(16) float qk_red[1024];
+
+    const unsigned long long ka = (unsigned long long)kv;
+    const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+
+    auto swap16 = [&](auto value) {
+        int bits = __builtin_bit_cast(int, value);
+        bits     = __builtin_amdgcn_ds_swizzle(bits, 0x401F);
+        return __builtin_bit_cast(decltype(value), bits);
+    };
+
+    AF qf[FRAGS];
+    using QVec = unsigned int __attribute__((ext_vector_type(4)));
+    {
+        const unsigned long long qa = (unsigned long long)(q + (size_t)t * H_FIXED * D);
+        const QVec qdesc            = {(unsigned)qa, (unsigned)(qa >> 32) | ((D * 2) << 16) | 0x40000000u,
+                                       (unsigned)H_FIXED, 0x00020000u};
+        using B8                    = __bf16 __attribute__((ext_vector_type(8)));
+#    pragma unroll
+        for (int j = 0; j < FRAGS / 2; ++j) {
+            union {
+                B8 b;
+                QVec u;
+            } loaded;
+            loaded.b = __builtin_amdgcn_buffer_load_dwordx4(qdesc, h_idx, ((s0 * 128) + j * 32 + g * 8) * 2, false,
+                                                            false);
+            *(unsigned long long*)&qf[j * 2].x[0]     = ((unsigned long long*)&loaded.u)[0];
+            *(unsigned long long*)&qf[j * 2 + 1].x[0] = ((unsigned long long*)&loaded.u)[1];
+        }
+    }
+
+    CF acc[FRAGS];
+#    pragma unroll
+    for (int j = 0; j < FRAGS; ++j) du_fill_fragment(acc[j], 0.f);
+    float m = -INFINITY, true_m = -INFINITY, l = 0.f, mi = -INFINITY, il = 0.f;
+    unsigned selected_nan_heads = 0u;
+
+    const int flat           = lane * 8;
+    const int unsw           = flat ^ (((flat >> 6) & 7) << 3);
+    const int k_loc          = unsw >> 5;
+    const int d_loc          = w * 32 + (unsw & 31);
+    const unsigned sm_w_k    = (unsigned)(size_t)(sm + w * 512);
+    const int kb_raw         = r * 32 + g * 8;
+    const int kbase          = kb_raw ^ ((kb_raw >> 6) << 3);
+    const int vl             = lane ^ ((lane >> 3) & 7);
+    const unsigned prob_perm = (g & 1) ? 0x03020706u : 0x05040100u;
+
+    auto ld_immediate_m0 = [&](unsigned base_off, int delta_m0, int imm) {
+        asm volatile("s_add_i32 m0, %1, %4\n\ts_nop 0\n\t"
+                     "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                     ::"v"(base_off), "s"(sm_w_k), "s"(kd), "n"(imm), "n"(delta_m0)
+                     : "m0", "scc", "memory");
+    };
+
+    auto make_k_base = [&](int keys64_v, int sub) -> unsigned {
+        const int key = __shfl(keys64_v, sub * 16 + k_loc);
+        unsigned kb   = (unsigned)key < (unsigned)S ? (unsigned)key * 1024u + (unsigned)d_loc * 2u : 0x80000000u;
+        asm volatile("" : "+v"(kb));
+        return kb;
+    };
+
+    auto fetchk = [&](unsigned kb, int s) {
+        if (s == 0) ld_immediate_m0(kb, 0, 0);
+        else ld_immediate_m0(kb, s * 4096 - s * 256, s * 256);
+    };
+
+    auto load_idxs64 = [&](int gb) -> int {
+        const int pos = gb + lane;
+        return pos < valid ? idx[(size_t)t * K + pos] : -1;
+    };
+
+    auto next_sub_in_grp = [](unsigned long long v64, int start_sub) -> int {
+#    pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+            if (sb >= start_sub && ((v64 >> (sb * 16)) & 0xffffull)) return sb;
+        }
+        return -1;
+    };
+
+    int grp_base               = 0;
+    int keys64                 = -1;
+    unsigned long long valid64 = 0ull;
+    int cur_sub                = -1;
+    while (grp_base < valid) {
+        keys64  = load_idxs64(grp_base);
+        valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+        cur_sub = next_sub_in_grp(valid64, 0);
+        if (cur_sub >= 0) break;
+        grp_base += 64;
+    }
+
+    int cur_base       = (cur_sub >= 0) ? (grp_base + cur_sub * 16) : -1;
+    unsigned cur_v16   = (cur_sub >= 0) ? (unsigned)((valid64 >> (cur_sub * 16)) & 0xffffull) : 0u;
+    unsigned cur_kbase = 0x80000000u;
+    if (cur_base >= 0) {
+        cur_kbase = make_k_base(keys64, cur_sub);
+        fetchk(cur_kbase, 0);
+        fetchk(cur_kbase, 1);
+        fetchk(cur_kbase, 2);
+        fetchk(cur_kbase, 3);
+    }
+
+#    pragma unroll 1
+    while (cur_base >= 0) {
+        int nxt_sub                 = next_sub_in_grp(valid64, cur_sub + 1);
+        const bool prefetch_nxt_grp = (nxt_sub < 0) && (grp_base + 64 < valid);
+
+        waitn(0);
+        if (prefetch_nxt_grp) {
+            grp_base += 64;
+            keys64 = load_idxs64(grp_base);
+        }
+        CF sc;
+        du_fill_fragment(sc, 0.f);
+#    pragma unroll
+        for (int ls = 0; ls < S_PER_W; ++ls) {
+            const int s     = s0 + ls;
+            using U4        = unsigned int __attribute__((ext_vector_type(4)));
+            const bf* s_ptr = sm + s * 2048 + kbase;
+            U4 v_cur        = *(const U4*)(s_ptr);
+            U4 v_nxt;
+#    pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p + 1 < 4) v_nxt = *(const U4*)(s_ptr + (p + 1) * 512);
+                BC b0, b1;
+                *(unsigned long long*)&b0.x[0] = ((const unsigned long long*)&v_cur)[0];
+                *(unsigned long long*)&b1.x[0] = ((const unsigned long long*)&v_cur)[1];
+                du_mma_sync(sc, qf[ls * 8 + p * 2], b0, sc);
+                du_mma_sync(sc, qf[ls * 8 + p * 2 + 1], b1, sc);
+                v_cur = v_nxt;
+            }
+        }
+        using F4 = float __attribute__((ext_vector_type(4)));
+        *(F4*)(qk_red + w * 256 + lane * 4) = (F4){sc.x[0], sc.x[1], sc.x[2], sc.x[3]};
+        bar();
+        {
+            F4 tot = *(const F4*)(qk_red + wh * 256 + lane * 4);
+#    pragma unroll
+            for (int k = 1; k < NW_D; ++k) {
+                const F4 peer = *(const F4*)(qk_red + (wh + k * NW_H) * 256 + lane * 4);
+                tot[0] += peer[0];
+                tot[1] += peer[1];
+                tot[2] += peer[2];
+                tot[3] += peer[3];
+            }
+            sc.x[0] = tot[0];
+            sc.x[1] = tot[1];
+            sc.x[2] = tot[2];
+            sc.x[3] = tot[3];
+        }
+
+        float tmax          = -INFINITY;
+        bool tile_score_nan = false;
+        if (cur_v16 == 0xffffu) {
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                sc.x[z] = sc.x[z] * scale;
+                tile_score_nan |= isnan(sc.x[z]);
+                tmax = fmaxf(tmax, sc.x[z]);
+            }
+        } else {
+            int gs = g;
+            asm volatile("" : "+v"(gs));
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool slot_valid = (cur_v16 >> (gs + 4 * z)) & 1u;
+                sc.x[z]               = slot_valid ? sc.x[z] * scale : -INFINITY;
+                tile_score_nan |= isnan(sc.x[z]);
+                tmax = fmaxf(tmax, sc.x[z]);
+            }
+        }
+        if constexpr (SAVE_SCORES) {
+            if (wd == 0) {
+                using SStore2 = unsigned int __attribute__((ext_vector_type(2)));
+                using H2      = __fp16 __attribute__((ext_vector_type(2)));
+                using F2      = float __attribute__((ext_vector_type(2)));
+                auto pk_f16   = [](float a, float b) -> unsigned int {
+                    const H2 hv = __builtin_convertvector((F2){a, b}, H2);
+                    return __builtin_bit_cast(unsigned int, hv);
+                };
+                const size_t tile_off =
+                    ((size_t)t * (size_t)(K >> 4) + (size_t)(cur_base >> 4)) * (size_t)(NW_H * 64u) +
+                    (size_t)(wh * 64u);
+                SStore2* s_dst   = reinterpret_cast<SStore2*>(scores_out) + tile_off;
+                const SStore2 s0 = {pk_f16(sc.x[0], sc.x[1]), pk_f16(sc.x[2], sc.x[3])};
+                __builtin_nontemporal_store(s0, s_dst + lane);
+            }
+        }
+        {
+            const auto votes   = __ballot(tile_score_nan);
+            unsigned nan_heads = static_cast<unsigned>(votes) | static_cast<unsigned>(votes >> 32);
+            nan_heads          = (nan_heads | (nan_heads >> 16)) & 0xffffu;
+            selected_nan_heads |= nan_heads;
+            if (cur_base < IK) selected_nan_heads |= nan_heads << 16;
+        }
+
+        tmax   = fmaxf(tmax, swap16(tmax));
+        tmax   = fmaxf(tmax, __shfl_xor(tmax, 32));
+        true_m = fmaxf(true_m, tmax);
+        const bool need_rescale = __any((tmax > m + 8.0f) || !isfinite(m) || !isfinite(tmax));
+        float nm                = m;
+        float corr              = 1.f;
+        if (need_rescale) {
+            nm   = fmaxf(m, tmax);
+            corr = l > 0.f ? hip_dsa_numeric::softmax_exp(m - nm) : 0.f;
+        }
+        const bool p_fin = __all(!tile_score_nan && isfinite(nm));
+        float sum        = 0.f;
+        AF pa;
+        {
+            unsigned packed_prob[2];
+            const float x0 = sc.x[0] - nm;
+            const float x1 = sc.x[1] - nm;
+            const float x2 = sc.x[2] - nm;
+            const float x3 = sc.x[3] - nm;
+            if (cur_v16 == 0xffffu && p_fin &&
+                __all((fabsf(x0) <= 80.f) & (fabsf(x1) <= 80.f) & (fabsf(x2) <= 80.f) & (fabsf(x3) <= 80.f))) {
+                const float kLog2E = __uint_as_float(0x3fb8aa3bu);
+                const float e0     = __builtin_amdgcn_exp2f(x0 * kLog2E);
+                const float e1     = __builtin_amdgcn_exp2f(x1 * kLog2E);
+                const float e2     = __builtin_amdgcn_exp2f(x2 * kLog2E);
+                const float e3     = __builtin_amdgcn_exp2f(x3 * kLog2E);
+                sum                = (e0 + e1) + (e2 + e3);
+                packed_prob[0]     = bf16_pair_finite(e0, e1);
+                packed_prob[1]     = bf16_pair_finite(e2, e3);
+            } else {
+#    pragma unroll
+                for (int z = 0; z < 4; z += 2) {
+                    const mla_f2 shifted = {sc.x[z] - nm, sc.x[z + 1] - nm};
+                    const mla_f2 ex      = mla_bounded_exp_pair<true>(shifted);
+                    const float e0       = sc.x[z] == -INFINITY ? 0.f : ex[0];
+                    const float e1       = sc.x[z + 1] == -INFINITY ? 0.f : ex[1];
+                    sum += e0;
+                    sum += e1;
+                    packed_prob[z / 2] = p_fin ? bf16_pair_finite(e0, e1)
+                                               : (unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16));
+                }
+            }
+            const unsigned a     = packed_prob[0];
+            const unsigned b     = packed_prob[1];
+            const unsigned ap    = swap16(a);
+            const unsigned bp    = swap16(b);
+            unsigned lo          = __builtin_amdgcn_perm(ap, a, prob_perm);
+            unsigned hi          = __builtin_amdgcn_perm(bp, b, prob_perm);
+            const unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
+            if (g & 2) lo = other;
+            else hi = other;
+            ((unsigned*)&pa.x[0])[0] = lo;
+            ((unsigned*)&pa.x[0])[1] = hi;
+        }
+        sum += swap16(sum);
+        sum += __shfl_xor(sum, 32);
+        if (need_rescale) {
+            l = l * corr + sum;
+            m = nm;
+            if (!__all(corr == 1.f)) {
+#    pragma unroll
+                for (int j = 0; j < FRAGS; ++j) {
+#    pragma unroll
+                    for (int z = 0; z < 4; z += 2) {
+                        const float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+                        const float2 c = {corr, corr};
+                        float2 res;
+                        asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(res) : "v"(x), "v"(c));
+                        acc[j].x[z]     = res.x;
+                        acc[j].x[z + 1] = res.y;
+                    }
+                }
+            }
+        } else {
+            l += sum;
+        }
+        if (cur_base < IK) {
+            mi = m;
+            il = l;
+        }
+
+        if (prefetch_nxt_grp) {
+            valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+            nxt_sub = next_sub_in_grp(valid64, 0);
+            while (nxt_sub < 0 && grp_base + 64 < valid) {
+                grp_base += 64;
+                keys64  = load_idxs64(grp_base);
+                valid64 = (unsigned long long)__ballot(keys64 >= 0 && keys64 < S);
+                nxt_sub = next_sub_in_grp(valid64, 0);
+            }
+        }
+        const int nxt_base     = (nxt_sub >= 0) ? (grp_base + nxt_sub * 16) : -1;
+        const unsigned nxt_v16 = (nxt_sub >= 0) ? (unsigned)((valid64 >> (nxt_sub * 16)) & 0xffffull) : 0u;
+        if (nxt_base >= 0) cur_kbase = make_k_base(keys64, nxt_sub);
+
+        auto vp_tile = (__attribute__((address_space(3))) __fp16*)(sm + vl * 8);
+#    pragma unroll
+        for (int ls = 0; ls < S_PER_W; ++ls) {
+            const int s = s0 + ls;
+            auto mma_p  = [&](int p, auto v) {
+                BR b0, b1;
+                *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
+                *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
+                du_mma_sync(acc[ls * 8 + p * 2], pa, b0, acc[ls * 8 + p * 2]);
+                du_mma_sync(acc[ls * 8 + p * 2 + 1], pa, b1, acc[ls * 8 + p * 2 + 1]);
+            };
+            auto vp_s = vp_tile + s * 2048;
+            auto v0   = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 0);
+            auto v1   = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 1024);
+            mma_p(0, v0);
+            auto v2 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 2048);
+            mma_p(1, v1);
+            auto v3 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 3072);
+            mma_p(2, v2);
+            mma_p(3, v3);
+        }
+        if (nxt_base >= 0) {
+            if constexpr (SAVE_SCORES) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            bar();
+            fetchk(cur_kbase, 0);
+            fetchk(cur_kbase, 1);
+            fetchk(cur_kbase, 2);
+            fetchk(cur_kbase, 3);
+        }
+
+        cur_base = nxt_base;
+        cur_sub  = nxt_sub;
+        cur_v16  = nxt_v16;
+    }
+    if constexpr (SAVE_SCORES) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+    {
+        const float sk = (sink && h_ok) ? sink[h_idx] : -INFINITY;
+        float factor   = 0.f;
+        if (isnan(sk) || isnan(l) || sk == INFINITY)
+            factor = K == 0 ? 0.f : NAN;
+        else if (!(isinf(sk) && sk > 0) && l > 0.f) {
+            const float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
+            factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
+        }
+        float out_chk = 0.f;
+#    pragma unroll
+        for (int j = 0; j < FRAGS; ++j)
+            out_chk += (acc[j].x[0] + acc[j].x[1]) + (acc[j].x[2] + acc[j].x[3]);
+        const bool out_fin = __all(isfinite(out_chk) && isfinite(factor));
+#    pragma unroll
+        for (int j = 0; j < FRAGS / 2; ++j) {
+            unsigned v[4], x[4], y[4];
+#    pragma unroll
+            for (int z = 0; z < 4; ++z)
+                v[z] = out_fin ? bf16_pair_finite(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor)
+                               : hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const unsigned peer = __shfl_xor(v[z ^ 1], 16);
+                x[z]                = ((g ^ z) & 1) ? peer : v[z];
+            }
+#    pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const unsigned peer = __shfl_xor(x[z ^ 2], 32);
+                y[z]                = ((g ^ z) & 2) ? peer : x[z];
+            }
+            if (h_ok) {
+                using Store = unsigned __attribute__((ext_vector_type(4)));
+                __builtin_nontemporal_store((Store){y[0], y[1], y[2], y[3]},
+                                            (Store*)(out + ((size_t)t * H_FIXED + h_idx) * 512 + s0 * 128 + j * 32 +
+                                                     g * 8));
+            }
+        }
+        if (wd == 0 && g == 0 && h_ok) {
+            const size_t pos     = (size_t)t * H_FIXED + h_idx;
+            const bool score_nan = (selected_nan_heads >> r) & 1u;
+            if (mx) mx[pos] = score_nan ? NAN : true_m;
+            if (score_nan) lse[pos] = NAN;
+            else if (m == INFINITY) lse[pos] = INFINITY;
+            else lse[pos] = isnan(l) ? NAN : (l > 0.f ? m + logf(l) : -INFINITY);
+            if (li) {
+                float prefix = il > 0.f ? mi + logf(il) : -INFINITY;
+                if ((selected_nan_heads >> (16 + r)) & 1u) prefix = NAN;
+                else if (mi == INFINITY) prefix = INFINITY;
+                const float hi = fmaxf(prefix, sk);
+                if (isnan(prefix) || isnan(sk) || (prefix == INFINITY && sk == INFINITY)) li[pos] = NAN;
+                else if (isinf(hi)) li[pos] = hi;
+                else li[pos] = hi + logf(hip_dsa_numeric::softmax_exp(prefix - hi) +
+                                         hip_dsa_numeric::softmax_exp(sk - hi));
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(256, 1) static void h64_tail160(const bf* q, const bf* kv, const float* sink,
                                                              const int* idx, const int* lens, bf* out, float* mx,
                                                              float* lse, float* li, int T, int H, int S, int K, int IK,
@@ -3747,6 +4161,9 @@ __global__ void h64(const bf*, const bf*, const float*, const int*, const int*, 
 template<bool SAVE_SCORES>
 __global__ void h64_bk16(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*, float*, int,
                          int, int, int, int, float, uint16_t* = nullptr) {}
+template<int H_FIXED, bool SAVE_SCORES>
+__global__ void h_bk16_splitd(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*, float*,
+                              int, int, int, int, float, uint16_t* = nullptr) {}
 __global__ static void h64_tail160(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*,
                                    float*, int, int, int, int, int, float) {}
 __global__ static void h64_tail256(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*,
@@ -4467,6 +4884,25 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                 MLA64_RUN(512, true);
             }
         } else {
+            const bool csa2_splitd = (H == 8 || H == 16 || H == 32) && topk == 640 && (!lse_indexer || indexer_topk == 512);
+            if (csa2_splitd && ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"})) {
+                if (H == 32) {
+                    hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<32, false>), dim3(T, 1), 256, 0, stream,
+                                       (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
+                                       topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, T_kv,
+                                       topk, indexer_topk, softmax_scale);
+                } else if (H == 16) {
+                    hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<16, false>), dim3(T, 1), 256, 0, stream,
+                                       (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
+                                       topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, T_kv,
+                                       topk, indexer_topk, softmax_scale);
+                } else {
+                    hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<8, false>), dim3(T, 1), 256, 0, stream,
+                                       (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
+                                       topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, T_kv,
+                                       topk, indexer_topk, softmax_scale);
+                }
+            } else {
             const bool csa2 = H == 64 && topk == 640 && (!lse_indexer || indexer_topk == 512);
             int device = 0;
             hipDeviceProp_t_v2 props{};
@@ -4489,6 +4925,7 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                 } else launch_csa2(std::false_type{});
             } else {
                 MLA64_RUN(512, false);
+            }
             }
         }
     } else {
@@ -4543,6 +4980,30 @@ bool launchBf16SparseAttnMlaPrefix(FTrainStream stream, const void* q, const voi
             stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
     }
     if (H <= 32) {
+        if (D == 512 && K == 640 && (!prefix_lse || prefix == 512) && (H == 8 || H == 16 || H == 32) &&
+            ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"})) {
+            auto hip_stream = static_cast<hipStream_t>(stream);
+            if (H == 32) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<32, false>), dim3(T, 1), 256, 0, hip_stream,
+                                   static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                                   sink, indices, lengths, static_cast<hip_dsa_mla64::bf*>(out), maximum, lse,
+                                   prefix_lse, T, S, K, prefix, scale);
+            } else if (H == 16) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<16, false>), dim3(T, 1), 256, 0, hip_stream,
+                                   static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                                   sink, indices, lengths, static_cast<hip_dsa_mla64::bf*>(out), maximum, lse,
+                                   prefix_lse, T, S, K, prefix, scale);
+            } else {
+                hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<8, false>), dim3(T, 1), 256, 0, hip_stream,
+                                   static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                                   sink, indices, lengths, static_cast<hip_dsa_mla64::bf*>(out), maximum, lse,
+                                   prefix_lse, T, S, K, prefix, scale);
+            }
+            if (hipGetLastError() != hipSuccess) {
+                throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "h_bk16_splitd launch failed");
+            }
+            return true;
+        }
         if (D == 512)
             return launch_sparse_attn_mla64<Bf16SparseAttnFwdMlaPartial2, 32, 0>(
                 stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
@@ -4617,27 +5078,47 @@ extern "C" {
 
 FTRAIN_API FTrainStatus ftrainSparseAttnFwdIndexerCsa2SaveScores(
     const void* q, const void* kv, const float* attn_sink, const int* topk_idxs, void* out, float* max_logits,
-    float* lse, float* lse_indexer, void* scores_fp16, int T, int T_kv, float softmax_scale, FTrainStream stream) {
+    float* lse, float* lse_indexer, void* scores_fp16, int T, int H, int T_kv, float softmax_scale,
+    FTrainStream stream) {
     if (!q || !kv || !attn_sink || !topk_idxs || !out || !max_logits || !lse || !lse_indexer || !scores_fp16 ||
-        T <= 0 || T_kv <= 0) {
+        T <= 0 || T_kv <= 0 || !(H == 64 || H == 32 || H == 16 || H == 8)) {
         return FTRAIN_STATUS_INVALID_ARGUMENT;
     }
-    int device = 0;
-    hipDeviceProp_t_v2 props{};
-    const bool gfx938 = hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties_v2(&props, device) == hipSuccess &&
-                        std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
-    if (!gfx938) {
-        hipLaunchKernelGGL((hip_dsa_mla64::h64_bk16<true>), dim3(T, 1), 256, 0, static_cast<hipStream_t>(stream),
+    auto hip_stream = static_cast<hipStream_t>(stream);
+    if (H == 64) {
+        int device = 0;
+        hipDeviceProp_t_v2 props{};
+        const bool gfx938 = hipGetDevice(&device) == hipSuccess &&
+                            hipGetDeviceProperties_v2(&props, device) == hipSuccess &&
+                            std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
+        if (!gfx938) {
+            hipLaunchKernelGGL((hip_dsa_mla64::h64_bk16<true>), dim3(T, 1), 256, 0, hip_stream,
+                               static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                               attn_sink, topk_idxs, nullptr, static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse,
+                               lse_indexer, T, 64, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
+        } else {
+            hipLaunchKernelGGL(
+                (hip_dsa_mla64::h64<512, true, false, 256, true, false, true, false, true, false, false, true, true>),
+                dim3(T, 1), 256, 0, hip_stream, static_cast<const hip_dsa_mla64::bf*>(q),
+                static_cast<const hip_dsa_mla64::bf*>(kv), attn_sink, topk_idxs, nullptr,
+                static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse, lse_indexer, T, 64, T_kv, 640, 512,
+                softmax_scale, static_cast<uint16_t*>(scores_fp16));
+        }
+    } else if (H == 32) {
+        hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<32, true>), dim3(T, 1), 256, 0, hip_stream,
                            static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
                            attn_sink, topk_idxs, nullptr, static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse,
-                           lse_indexer, T, 64, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
+                           lse_indexer, T, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
+    } else if (H == 16) {
+        hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<16, true>), dim3(T, 1), 256, 0, hip_stream,
+                           static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                           attn_sink, topk_idxs, nullptr, static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse,
+                           lse_indexer, T, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
     } else {
-        hipLaunchKernelGGL(
-            (hip_dsa_mla64::h64<512, true, false, 256, true, false, true, false, true, false, false, true, true>),
-            dim3(T, 1), 256, 0, static_cast<hipStream_t>(stream), static_cast<const hip_dsa_mla64::bf*>(q),
-            static_cast<const hip_dsa_mla64::bf*>(kv), attn_sink, topk_idxs, nullptr,
-            static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse, lse_indexer, T, 64, T_kv, 640, 512, softmax_scale,
-            static_cast<uint16_t*>(scores_fp16));
+        hipLaunchKernelGGL((hip_dsa_mla64::h_bk16_splitd<8, true>), dim3(T, 1), 256, 0, hip_stream,
+                           static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv),
+                           attn_sink, topk_idxs, nullptr, static_cast<hip_dsa_mla64::bf*>(out), max_logits, lse,
+                           lse_indexer, T, T_kv, 640, 512, softmax_scale, static_cast<uint16_t*>(scores_fp16));
     }
     if (hipGetLastError() != hipSuccess) return FTRAIN_STATUS_INTERNAL_ERROR;
     return FTRAIN_STATUS_SUCCESS;

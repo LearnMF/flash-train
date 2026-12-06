@@ -177,14 +177,17 @@ Result Bf16SparseAttnFwdBase<Implementation>::isApplicable(const SparseAttnFwdPr
     if (!(Implementation::kFused ||
           ((problem.getKvTokens() > 0 && problem.getKvTokens() * problem.getHeadDim() * 2 <= 2147483647ULL &&
             problem.getTokens() <= 2147483647ULL) &&
-           ((Implementation::kMla64 && ((problem.getHeads() == 64 || problem.getHeads() == 128) &&
-                                        ((problem.getHeadDim() == 512 &&
-                                          (problem.getSelectionWidth() == 128 || problem.getSelectionWidth() == 256 ||
-                                           problem.getSelectionWidth() == 512 || problem.getSelectionWidth() == 640 ||
-                                           problem.getSelectionWidth() == 1024 || problem.getSelectionWidth() == 1152 ||
-                                           problem.getSelectionWidth() == 2048)) ||
-                                         (problem.getHeadDim() == 576 && (problem.getSelectionWidth() == 2048 ||
-                                                                         problem.getSelectionWidth() == 2051))))) ||
+           ((Implementation::kMla64 && ((((problem.getHeads() == 64 || problem.getHeads() == 128) &&
+                                         ((problem.getHeadDim() == 512 &&
+                                           (problem.getSelectionWidth() == 128 || problem.getSelectionWidth() == 256 ||
+                                            problem.getSelectionWidth() == 512 || problem.getSelectionWidth() == 640 ||
+                                            problem.getSelectionWidth() == 1024 || problem.getSelectionWidth() == 1152 ||
+                                            problem.getSelectionWidth() == 2048)) ||
+                                          (problem.getHeadDim() == 576 && (problem.getSelectionWidth() == 2048 ||
+                                                                          problem.getSelectionWidth() == 2051))))) ||
+                                        ((problem.getHeads() == 8 || problem.getHeads() == 16 || problem.getHeads() == 32) &&
+                                         problem.getHeadDim() == 512 && problem.getSelectionWidth() == 640 &&
+                                         sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})))) ||
             (Implementation::kMlaMasked &&
              ((problem.getHeads() == 64 || problem.getHeads() == 128) && problem.getHeadDim() == 512 &&
               (problem.getSelectionWidth() == 1024 || problem.getSelectionWidth() == 1152 ||
@@ -217,7 +220,8 @@ Result Bf16SparseAttnFwdBase<Implementation>::isApplicable(const SparseAttnFwdPr
 
     // The MLA64 CSA2 forward uses 64-bit offsets for query and output
     // rows. The descriptor limit for KV is checked in the shape test above.
-    const bool wide_csa2 = Implementation::kMla64 && problem.getHeads() == 64 &&
+    const bool wide_csa2 = Implementation::kMla64 &&
+        (problem.getHeads() == 64 || problem.getHeads() == 32 || problem.getHeads() == 16 || problem.getHeads() == 8) &&
         problem.getHeadDim() == 512 && problem.getSelectionWidth() == 640 &&
         problem.getTokens() <= 2147483647ULL - 255;
     if (!wide_csa2 && !hasInt32Indexing(problem)) {

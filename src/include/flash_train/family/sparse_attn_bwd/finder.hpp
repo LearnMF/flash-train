@@ -56,7 +56,13 @@ struct SparseAttnBwdRegistrationOrderFinder final {
             const bool cached = (split && (H == 64 || H == 128)) ||
                                 (D == 576 && problem.getValueDim() == 512 && K >= 128 &&
                                  (H == 8 || H == 16 || H == 32 || H == 64 || H == 128));
-            if (!cached && problem.getValueDim() == D) {
+            const bool csa2_fast = D == 512 && problem.getValueDim() == 512 &&
+                                   (H == 64 || H == 32 || H == 16 || H == 8) && K == 640 && T >= 256 && S > T &&
+                                   problem.getTopkLengthAddress() == nullptr &&
+                                   sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
+            if (csa2_fast) {
+                schedule = "Csa2Fast";
+            } else if (!cached && problem.getValueDim() == D) {
                 schedule = split ? "PackedSplit" : "Packed";
             } else if (D == 576 && problem.getValueDim() == 512) {
                 if ((T == 4096 || T == 4097) && S == 4096 && (K == 2048 || K == 2051) && H == 64) {
@@ -73,10 +79,6 @@ struct SparseAttnBwdRegistrationOrderFinder final {
                 } else {
                     schedule = S % 8 == 0 ? "CachedLocalAligned" : "CachedLocal";
                 }
-            } else if (D == 512 && problem.getValueDim() == 512 && H == 64 && K == 640 && T >= 256 && S > T &&
-                       (S - T) <= 2048 && problem.getTopkLengthAddress() == nullptr &&
-                       sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
-                schedule = "Csa2Fast";
             } else if (D == 512 && H == 128 && K < 1024) {
                 schedule = "CachedNoPrefetch";
             }

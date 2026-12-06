@@ -671,6 +671,9 @@ TEST_F(Bf16SparseAttnBwdOrdinaryModeTest, HiddenSchedulesAreNamedAndFilteredBefo
         {4096, 64,  512, 512, 5120, 1152, true,  true,  false, "CachedCompact"         },
         {4096, 64,  512, 512, 5120, 1152, false, true,  false, "CachedGrouped"         },
         {4096, 64,  512, 512, 5120, 640,  false, true,  false, is_gfx93x ? "Csa2Fast" : "Cached"},
+        {4096, 32,  512, 512, 5120, 640,  false, true,  false, is_gfx93x ? "Csa2Fast" : "PackedSplit"},
+        {4096, 16,  512, 512, 5120, 640,  false, true,  false, is_gfx93x ? "Csa2Fast" : "PackedSplit"},
+        {4096, 8,   512, 512, 5120, 640,  false, true,  false, is_gfx93x ? "Csa2Fast" : "PackedSplit"},
         {4095, 64,  512, 512, 5120, 1152, true,  true,  false, "CachedLocalAligned"    },
         {4097, 64,  512, 512, 5121, 1152, true,  true,  false, "CachedLocal"           },
         {2047, 64,  512, 512, 5120, 1152, true,  true,  false, "Cached"                },
@@ -729,8 +732,8 @@ TEST_F(Bf16SparseAttnBwdOrdinaryModeTest, HiddenSchedulesAreNamedAndFilteredBefo
                 if (name == "Bf16SparseAttnBwdCsa2Fast") {
                     EXPECT_EQ(record->isApplicable(problem, Constraints{0}).isSuccess(),
                               is_gfx93x && test.cached && !test.lengths && test.d == 512 && test.v == 512 &&
-                              test.h == 64 && test.k == 640 && test.t >= 256 && test.sk > test.t &&
-                              (test.sk - test.t) <= 2048);
+                              (test.h == 64 || test.h == 32 || test.h == 16 || test.h == 8) && test.k == 640 &&
+                              test.t >= 256 && test.sk > test.t);
                 }
                 if (name == "Bf16SparseAttnBwdCachedCompact") {
                     EXPECT_EQ(record->isApplicable(problem,Constraints{0}).isSuccess(),

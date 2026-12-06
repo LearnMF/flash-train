@@ -60,6 +60,10 @@ struct SparseAttnFwdRegistrationOrderFinder final {
                   sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"}))) {
                 return std::string("");
             }
+            if ((heads == 8 || heads == 16 || heads == 32) && width == 512 && keys == 640 &&
+                sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
+                return std::string("Mla64");
+            }
             if ((problem.getHeads() == 64 || problem.getHeads() == 128) && problem.getHeadDim() == 512 &&
                 (problem.getSelectionWidth() == 128 || problem.getSelectionWidth() == 160)) {
                 return std::string("ShortTwoPass");

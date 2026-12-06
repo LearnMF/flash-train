@@ -58,10 +58,10 @@ void launchBf16SparseAttnBwdOrdered(
     const int*, const int*, void*, void*, float*, void*, int, int, int, int, int, int, float,
     const Bf16SparseAttnBwdOrderedWorkspace&);
 
-std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int kv_tokens) noexcept;
+std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int heads, int kv_tokens) noexcept;
 bool launchBf16SparseAttnBwdCsa2Fast(FTrainStream stream, const void* q, const void* kv, const void* out,
                                      const void* dout, const float* lse, const float* attn_sink, const int* topk_idxs,
-                                     void* dq, void* dkv, float* dsink, void* workspace, int T, int T_kv,
+                                     void* dq, void* dkv, float* dsink, void* workspace, int T, int H, int T_kv,
                                      float softmax_scale);
 
 bool bf16SparseAttnBwdLaunchFits(int width, int columns, int heads, bool fused);

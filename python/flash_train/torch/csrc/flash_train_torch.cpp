@@ -2295,12 +2295,13 @@ std::vector<at::Tensor> sparseAttnBwdWithTarget(const at::Tensor& q, const at::T
     const bool is_gfx936  = std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
     const bool is_gfx938  = std::strncmp(arch, "gfx938", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
 
+    const bool h_fast_ok = (H == 64 || H == 32 || H == 16 || H == 8);
     const bool csa2_fast_ok = !is_det && (is_gfx936 || is_gfx938) && !topk_length.has_value() &&
                               q.scalar_type() == at::kBFloat16 && kv.scalar_type() == at::kBFloat16 &&
                               out.scalar_type() == at::kBFloat16 && dout.scalar_type() == at::kBFloat16 &&
                               lse.scalar_type() == at::kFloat && attn_sink.scalar_type() == at::kFloat &&
                               index_lse.scalar_type() == at::kFloat && topk_indices.scalar_type() == at::kInt &&
-                              T >= 64 && H == 64 && D == 512 && K == 640 && indexer_topk == 512 && S > T && kv_d512 &&
+                              T >= 64 && h_fast_ok && D == 512 && K == 640 && indexer_topk == 512 && S > T && kv_d512 &&
                               index_lse.size(0) == T && index_lse.size(1) == H;
 
     if (csa2_fast_ok) {
@@ -2309,27 +2310,29 @@ std::vector<at::Tensor> sparseAttnBwdWithTarget(const at::Tensor& q, const at::T
         at::Tensor dsink  = torch::empty_like(attn_sink);
         at::Tensor target = torch::empty({T, indexer_topk}, lse.options());
         std::uint64_t ws_bytes = 0;
-        const FTrainStatus qst =
-            ftrainSparseAttnBwdCsa2FastQueryWorkspace(static_cast<int>(T), static_cast<int>(S), &ws_bytes);
+        const FTrainStatus qst = ftrainSparseAttnBwdCsa2FastQueryWorkspace(static_cast<int>(T), static_cast<int>(H),
+                                                                           static_cast<int>(S), &ws_bytes);
         TORCH_CHECK(qst == FTRAIN_STATUS_SUCCESS, "sparse_attn_bwd_with_target workspace query failed");
         const at::Tensor workspace =
             torch::empty({static_cast<std::int64_t>(ws_bytes)}, dq.options().dtype(at::kByte));
+        const std::int64_t sc_h     = (H == 8) ? 16 : H;
         const bool use_saved_scores = attn_scores.has_value() && attn_scores->defined() &&
                                       attn_scores->scalar_type() == at::kHalf && attn_scores->is_contiguous() &&
-                                      attn_scores->numel() == T * K * H;
+                                      attn_scores->numel() == T * K * sc_h;
         const FTrainStatus st =
             use_saved_scores
                 ? ftrainSparseAttnBwdCsa2FastFromScoresWithTarget(
                       q.data_ptr(), kv.data_ptr(), out.data_ptr(), dout.data_ptr(), lse.data_ptr<float>(),
                       attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), index_lse.data_ptr<float>(),
                       attn_scores->data_ptr(), dq.data_ptr(), dkv.data_ptr(), dsink.data_ptr<float>(),
-                      target.data_ptr<float>(), workspace.data_ptr(), static_cast<int>(T), static_cast<int>(S),
-                      static_cast<float>(softmax_scale), static_cast<FTrainStream>(currentHipStream()))
+                      target.data_ptr<float>(), workspace.data_ptr(), static_cast<int>(T), static_cast<int>(H),
+                      static_cast<int>(S), static_cast<float>(softmax_scale),
+                      static_cast<FTrainStream>(currentHipStream()))
                 : ftrainSparseAttnBwdCsa2FastWithTarget(
                       q.data_ptr(), kv.data_ptr(), out.data_ptr(), dout.data_ptr(), lse.data_ptr<float>(),
                       attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), index_lse.data_ptr<float>(),
                       dq.data_ptr(), dkv.data_ptr(), dsink.data_ptr<float>(), target.data_ptr<float>(),
-                      workspace.data_ptr(), static_cast<int>(T), static_cast<int>(S),
+                      workspace.data_ptr(), static_cast<int>(T), static_cast<int>(H), static_cast<int>(S),
                       static_cast<float>(softmax_scale), static_cast<FTrainStream>(currentHipStream()));
         TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "sparse_attn_bwd_with_target fast path failed with status ",
                     static_cast<unsigned int>(st));
@@ -2407,8 +2410,8 @@ std::vector<at::Tensor> indexerFwdTopkIndices(const at::Tensor& q, const at::Ten
                           (arch[6] == '\0' || arch[6] == ':');
 
     const bool fast_ok = !is_det && arch_ok && q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
-                         w.scalar_type() == at::kBFloat16 && H == 64 && D == 128 && top_k == 512 && S <= 1024 &&
-                         T > 0 && S > 0;
+                         w.scalar_type() == at::kBFloat16 && H == 64 && D == 128 && top_k == 512 &&
+                         S > 0 && S * 256 <= INT32_MAX && T > 0;
     if (fast_ok) {
         auto iopt              = q.options().dtype(at::kInt);
         auto fopt              = q.options().dtype(at::kFloat);
@@ -2651,11 +2654,13 @@ std::vector<at::Tensor> sparseAttnFwdIndexerWithScores(const at::Tensor& q, cons
     const bool is_gfx936 = std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
     const bool is_gfx938 = std::strncmp(arch, "gfx938", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
 
+    // For H=32/16/8, split-D backward is KV-bandwidth-bound so recomputing Q@K^T in-place from LDS is faster
+    // and uses zero scores_fp16 VRAM; only save FP16 scores for H=64 (up to S=32K).
     const bool save_scores_ok = !is_det && (is_gfx936 || is_gfx938) && !topk_length.has_value() &&
                                 q.scalar_type() == at::kBFloat16 && kv.scalar_type() == at::kBFloat16 &&
                                 attn_sink.scalar_type() == at::kFloat && topk_indices.scalar_type() == at::kInt &&
                                 T >= 64 && H == 64 && D == 512 && K == 640 && indexer_topk == 512 && S > 0 &&
-                                S * 1024 <= INT32_MAX && kv_d512;
+                                S * 1024 <= INT32_MAX && kv_d512 && (T <= 32768);
     if (save_scores_ok) {
         at::Tensor out         = torch::empty({T, H, 512}, q.options());
         at::Tensor max_logits  = torch::empty({T, H}, q.options().dtype(at::kFloat));
@@ -2665,7 +2670,7 @@ std::vector<at::Tensor> sparseAttnFwdIndexerWithScores(const at::Tensor& q, cons
         const FTrainStatus st  = ftrainSparseAttnFwdIndexerCsa2SaveScores(
             q.data_ptr(), kv.data_ptr(), attn_sink.data_ptr<float>(), topk_indices.data_ptr<int>(), out.data_ptr(),
             max_logits.data_ptr<float>(), lse.data_ptr<float>(), lse_indexer.data_ptr<float>(), scores_fp16.data_ptr(),
-            static_cast<int>(T), static_cast<int>(S), static_cast<float>(softmax_scale),
+            static_cast<int>(T), static_cast<int>(H), static_cast<int>(S), static_cast<float>(softmax_scale),
             static_cast<FTrainStream>(currentHipStream()));
         TORCH_CHECK(st == FTRAIN_STATUS_SUCCESS, "sparse_attn_fwd_indexer_with_scores failed with status ",
                     static_cast<unsigned int>(st));

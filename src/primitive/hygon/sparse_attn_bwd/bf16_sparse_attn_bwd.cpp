@@ -408,7 +408,7 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
                     isDsaSupportedDevice(constraints.getDeviceId());
     } else if constexpr (Implementation::kCsa2Fast) {
         supported = !problem.usesOrderedBackward() && problem.usesCachedBackward() && D == 512 && V == 512 &&
-                    H == 64 && K == 640 && T >= 256 && S > T && (S - T) <= 2048 &&
+                    (H == 64 || H == 32 || H == 16 || H == 8) && K == 640 && T >= 256 && S > T &&
                     S * D * sizeof(std::uint16_t) <= 0x80000000ULL &&
                     problem.getTopkLengthAddress() == nullptr &&
                     sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
@@ -450,9 +450,8 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
         T > 2147483647ULL / (64 * 512) && csa2_ordered_query_fits(T, K) && csa2_hash_shape(T, S) &&
         getBf16SparseAttnBwdOrderedWorkspace(T, H, D, V, S, K, false,
                                             problem.getTopkLengthAddress() != nullptr).bitmap_rows_per_group > 0;
-    // The long schedule passes bounded local query dimensions to device
-    // kernels and advances each global operand by a 64-bit chunk offset.
-    if (!wide_csa2 && !Implementation::kLongOrdered && !hasInt32Indexing(problem)) {
+    // The long schedule and Csa2Fast use 64-bit row offsets and chunked workspace.
+    if (!wide_csa2 && !Implementation::kLongOrdered && !Implementation::kCsa2Fast && !hasInt32Indexing(problem)) {
         return Result(FTRAIN_STATUS_UNSUPPORTED, "kernel requires signed 32-bit indexing");
     }
 
@@ -562,7 +561,7 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
         workspace_bytes_ = ordered_workspace_.bytes;
         return;
     } else if constexpr (Implementation::kCsa2Fast) {
-        workspace_bytes_ = getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens_, kv_tokens_);
+        workspace_bytes_ = getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens_, heads_, kv_tokens_);
         return;
     } else {
     launch_ = bindBf16SparseAttnBwd<Implementation>(heads_, head_dim_, backward_width_, kv_tokens_, selection_width_);
@@ -609,7 +608,7 @@ void Bf16SparseAttnBwdBase<Implementation>::executeImpl(const Resources& resourc
     if constexpr (Implementation::kCsa2Fast) {
         if (!launchBf16SparseAttnBwdCsa2Fast(resources.getStream(), q_, kv_, out_, dout_, lse_, attn_sink_,
                                              topk_indices_, dq_, dkv_, dsink_, resources.getWorkspace(), tokens_,
-                                             kv_tokens_, softmax_scale_)) {
+                                             heads_, kv_tokens_, softmax_scale_)) {
             throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Csa2Fast backward failed to submit its kernels");
         }
         return;

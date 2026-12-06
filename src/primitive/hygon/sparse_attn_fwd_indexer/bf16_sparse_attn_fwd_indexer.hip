@@ -2616,7 +2616,7 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                                                         max_logits, lse, lse_indexer, indexer_topk, T, H, D, T_kv,
                                                         topk, softmax_scale);
         } else {
-            if (H == 64 && topk == 640 && indexer_topk == 512 &&
+            if ((H == 64 || H == 32 || H == 16 || H == 8) && topk == 640 && indexer_topk == 512 &&
                 ftrain::sparse_attn_fwd_indexer::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"})) {
                 return ftrain::launchBf16SparseAttnMlaPrefix(stream, q, kv, attn_sink, topk_idxs, topk_length, out,
                     max_logits, lse, lse_indexer, indexer_topk, T, H, D, T_kv, topk, softmax_scale);

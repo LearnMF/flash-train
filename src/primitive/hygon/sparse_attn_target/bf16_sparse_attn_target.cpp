@@ -260,7 +260,12 @@ Result Bf16SparseAttnTargetBase<Implementation>::isApplicable(const SparseAttnTa
         return Result(FTRAIN_STATUS_UNSUPPORTED, "this implementation requires nonempty launch dimensions");
     }
 
-    if (!hasInt32Indexing(problem)) {
+    // Specialized CSA2 target kernels use 64-bit (size_t) offsets for Q/LSE/idx/out; K fits in int32 byte descriptor.
+    const bool wide_csa2 = (Implementation::kTarget512 || Implementation::kRing4 || Implementation::kRing5) &&
+                           problem.getBatch() == 1 && problem.getQueryHeads() == 64 && problem.getHeadDim() == 512 &&
+                           problem.getSelectionWidth() == 512 && problem.getQueryLength() <= 2147483647ULL - 255 &&
+                           problem.getKeyLength() * problem.getHeadDim() * 2 <= 2147483647ULL;
+    if (!wide_csa2 && !hasInt32Indexing(problem)) {
         return Result(FTRAIN_STATUS_UNSUPPORTED, "kernel requires signed 32-bit indexing");
     }
 

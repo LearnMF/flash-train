@@ -174,6 +174,15 @@ __device__ __forceinline__ void csa2_store_swizzled_h8(hbf16* buf, int k_loc, in
     *(csa2_u4*)(buf + k_loc * 64 + sw_h8 * 8) = sv;
 }
 
+// Generalized 0%-BC swizzled 8-bf16 store for H_PAD in {16, 32, 64}.
+template<int H_PAD>
+__device__ __forceinline__ void csa2_store_swizzled_h8_pad(hbf16* buf, int k_loc, int h8, csa2_u4 v) {
+    constexpr int H8_MASK = (H_PAD >> 3) - 1;
+    const int sw_h8       = h8 ^ ((k_loc >> 1) & H8_MASK);
+    const csa2_u4 sv      = (k_loc & 1) ? csa2_u4{v[2], v[3], v[0], v[1]} : v;
+    *(csa2_u4*)(buf + k_loc * H_PAD + sw_h8 * 8) = sv;
+}
+
 // Store a pair of (even_cols, odd_cols) MMAC accumulators (32 columns total)
 // from __builtin_amdgcn_ds_read_m32x16f16_alt as one coalesced 16-byte uint4 store.
 __device__ __forceinline__ void csa2_store_even_odd_slab_u4(bf16* dst_slab, int g,
@@ -230,11 +239,13 @@ __global__ void __launch_bounds__(256)
     }
 
     // Use 1-word-per-key table when base <= 2048 (8 KB LDS -> eliminates 1307% LDS atomic BC on unique CSA2 keys!).
+    // For 2048 < base <= 65536, use 1-bit-per-key bitmap covering all (base + 31) / 32 words.
     __shared__ uint32_t seen[2048];
     if (base <= 2048) {
         for (int i = threadIdx.x; i < base; i += 256) seen[i] = 0u;
-    } else {
-        if (threadIdx.x < 64) seen[threadIdx.x] = 0u;
+    } else if (base <= 65536) {
+        const int nwords = (base + 31) >> 5;
+        for (int i = threadIdx.x; i < nwords; i += 256) seen[i] = 0u;
     }
     __syncthreads();
 
@@ -252,7 +263,7 @@ __global__ void __launch_bounds__(256)
                 bad = 1;
             }
         }
-    } else {
+    } else if (base <= 65536) {
         for (int p = threadIdx.x; p < 512; p += 256) {
             const int key = row[p];
             if (key == -1) continue;
@@ -264,6 +275,8 @@ __global__ void __launch_bounds__(256)
                 bad = 1;
             }
         }
+    } else {
+        bad = 1;
     }
     if (threadIdx.x < 128) {
         const int j        = threadIdx.x;
@@ -1004,6 +1017,426 @@ __global__ void __launch_bounds__(256, 1)
 #endif
 }
 
+// Kernel 2c: Split-D BK=16 Fused Stats + dQ (+ optional Target) for TP=2/4/8 (H in {8, 16, 32}, D=512, K=640).
+// - All 4 waves (256 threads) collaborate on the exact same 16 KB KV-in-LDS (0% BC, 1 single KV read for QK+dOV+dLK!).
+// - Works BOTH when HAS_SCORES=true (consumes saved FP16 scores) AND HAS_SCORES=false (drop-in API: computes QK in-place
+//   with zero extra KV load and zero separate dQ kernel!).
+// - Exact 20480 B LDS (16384 B KV + 4096 B reduction/staging) -> FULL 3 CTAs/CU = 12 waves/CU!
+template<int H_FIXED, bool EMIT_TARGET, bool HAS_SCORES>
+__global__ void __launch_bounds__(256, 1)
+    csa2_fast_stats_dq_bk16_splitd_kernel(const bf16* __restrict__ q, const bf16* __restrict__ kv,
+                                          const bf16* __restrict__ out, const bf16* __restrict__ dout,
+                                          const float* __restrict__ lse, const float* __restrict__ attn_sink,
+                                          const int* __restrict__ idxs, const float* __restrict__ index_lse,
+                                          const uint16_t* __restrict__ scores_fp16, bf16* __restrict__ p_ws,
+                                          bf16* __restrict__ dl_ws, bf16* __restrict__ dq_out,
+                                          float* __restrict__ dsink, float* __restrict__ target_out,
+                                          int* __restrict__ flags, int T, int T_kv, float softmax_scale) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if (blockIdx.x == 0 && threadIdx.x == 0) flags[0] = 0;
+    constexpr int D       = 512;
+    constexpr int K       = 640;
+    constexpr int NW_H    = (H_FIXED == 32) ? 2 : 1;
+    constexpr int NW_D    = 4 / NW_H;         // 2 for H=32, 4 for H=16/8
+    constexpr int S_PER_W = 4 / NW_D;         // 2 stripes (256 dims) for H=32, 1 stripe (128 dims) for H=16/8
+    constexpr int FRAGS   = S_PER_W * 8;      // 16 for H=32, 8 for H=16/8
+
+    const int t     = T - 1 - (int)blockIdx.x;
+    const int lane  = threadIdx.x & 63;
+    const int w     = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int wh    = w % NW_H;
+    const int wd    = w / NW_H;
+    const int s0    = wd * S_PER_W;
+    const int r     = lane & 15;
+    const int g     = lane >> 4;
+    const int h_idx = wh * 16 + r;
+    const bool h_ok = (H_FIXED >= 16) || (h_idx < H_FIXED);
+
+    // Exact 20480 B LDS: sm[0..16383] (KV) + red_sm[16384..20479] (4096 B: reduction & reused for p_sm/dl_sm/tgt_wave).
+    extern __shared__ char smem_raw[];
+    hbf16* sm       = (hbf16*)(smem_raw + 0);
+    float* red_sm   = (float*)(smem_raw + 16384);  // 1024 floats = 4096 B
+    bf16* p_sm      = (bf16*)(smem_raw + 16384);   // 16 * H_FIXED * 2 B <= 1024 B
+    bf16* dl_sm     = (bf16*)(smem_raw + 17408);   // 16 * H_FIXED * 2 B <= 1024 B
+    float* tgt_wave = (float*)(smem_raw + 18432);  // NW_H * 16 floats <= 128 B (also 4 floats for epilogue)
+
+    float m = 0.0f, inv_l = 0.0f, P_sink = 0.0f;
+    if (h_ok) csa2_backward_norm(lse[(size_t)t * H_FIXED + h_idx], attn_sink[h_idx], m, inv_l, P_sink);
+    float p_to_tgt = 0.0f;
+    bool reuse_p   = false;
+    if constexpr (EMIT_TARGET) {
+        const float lse_idx = h_ok ? index_lse[(size_t)t * H_FIXED + h_idx] : 0.0f;
+        reuse_p             = __all(!h_ok || (isfinite(m) && isfinite(lse_idx) && (m - lse_idx) < 50.0f &&
+                                              (m - lse_idx) > -50.0f && inv_l > 0.0f));
+        p_to_tgt            = h_ok ? (reuse_p ? (expf(m - lse_idx) / inv_l) : lse_idx) : 0.0f;
+    }
+    float my_tgt0 = 0.0f, my_tgt1 = 0.0f;
+
+    DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> df[FRAGS];
+    DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> qf[HAS_SCORES ? 1 : FRAGS];
+    float avg = 0.0f;
+    {
+        const hbf16* orow = h_ok ? (const hbf16*)(out + ((size_t)t * H_FIXED + h_idx) * D + s0 * 128) : nullptr;
+        const hbf16* drow = h_ok ? (const hbf16*)(dout + ((size_t)t * H_FIXED + h_idx) * D + s0 * 128) : nullptr;
+        const hbf16* qrow =
+            (!HAS_SCORES && h_ok) ? (const hbf16*)(q + ((size_t)t * H_FIXED + h_idx) * D + s0 * 128) : nullptr;
+#pragma unroll
+        for (int js = 0; js < FRAGS / 2; ++js) {
+            const csa2_u4 dv                 = h_ok ? csa2_nt_load_u4(drow + js * 32 + g * 8) : csa2_u4{0, 0, 0, 0};
+            const csa2_u4 ov                 = h_ok ? csa2_nt_load_u4(orow + js * 32 + g * 8) : csa2_u4{0, 0, 0, 0};
+            *(uint64_t*)&df[js * 2].x[0]     = ((const uint64_t*)&dv)[0];
+            *(uint64_t*)&df[js * 2 + 1].x[0] = ((const uint64_t*)&dv)[1];
+            if constexpr (!HAS_SCORES) {
+                const csa2_u4 qv                 = h_ok ? csa2_nt_load_u4(qrow + js * 32 + g * 8) : csa2_u4{0, 0, 0, 0};
+                *(uint64_t*)&qf[js * 2].x[0]     = ((const uint64_t*)&qv)[0];
+                *(uint64_t*)&qf[js * 2 + 1].x[0] = ((const uint64_t*)&qv)[1];
+            }
+            DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> of0, of1;
+            *(uint64_t*)&of0.x[0] = ((const uint64_t*)&ov)[0];
+            *(uint64_t*)&of1.x[0] = ((const uint64_t*)&ov)[1];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                avg += (float)of0.x[e] * (float)df[js * 2].x[e];
+                avg += (float)of1.x[e] * (float)df[js * 2 + 1].x[e];
+            }
+        }
+    }
+    avg += __shfl_xor(avg, 16, 64);
+    avg += __shfl_xor(avg, 32, 64);
+    red_sm[w * 64 + lane] = avg;
+    csa2_bar();
+    float delta = red_sm[wh * 64 + lane];
+#pragma unroll
+    for (int k = 1; k < NW_D; ++k) delta += red_sm[(wh + k * NW_H) * 64 + lane];
+    csa2_bar();
+    if (wd == 0 && g == 0 && h_ok) atomicAdd(&dsink[h_idx], -P_sink * delta);
+
+    DUFragment<accumulator, 16, 16, 16, float> dq_acc[FRAGS];
+#pragma unroll
+    for (int j = 0; j < FRAGS; ++j) du_fill_fragment(dq_acc[j], 0.0f);
+
+    const csa2_i4 kv_desc    = csa2_make_desc(kv);
+    const int flat           = lane * 8;
+    const int unsw           = flat ^ (((flat >> 6) & 7) << 3);
+    const int k_loc          = unsw >> 5;
+    const int d_loc          = w * 32 + (unsw & 31);
+    const unsigned sm_w_k    = (unsigned)(size_t)(sm + w * 512);
+    const int kb_raw         = r * 32 + g * 8;
+    const int kbase          = kb_raw ^ ((kb_raw >> 6) << 3);
+    const int vl             = lane ^ ((lane >> 3) & 7);
+    const unsigned prob_perm = (g & 1) ? 0x03020706u : 0x05040100u;
+
+    auto make_k_base = [&](int keys64_v, int sub) -> unsigned {
+        const int key = __shfl(keys64_v, sub * 16 + k_loc, 64);
+        unsigned kb   = (unsigned)key < (unsigned)T_kv ? (unsigned)key * 1024u + (unsigned)d_loc * 2u : 0x80000000u;
+        asm volatile("" : "+v"(kb));
+        return kb;
+    };
+    auto fetchk = [&](unsigned kb, int s) {
+        if (s == 0) csa2_lds_load_u4_m0(kv_desc, kb, sm_w_k, 0, 0);
+        else csa2_lds_load_u4_m0(kv_desc, kb, sm_w_k, s * 4096 - s * 256, s * 256);
+    };
+    using csa2_h4 = __fp16 __attribute__((ext_vector_type(4)));
+    auto load_scores_tile = [&](int bk) -> csa2_h4 {
+        const size_t tile_off =
+            ((size_t)t * (size_t)(K >> 4) + (size_t)(bk >> 4)) * (size_t)(NW_H * 64u) + (size_t)(wh * 64u);
+        return __builtin_nontemporal_load(reinterpret_cast<const csa2_h4*>(scores_fp16) + tile_off + lane);
+    };
+    auto next_sub_in_grp = [](uint64_t v64, int start_sub) -> int {
+#pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+            if (sb >= start_sub && ((v64 >> (sb * 16)) & 0xffffull)) return sb;
+        }
+        return -1;
+    };
+
+    int grp_base     = 0;
+    int keys64       = -1;
+    uint64_t valid64 = 0ull;
+    int cur_sub      = -1;
+    while (grp_base < K) {
+        keys64  = idxs[(size_t)t * K + grp_base + lane];
+        valid64 = (uint64_t)__ballot(keys64 >= 0 && keys64 < T_kv);
+        cur_sub = next_sub_in_grp(valid64, 0);
+        if (cur_sub >= 0) break;
+        grp_base += 64;
+    }
+
+    int cur_base       = (cur_sub >= 0) ? (grp_base + cur_sub * 16) : -1;
+    unsigned cur_v16   = (cur_sub >= 0) ? (unsigned)((valid64 >> (cur_sub * 16)) & 0xffffull) : 0u;
+    unsigned cur_kbase = 0x80000000u;
+    csa2_h4 sc_h4      = {(__fp16)0, (__fp16)0, (__fp16)0, (__fp16)0};
+    if (cur_base >= 0) {
+        cur_kbase = make_k_base(keys64, cur_sub);
+        fetchk(cur_kbase, 0);
+        fetchk(cur_kbase, 1);
+        fetchk(cur_kbase, 2);
+        fetchk(cur_kbase, 3);
+        if constexpr (HAS_SCORES) sc_h4 = load_scores_tile(cur_base);
+    }
+
+    constexpr int FLUSH_U4 = 16 * (H_FIXED >> 3);  // 64 for H=32, 32 for H=16, 16 for H=8
+    const int flush_k      = threadIdx.x / (H_FIXED >> 3);
+    const int flush_h8     = threadIdx.x % (H_FIXED >> 3);
+
+#pragma unroll 1
+    while (cur_base >= 0) {
+        int nxt_sub                 = next_sub_in_grp(valid64, cur_sub + 1);
+        const bool prefetch_nxt_grp = (nxt_sub < 0) && (grp_base + 64 < K);
+
+        // ---- Stage A: Split-D dO@V^T (+ Q@K^T when !HAS_SCORES) in 1 single KV read! ----
+        csa2_waitn(0);
+        if (prefetch_nxt_grp) {
+            grp_base += 64;
+            keys64 = idxs[(size_t)t * K + grp_base + lane];
+        }
+        DUFragment<accumulator, 16, 16, 16, float> dp, sc;
+        du_fill_fragment(dp, 0.0f);
+        if constexpr (!HAS_SCORES) du_fill_fragment(sc, 0.0f);
+#pragma unroll
+        for (int ls = 0; ls < S_PER_W; ++ls) {
+            const int s       = s0 + ls;
+            const hbf16* sptr = sm + s * 2048 + kbase;
+            csa2_u4 v_cur     = *(const csa2_u4*)(sptr);
+            csa2_u4 v_nxt;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p + 1 < 4) v_nxt = *(const csa2_u4*)(sptr + (p + 1) * 512);
+                DUFragment<matrix_b, 16, 16, 16, hbf16, col_major> b0, b1;
+                *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v_cur)[0];
+                *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v_cur)[1];
+                du_mma_sync(dp, df[ls * 8 + p * 2], b0, dp);
+                du_mma_sync(dp, df[ls * 8 + p * 2 + 1], b1, dp);
+                if constexpr (!HAS_SCORES) {
+                    du_mma_sync(sc, qf[ls * 8 + p * 2], b0, sc);
+                    du_mma_sync(sc, qf[ls * 8 + p * 2 + 1], b1, sc);
+                }
+                v_cur = v_nxt;
+            }
+        }
+        using F4 = float __attribute__((ext_vector_type(4)));
+        *(F4*)(red_sm + w * 256 + lane * 4) = (F4){dp.x[0], dp.x[1], dp.x[2], dp.x[3]};
+        csa2_bar();
+        {
+            F4 tot = *(const F4*)(red_sm + wh * 256 + lane * 4);
+#pragma unroll
+            for (int k = 1; k < NW_D; ++k) {
+                const F4 peer = *(const F4*)(red_sm + (wh + k * NW_H) * 256 + lane * 4);
+                tot[0] += peer[0]; tot[1] += peer[1]; tot[2] += peer[2]; tot[3] += peer[3];
+            }
+            dp.x[0] = tot[0]; dp.x[1] = tot[1]; dp.x[2] = tot[2]; dp.x[3] = tot[3];
+        }
+        if constexpr (!HAS_SCORES) {
+            csa2_bar();
+            *(F4*)(red_sm + w * 256 + lane * 4) = (F4){sc.x[0], sc.x[1], sc.x[2], sc.x[3]};
+            csa2_bar();
+            F4 tot = *(const F4*)(red_sm + wh * 256 + lane * 4);
+#pragma unroll
+            for (int k = 1; k < NW_D; ++k) {
+                const F4 peer = *(const F4*)(red_sm + (wh + k * NW_H) * 256 + lane * 4);
+                tot[0] += peer[0]; tot[1] += peer[1]; tot[2] += peer[2]; tot[3] += peer[3];
+            }
+            sc.x[0] = tot[0] * softmax_scale;
+            sc.x[1] = tot[1] * softmax_scale;
+            sc.x[2] = tot[2] * softmax_scale;
+            sc.x[3] = tot[3] * softmax_scale;
+        }
+        csa2_bar();  // Release red_sm before reusing it for p_sm / dl_sm / tgt_wave
+
+        // Advance next-tile iterator
+        if (prefetch_nxt_grp) {
+            valid64 = (uint64_t)__ballot(keys64 >= 0 && keys64 < T_kv);
+            nxt_sub = next_sub_in_grp(valid64, 0);
+            while (nxt_sub < 0 && grp_base + 64 < K) {
+                grp_base += 64;
+                keys64  = idxs[(size_t)t * K + grp_base + lane];
+                valid64 = (uint64_t)__ballot(keys64 >= 0 && keys64 < T_kv);
+                nxt_sub = next_sub_in_grp(valid64, 0);
+            }
+        }
+        const int nxt_base     = (nxt_sub >= 0) ? (grp_base + nxt_sub * 16) : -1;
+        const unsigned nxt_v16 = (nxt_sub >= 0) ? (unsigned)((valid64 >> (nxt_sub * 16)) & 0xffffull) : 0u;
+        if (nxt_base >= 0) cur_kbase = make_k_base(keys64, nxt_sub);
+
+        const csa2_h4 cur_sc = sc_h4;
+        if constexpr (HAS_SCORES) {
+            if (nxt_base >= 0) sc_h4 = load_scores_tile(nxt_base);
+        }
+
+        // ---- Stage B: Softmax P, dL = (dp - delta) * P * scale, target, and staging into p_sm / dl_sm ----
+        DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> da;
+        {
+            const bool full_v  = (cur_v16 == 0xffffu);
+            const float kLog2E = 1.4426950408889634f;
+            float p_v[4], dl_v[4];
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int col   = g + 4 * z;
+                const bool ok   = h_ok && (full_v || ((cur_v16 >> col) & 1u));
+                const float s_v = HAS_SCORES ? (float)cur_sc[z] : sc.x[z];
+                const float d_m = s_v - m;
+                const float pv  = (ok && inv_l > 0.0f && isfinite(s_v))
+                                      ? ((fabsf(d_m) <= 80.0f) ? (__builtin_amdgcn_exp2f(d_m * kLog2E) * inv_l)
+                                                               : (csa2_softmax_exp(d_m) * inv_l))
+                                      : 0.0f;
+                p_v[z]          = pv;
+                dl_v[z]         = ok ? ((dp.x[z] - delta) * pv * softmax_scale) : 0.0f;
+            }
+            if constexpr (EMIT_TARGET) {
+                if (cur_base < 512 && wd == 0) {
+                    float w0, w1, w2, w3;
+                    if (reuse_p) {
+                        w0 = p_v[0] * p_to_tgt; w1 = p_v[1] * p_to_tgt; w2 = p_v[2] * p_to_tgt; w3 = p_v[3] * p_to_tgt;
+                    } else {
+                        const float sv0 = HAS_SCORES ? (float)cur_sc[0] : sc.x[0];
+                        const float sv1 = HAS_SCORES ? (float)cur_sc[1] : sc.x[1];
+                        const float sv2 = HAS_SCORES ? (float)cur_sc[2] : sc.x[2];
+                        const float sv3 = HAS_SCORES ? (float)cur_sc[3] : sc.x[3];
+                        w0 = (h_ok && (full_v || ((cur_v16 >> (g + 0)) & 1u)) && isfinite(sv0)) ? csa2_softmax_exp_fast(sv0 - p_to_tgt) : 0.0f;
+                        w1 = (h_ok && (full_v || ((cur_v16 >> (g + 4)) & 1u)) && isfinite(sv1)) ? csa2_softmax_exp_fast(sv1 - p_to_tgt) : 0.0f;
+                        w2 = (h_ok && (full_v || ((cur_v16 >> (g + 8)) & 1u)) && isfinite(sv2)) ? csa2_softmax_exp_fast(sv2 - p_to_tgt) : 0.0f;
+                        w3 = (h_ok && (full_v || ((cur_v16 >> (g + 12)) & 1u)) && isfinite(sv3)) ? csa2_softmax_exp_fast(sv3 - p_to_tgt) : 0.0f;
+                    }
+                    w0 = csa2_dpp_sum16_to_r0(w0);
+                    w1 = csa2_dpp_sum16_to_r0(w1);
+                    w2 = csa2_dpp_sum16_to_r0(w2);
+                    w3 = csa2_dpp_sum16_to_r0(w3);
+                    if (r == 0) {
+                        tgt_wave[wh * 16 + g + 0]  = w0;
+                        tgt_wave[wh * 16 + g + 4]  = w1;
+                        tgt_wave[wh * 16 + g + 8]  = w2;
+                        tgt_wave[wh * 16 + g + 12] = w3;
+                    }
+                }
+            }
+            const bool fin_pd = __all(isfinite(p_v[0] + p_v[1] + p_v[2] + p_v[3]) &&
+                                      isfinite(dl_v[0] + dl_v[1] + dl_v[2] + dl_v[3]));
+            const unsigned p01 = fin_pd ? csa2_bf16_pair_finite(p_v[0], p_v[1]) : csa2_bf16_pair(p_v[0], p_v[1]);
+            const unsigned p23 = fin_pd ? csa2_bf16_pair_finite(p_v[2], p_v[3]) : csa2_bf16_pair(p_v[2], p_v[3]);
+            const unsigned a0  = fin_pd ? csa2_bf16_pair_finite(dl_v[0], dl_v[1]) : csa2_bf16_pair(dl_v[0], dl_v[1]);
+            const unsigned b0  = fin_pd ? csa2_bf16_pair_finite(dl_v[2], dl_v[3]) : csa2_bf16_pair(dl_v[2], dl_v[3]);
+            if (wd == 0 && h_ok) {
+                p_sm[(g + 0) * H_FIXED + h_idx]  = (bf16)(p01 & 0xffffu);
+                p_sm[(g + 4) * H_FIXED + h_idx]  = (bf16)(p01 >> 16);
+                p_sm[(g + 8) * H_FIXED + h_idx]  = (bf16)(p23 & 0xffffu);
+                p_sm[(g + 12) * H_FIXED + h_idx] = (bf16)(p23 >> 16);
+                dl_sm[(g + 0) * H_FIXED + h_idx]  = (bf16)(a0 & 0xffffu);
+                dl_sm[(g + 4) * H_FIXED + h_idx]  = (bf16)(a0 >> 16);
+                dl_sm[(g + 8) * H_FIXED + h_idx]  = (bf16)(b0 & 0xffffu);
+                dl_sm[(g + 12) * H_FIXED + h_idx] = (bf16)(b0 >> 16);
+            }
+            const unsigned ap = (unsigned)__builtin_amdgcn_ds_swizzle((int)a0, 0x401F);
+            const unsigned bp = (unsigned)__builtin_amdgcn_ds_swizzle((int)b0, 0x401F);
+            unsigned lo       = __builtin_amdgcn_perm(ap, a0, prob_perm);
+            unsigned hi       = __builtin_amdgcn_perm(bp, b0, prob_perm);
+            const unsigned ot = __shfl_xor((g & 2) ? lo : hi, 32, 64);
+            if (g & 2) lo = ot;
+            else hi = ot;
+            ((unsigned*)&da.x[0])[0] = lo;
+            ((unsigned*)&da.x[0])[1] = hi;
+        }
+        csa2_bar();
+        if (threadIdx.x < FLUSH_U4) {
+            const size_t o = ((size_t)t * K + cur_base + flush_k) * H_FIXED + flush_h8 * 8;
+            csa2_nt_store_u4(p_ws + o, *(const csa2_u4*)(p_sm + flush_k * H_FIXED + flush_h8 * 8));
+            csa2_nt_store_u4(dl_ws + o, *(const csa2_u4*)(dl_sm + flush_k * H_FIXED + flush_h8 * 8));
+        }
+        if constexpr (EMIT_TARGET) {
+            if (cur_base < 512) {
+                const int tile_id = cur_base >> 4;
+                if (w == ((tile_id & 15) >> 2) && g == (tile_id & 3)) {
+                    const float s_tgt = (NW_H == 2) ? (tgt_wave[0 * 16 + r] + tgt_wave[1 * 16 + r]) : tgt_wave[r];
+                    if (tile_id < 16) my_tgt0 = s_tgt;
+                    else my_tgt1 = s_tgt;
+                }
+            }
+        }
+
+        // ---- Stage C: Split-D dQ += da @ K ----
+        auto vp_tile = (__attribute__((address_space(3))) __fp16*)(sm + vl * 8);
+#pragma unroll
+        for (int ls = 0; ls < S_PER_W; ++ls) {
+            const int s = s0 + ls;
+            auto mma_p  = [&](int p, auto v) {
+                DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+                *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+                *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+                du_mma_sync(dq_acc[ls * 8 + p * 2], da, b0, dq_acc[ls * 8 + p * 2]);
+                du_mma_sync(dq_acc[ls * 8 + p * 2 + 1], da, b1, dq_acc[ls * 8 + p * 2 + 1]);
+            };
+            auto vp_s = vp_tile + s * 2048;
+            auto v0   = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 0);
+            auto v1   = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 1024);
+            mma_p(0, v0);
+            auto v2 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 2048);
+            mma_p(1, v1);
+            auto v3 = __builtin_amdgcn_ds_read_m32x16f16_alt(vp_s, 3072);
+            mma_p(2, v2);
+            mma_p(3, v3);
+        }
+        if (nxt_base >= 0) {
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            csa2_bar();
+            fetchk(cur_kbase, 0);
+            fetchk(cur_kbase, 1);
+            fetchk(cur_kbase, 2);
+            fetchk(cur_kbase, 3);
+        }
+
+        cur_base = nxt_base;
+        cur_sub  = nxt_sub;
+        cur_v16  = nxt_v16;
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+
+    // ---- Epilogue: Coalesced NT store of dQ + normalized target_out ----
+    {
+        float dq_chk = 0.0f;
+#pragma unroll
+        for (int j = 0; j < FRAGS; ++j)
+            dq_chk += (dq_acc[j].x[0] + dq_acc[j].x[1]) + (dq_acc[j].x[2] + dq_acc[j].x[3]);
+        const bool dq_fin = __all(isfinite(dq_chk));
+        bf16* dq_row      = dq_out + ((size_t)t * H_FIXED + h_idx) * D + s0 * 128;
+#pragma unroll
+        for (int j = 0; j < FRAGS / 2; ++j) {
+            uint32_t v[4], x[4], y[4];
+#pragma unroll
+            for (int z = 0; z < 4; ++z)
+                v[z] = dq_fin ? csa2_bf16_pair_finite(dq_acc[j * 2].x[z], dq_acc[j * 2 + 1].x[z])
+                              : csa2_bf16_pair(dq_acc[j * 2].x[z], dq_acc[j * 2 + 1].x[z]);
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const uint32_t peer = __shfl_xor(v[z ^ 1], 16, 64);
+                x[z]                = ((g ^ z) & 1) ? peer : v[z];
+            }
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const uint32_t peer = __shfl_xor(x[z ^ 2], 32, 64);
+                y[z]                = ((g ^ z) & 2) ? peer : x[z];
+            }
+            if (h_ok) csa2_nt_store_u4(dq_row + j * 32 + g * 8, csa2_u4{y[0], y[1], y[2], y[3]});
+        }
+    }
+
+    if constexpr (EMIT_TARGET) {
+        float wsum = my_tgt0 + my_tgt1;
+#pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) wsum += __shfl_xor(wsum, off, 64);
+        csa2_bar();
+        if (lane == 0) tgt_wave[w] = wsum;
+        csa2_bar();
+        const float total_sum = (tgt_wave[0] + tgt_wave[1]) + (tgt_wave[2] + tgt_wave[3]);
+        const float inv_sum   = 1.0f / fmaxf(total_sum, 1e-12f);
+        target_out[(size_t)t * 512 + threadIdx.x]       = my_tgt0 * inv_sum;
+        target_out[(size_t)t * 512 + 256 + threadIdx.x] = my_tgt1 * inv_sum;
+    }
+#else
+    (void)q; (void)kv; (void)out; (void)dout; (void)lse; (void)attn_sink; (void)idxs; (void)index_lse;
+    (void)scores_fp16; (void)p_ws; (void)dl_ws; (void)dq_out; (void)dsink; (void)target_out; (void)flags;
+    (void)T; (void)T_kv; (void)softmax_scale;
+#endif
+}
+
 // Kernel 3: 8-wave Split-D 64-key h64-style ring-buffered dQ (H=64, D=512, K=640).
 // Grid: dim3(T, 1), 512 threads (8 waves = 2 waves/SIMD, vgpr ~ 96 <= 128, scr=0, BC=0.0%, lds=32 KB).
 // Cooperatively stages 64x64 BF16 dl_ws (8 KB = 1 uint4/thread!) into sm and transposes into ds_a[0..3]
@@ -1669,6 +2102,671 @@ __global__ void __launch_bounds__(512, 1)
 #endif
 }
 
+// Kernel 6b: Coalesced NT zeroing of dkv_float[0..T_kv*512) + flags[0]=0 for chunked long-sequence path.
+__global__ void __launch_bounds__(256)
+    csa2_fast_zero_dkv_kernel(float* __restrict__ dkv_float, int* __restrict__ flags, size_t n4) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if (blockIdx.x == 0 && threadIdx.x == 0) flags[0] = 0;
+    const size_t stride = (size_t)gridDim.x * 256u;
+    for (size_t i = (size_t)blockIdx.x * 256u + threadIdx.x; i < n4; i += stride) {
+        csa2_nt_store_u4(dkv_float + i * 4, csa2_u4{0u, 0u, 0u, 0u});
+    }
+#else
+    (void)dkv_float; (void)flags; (void)n4;
+#endif
+}
+
+// Kernel 6c: Validate causal sliding-window suffix [512..639] for chunk [t0, t0 + Tc) (flags[0] = 0 if valid, 1 else).
+__global__ void __launch_bounds__(256)
+    csa2_fast_check_win_kernel(const int* __restrict__ idxs_chunk, int* __restrict__ flags, int t0, int Tc, int base) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    const int dt_base = (int)blockIdx.x * 2;
+    const int which   = threadIdx.x >> 7;   // 0 or 1
+    const int j       = threadIdx.x & 127;  // 0..127
+    const int dt      = dt_base + which;
+    int bad           = 0;
+    if (dt < Tc) {
+        const int t_glob   = t0 + dt;
+        const int rel      = t_glob + j - 127;
+        const int expected = rel >= 0 ? (base + rel) : -1;
+        if (idxs_chunk[(size_t)dt * 640 + 512 + j] != expected) bad = 1;
+    }
+    if (__syncthreads_or(bad) && threadIdx.x == 0) atomicExch(&flags[0], 1);
+#else
+    (void)idxs_chunk; (void)flags; (void)t0; (void)Tc; (void)base;
+#endif
+}
+
+// Kernel 6c2: Chunked classify + build uint16_t inv_comp[Tc, base] (base <= 4096) + validate sliding window [512..639].
+__global__ void __launch_bounds__(256)
+    csa2_fast_classify_inv_chunk_kernel(const int* __restrict__ idx_chunk, uint16_t* __restrict__ inv_comp,
+                                        int* __restrict__ flags, int t0, int Tc, int base) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    const int dt = (int)blockIdx.x;
+    if (dt >= Tc) return;
+
+    uint16_t* inv_row = inv_comp + (size_t)dt * base;
+    const int n8      = base >> 3;
+    for (int i = threadIdx.x; i < n8; i += 256) csa2_nt_store_u4(inv_row + i * 8, csa2_u4{0u, 0u, 0u, 0u});
+    for (int i = n8 * 8 + threadIdx.x; i < base; i += 256) inv_row[i] = 0;
+
+    __shared__ uint32_t seen[128];  // supports base <= 4096
+    const int nwords = (base + 31) >> 5;
+    if (threadIdx.x < nwords) seen[threadIdx.x] = 0u;
+    __syncthreads();
+
+    int bad        = 0;
+    const int* row = idx_chunk + (size_t)dt * 640;
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int j = pass * 256 + threadIdx.x;
+        const int k = row[j];
+        if (k >= 0) {
+            if (k >= base) {
+                bad = 1;
+            } else {
+                const uint32_t bit = 1u << (k & 31);
+                if (atomicOr(&seen[k >> 5], bit) & bit) bad = 1;
+                else inv_row[k] = (uint16_t)(j + 1);
+            }
+        }
+    }
+    if (threadIdx.x < 128) {
+        const int rel = (t0 + dt) + threadIdx.x - 127;
+        const int exp = (rel >= 0) ? (base + rel) : -1;
+        if (row[512 + threadIdx.x] != exp) bad = 1;
+    }
+    if (__syncthreads_or(bad) && threadIdx.x == 0) atomicExch(&flags[0], 1);
+#else
+    (void)idx_chunk; (void)inv_comp; (void)flags; (void)t0; (void)Tc; (void)base;
+#endif
+}
+
+// Kernel 6c3: Key-centric 128-key x QG=32 compressed dKV for TP=2/4/8 (H in {8, 16, 32}, base <= 4096).
+// Cuts FP32 dkv_float atomics by 32x while fitting Q+dO in L2 and running 2 CTAs/CU (LDS <= 24 KB)!
+template<int H, int QG>
+__global__ void __launch_bounds__(512, 1)
+    csa2_fast_dkv_comp_inv_h_kernel(const bf16* __restrict__ q_chunk, const bf16* __restrict__ dout_chunk,
+                                    const bf16* __restrict__ p_ws, const bf16* __restrict__ dl_ws,
+                                    const uint16_t* __restrict__ inv_comp, float* __restrict__ dkv_float,
+                                    const int* __restrict__ flags, int Tc, int base) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if (flags[0] != 0) return;
+
+    static_assert(H == 32 || H == 16 || H == 8, "dkv_comp_inv_h is specialized for H in {8, 16, 32}");
+    static_assert(QG <= 64, "dkv_comp_inv_h uses single 64-bit ballot mask");
+    constexpr int D        = 512;
+    constexpr int K        = 640;
+    constexpr int KB       = 8;  // 128 keys/CTA
+    constexpr int HG       = (H + 15) / 16;
+    constexpr int H_PAD    = HG * 16;
+    constexpr int C4_MASK  = (H_PAD >> 2) - 1;
+    constexpr int H8_CNT   = H >> 3;
+    constexpr int H8_PAD   = H_PAD >> 3;
+    constexpr int TOTAL_U4 = 128 * H8_PAD;  // 512 for H=32, 256 for H=16/8
+
+    const int d_half = (int)(blockIdx.x & 1u);
+    const int kblk   = (int)(blockIdx.x >> 1);
+    const int key0   = kblk * 128;
+    const int q0     = (int)(gridDim.y - 1 - blockIdx.y) * QG;
+    const int q1     = min(Tc, q0 + QG);
+    if (q0 >= q1 || key0 >= base) return;
+
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+
+    extern __shared__ char smem_raw[];
+    hbf16* op_lds0 = (hbf16*)(smem_raw + 0);      // 8192 B
+    hbf16* op_lds1 = (hbf16*)(smem_raw + 8192);   // 8192 B
+    hbf16* pd_lds  = (hbf16*)(smem_raw + 16384);  // 128 * H_PAD * 2 B (8192 B for H=32, 4096 B for H=16/8)
+    hbf16* my_op0  = op_lds0 + wave * 512;
+    hbf16* my_op1  = op_lds1 + wave * 512;
+
+    uint64_t rem_mask = 0ull;
+    {
+        uint8_t* t_flags = (uint8_t*)op_lds0;
+        if (threadIdx.x < QG) t_flags[threadIdx.x] = 0;
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < QG * 16; idx += 512) {
+            const int dt  = idx >> 4;
+            const int seg = idx & 15;
+            if (q0 + dt < q1) {
+                const int k_start = key0 + seg * 8;
+                int hit           = 0;
+                if (k_start + 8 <= base) {
+                    const csa2_u4 v = *(const csa2_u4*)(inv_comp + (size_t)(q0 + dt) * base + k_start);
+                    hit             = ((v[0] | v[1] | v[2] | v[3]) != 0);
+                } else {
+                    for (int j = 0; j < 8 && k_start + j < base; ++j) {
+                        hit |= (inv_comp[(size_t)(q0 + dt) * base + k_start + j] != 0);
+                    }
+                }
+                if (hit) t_flags[dt] = 1;
+            }
+        }
+        __syncthreads();
+        const bool act = (lane < QG) && (q0 + lane < q1) && (t_flags[lane] != 0);
+        rem_mask       = (uint64_t)__ballot(act);
+        if (rem_mask == 0ull) return;
+        __syncthreads();
+    }
+
+    int q_base_off;
+    int hrow_dma;
+    {
+        const int flat = lane * 8;
+        const int unsw = flat ^ (((flat >> 6) & 7) << 3);
+        hrow_dma       = unsw >> 5;
+        q_base_off     = (hrow_dma * D + d_half * 256 + wave * 32 + (unsw & 31)) * 2;
+    }
+    const int vl = lane ^ ((lane >> 3) & 7);
+
+    auto load_op_hg = [&](const csa2_i4& desc, int hg, hbf16* dst) {
+        const int off = (hg * 16 + hrow_dma < H) ? (q_base_off + hg * (16 * D * 2)) : (int)0x80000000u;
+        csa2_lds_load_u4(desc, off, dst);
+    };
+
+    const bool pd_act = (threadIdx.x < TOTAL_U4);
+    const int k_loc   = threadIdx.x / H8_PAD;
+    const int h8      = threadIdx.x % H8_PAD;
+
+    auto load_inv = [&](int dt) -> uint16_t {
+        return (pd_act && key0 + k_loc < base) ? inv_comp[(size_t)dt * base + key0 + k_loc] : 0;
+    };
+    auto prefetch_pd = [&](const bf16* ws, int dt, uint16_t pval) -> csa2_u4 {
+        if (pval != 0 && h8 < H8_CNT) {
+            return *(const csa2_u4*)(ws + ((size_t)dt * K + (int)(pval - 1)) * H + h8 * 8);
+        }
+        return csa2_u4{0u, 0u, 0u, 0u};
+    };
+    auto store_pd = [&](csa2_u4 v) {
+        if (pd_act) csa2_store_swizzled_h8_pad<H_PAD>(pd_lds, k_loc, h8, v);
+    };
+
+    DUFragment<accumulator, 16, 16, 16, float> acc[KB][2];
+#pragma unroll
+    for (int f = 0; f < KB; ++f) {
+        du_fill_fragment(acc[f][0], 0.0f);
+        du_fill_fragment(acc[f][1], 0.0f);
+    }
+
+    auto run_mma = [&](hbf16* op_w, int hg) {
+        const int sw_col4 = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+        const hbf16* pd_r = pd_lds + r * H_PAD + sw_col4;
+        auto v            = __builtin_amdgcn_ds_read_m32x16f16_alt(
+            (__attribute__((address_space(3))) __fp16*)(op_w + vl * 8), 0);
+        DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a_cur, a_nxt;
+        *(uint64_t*)&a_cur.x[0] = *(const uint64_t*)(pd_r);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+        *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+        *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+#pragma unroll
+        for (int f = 0; f < KB; ++f) {
+            if (f + 1 < KB) *(uint64_t*)&a_nxt.x[0] = *(const uint64_t*)(pd_r + (f + 1) * (16 * H_PAD));
+            du_mma_sync(acc[f][0], a_cur, b0, acc[f][0]);
+            du_mma_sync(acc[f][1], a_cur, b1, acc[f][1]);
+            a_cur = a_nxt;
+        }
+    };
+
+    auto pop_next_t = [&]() -> int {
+        if (rem_mask == 0ull) return -1;
+        const int b = __builtin_ctzll(rem_mask);
+        rem_mask &= (rem_mask - 1ull);
+        return q0 + b;
+    };
+
+    int cur_t      = pop_next_t();
+    uint16_t cur_p = (cur_t >= 0) ? load_inv(cur_t) : 0;
+    csa2_u4 pd_reg = {0u, 0u, 0u, 0u};
+    if (cur_t >= 0) {
+        load_op_hg(csa2_make_desc(q_chunk + (size_t)cur_t * H * D), 0, my_op0);
+        pd_reg = prefetch_pd(dl_ws, cur_t, cur_p);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        store_pd(pd_reg);
+        csa2_bar();
+    }
+
+#pragma unroll 1
+    while (cur_t >= 0) {
+        const csa2_i4 q_desc  = csa2_make_desc(q_chunk + (size_t)cur_t * H * D);
+        const csa2_i4 do_desc = csa2_make_desc(dout_chunk + (size_t)cur_t * H * D);
+        if constexpr (HG == 2) {
+            load_op_hg(q_desc, 1, my_op1);
+            run_mma(my_op0, 0);
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            load_op_hg(do_desc, 0, my_op0);
+            pd_reg = prefetch_pd(p_ws, cur_t, cur_p);
+            run_mma(my_op1, 1);
+        } else {
+            load_op_hg(do_desc, 0, my_op1);
+            pd_reg = prefetch_pd(p_ws, cur_t, cur_p);
+            run_mma(my_op0, 0);
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        csa2_bar();
+        store_pd(pd_reg);
+        csa2_bar();
+
+        const int nxt_t      = pop_next_t();
+        const uint16_t nxt_p = (nxt_t >= 0) ? load_inv(nxt_t) : 0;
+        if constexpr (HG == 2) {
+            load_op_hg(do_desc, 1, my_op1);
+            run_mma(my_op0, 0);
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            if (nxt_t >= 0) {
+                load_op_hg(csa2_make_desc(q_chunk + (size_t)nxt_t * H * D), 0, my_op0);
+                pd_reg = prefetch_pd(dl_ws, nxt_t, nxt_p);
+            }
+            run_mma(my_op1, 1);
+        } else {
+            if (nxt_t >= 0) {
+                load_op_hg(csa2_make_desc(q_chunk + (size_t)nxt_t * H * D), 0, my_op0);
+                pd_reg = prefetch_pd(dl_ws, nxt_t, nxt_p);
+            }
+            run_mma(my_op1, 0);
+        }
+        cur_t = nxt_t;
+        cur_p = nxt_p;
+        if (cur_t >= 0) {
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            csa2_bar();
+            store_pd(pd_reg);
+            csa2_bar();
+        }
+    }
+
+#pragma unroll
+    for (int f = 0; f < KB; ++f) {
+        const int key = key0 + f * 16 + r;
+        if (key < base) {
+            float* dst = dkv_float + (size_t)key * D + d_half * 256 + wave * 32 + 4 * g;
+            csa2_atomic_add_f32x4(dst + 0, acc[f][0].x[0], acc[f][0].x[1], acc[f][0].x[2], acc[f][0].x[3]);
+            csa2_atomic_add_f32x4(dst + 16, acc[f][1].x[0], acc[f][1].x[1], acc[f][1].x[2], acc[f][1].x[3]);
+        }
+    }
+#else
+    (void)q_chunk; (void)dout_chunk; (void)p_ws; (void)dl_ws; (void)inv_comp; (void)dkv_float; (void)flags;
+    (void)Tc; (void)base;
+#endif
+}
+
+// Kernel 6d: Chunked Single-CTA Sliding-Window dKV [base .. base + T - 1] (KB_WIN=9, H in {8, 16, 32, 64}).
+// Strictly O(Tc) with 16x atomic reduction and ZERO inv_comp dependency!
+template<int H, int QG>
+__global__ void __launch_bounds__(512, 1)
+    csa2_fast_dkv_win_chunk_kernel(const bf16* __restrict__ q_chunk, const bf16* __restrict__ dout_chunk,
+                                   const bf16* __restrict__ p_ws, const bf16* __restrict__ dl_ws,
+                                   float* __restrict__ dkv_float, const int* __restrict__ flags, int t0, int Tc,
+                                   int base) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if (flags[0] != 0) return;
+
+    static_assert(QG <= 16, "single-CTA sliding window requires QG <= 16");
+    constexpr int D       = 512;
+    constexpr int K       = 640;
+    constexpr int KB_WIN  = 9;
+    constexpr int HG      = (H + 15) / 16;
+    constexpr int H_PAD   = HG * 16;
+    constexpr int C4_MASK = (H_PAD >> 2) - 1;
+    constexpr int H8_CNT  = H >> 3;  // 8, 4, 2, 1
+
+    const int d_half = blockIdx.x;
+    const int q_loc0 = (int)(gridDim.y - 1 - blockIdx.y) * QG;
+    const int q_loc1 = min(Tc, q_loc0 + QG);
+    if (q_loc0 >= q_loc1) return;
+
+    const int q_glob0 = t0 + q_loc0;
+    const int q_glob1 = t0 + q_loc1;
+    const int min_k   = max(0, q_glob0 - 127);
+    const int max_k   = q_glob1 - 1;
+    if (min_k > max_k) return;
+    const int k_rel0 = min_k;
+    const int f_hi   = ((max_k - k_rel0) >> 4) + 1;  // 1..9
+
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);  // 0..7
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+
+    extern __shared__ char smem_raw[];
+    hbf16* op_lds   = (hbf16*)(smem_raw + 0);      // 8192 B (8 waves x 512 hbf16)
+    hbf16* pd_lds_w = (hbf16*)(smem_raw + 8192);   // 144 * H_PAD * 2 B (<= 18432 B, total <= 26624 B <= 32768 B!)
+    hbf16* my_op_w  = op_lds + wave * 512;
+
+    int q_base_off;
+    int hrow_dma;
+    {
+        const int flat = lane * 8;
+        const int unsw = flat ^ (((flat >> 6) & 7) << 3);
+        hrow_dma       = unsw >> 5;  // 0..15
+        q_base_off     = (hrow_dma * D + d_half * 256 + wave * 32 + (unsw & 31)) * 2;
+    }
+    const int vl = lane ^ ((lane >> 3) & 7);
+
+    auto load_op_hg = [&](const csa2_i4& desc, int hg) {
+        const int off = (hg * 16 + hrow_dma < H) ? (q_base_off + hg * (16 * D * 2)) : (int)0x80000000u;
+        csa2_lds_load_u4(desc, off, my_op_w);
+    };
+
+    DUFragment<accumulator, 16, 16, 16, float> acc[KB_WIN][2];
+#pragma unroll
+    for (int f = 0; f < KB_WIN; ++f) {
+        du_fill_fragment(acc[f][0], 0.0f);
+        du_fill_fragment(acc[f][1], 0.0f);
+    }
+
+    // Pipelined prefetch + store of 144 keys x H_PAD heads (overlaps p_ws/dl_ws global loads with last hg's MFMAs!).
+    constexpr int H8_PAD = H_PAD >> 3;
+    constexpr int TOTAL_U4 = 144 * H8_PAD;
+    constexpr int U4_PER_T = (TOTAL_U4 + 511) / 512;  // 3 for H=64, 2 for H=32, 1 for H=16/8
+
+    auto prefetch_win_pd = [&](const bf16* ws, int dt_loc, csa2_u4 regs[U4_PER_T]) {
+        const int t_glob   = t0 + dt_loc;
+        const bf16* ws_row = ws + ((size_t)dt_loc * K + 512) * H;
+#pragma unroll
+        for (int u = 0; u < U4_PER_T; ++u) {
+            const int idx = threadIdx.x + u * 512;
+            csa2_u4 val   = {0, 0, 0, 0};
+            if (idx < TOTAL_U4) {
+                const int k_loc = idx / H8_PAD;
+                const int h8    = idx % H8_PAD;
+                if (h8 < H8_CNT) {
+                    const int k_rel = k_rel0 + k_loc;
+                    const int j     = 127 - (t_glob - k_rel);
+                    if (k_rel <= max_k && (unsigned)j < 128u) {
+                        val = *(const csa2_u4*)(ws_row + (size_t)j * H + h8 * 8);
+                    }
+                }
+            }
+            regs[u] = val;
+        }
+    };
+    auto store_win_pd = [&](const csa2_u4 regs[U4_PER_T]) {
+#pragma unroll
+        for (int u = 0; u < U4_PER_T; ++u) {
+            const int idx = threadIdx.x + u * 512;
+            if (idx < TOTAL_U4) {
+                const int k_loc = idx / H8_PAD;
+                const int h8    = idx % H8_PAD;
+                csa2_store_swizzled_h8_pad<H_PAD>(pd_lds_w, k_loc, h8, regs[u]);
+            }
+        }
+    };
+
+    auto run_win_mma_overlap = [&](int hg, const csa2_i4& next_desc, int next_hg, bool do_next_op) {
+        const int sw_col4 = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+        const hbf16* pd_r = pd_lds_w + r * H_PAD + sw_col4;
+        auto v            = __builtin_amdgcn_ds_read_m32x16f16_alt(
+            (__attribute__((address_space(3))) __fp16*)(my_op_w + vl * 8), 0);
+        DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a_cur, a_nxt;
+        *(uint64_t*)&a_cur.x[0] = *(const uint64_t*)(pd_r);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        if (do_next_op) load_op_hg(next_desc, next_hg);
+        DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+        *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+        *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+#pragma unroll
+        for (int f = 0; f < KB_WIN; ++f) {
+            if (f + 1 < KB_WIN) *(uint64_t*)&a_nxt.x[0] = *(const uint64_t*)(pd_r + (f + 1) * (16 * H_PAD));
+            du_mma_sync(acc[f][0], a_cur, b0, acc[f][0]);
+            du_mma_sync(acc[f][1], a_cur, b1, acc[f][1]);
+            a_cur = a_nxt;
+        }
+    };
+
+    csa2_u4 pd_regs[U4_PER_T];
+    {
+        const csa2_i4 q_desc0 = csa2_make_desc(q_chunk + (size_t)q_loc0 * H * D);
+        load_op_hg(q_desc0, 0);
+        prefetch_win_pd(dl_ws, q_loc0, pd_regs);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        store_win_pd(pd_regs);
+        csa2_bar();
+    }
+
+#pragma unroll 1
+    for (int dt = q_loc0; dt < q_loc1; ++dt) {
+        const csa2_i4 q_desc  = csa2_make_desc(q_chunk + (size_t)dt * H * D);
+        const csa2_i4 do_desc = csa2_make_desc(dout_chunk + (size_t)dt * H * D);
+
+#pragma unroll
+        for (int hg = 0; hg < HG - 1; ++hg) {
+            run_win_mma_overlap(hg, q_desc, hg + 1, true);
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        }
+        {
+            const int hg      = HG - 1;
+            const int sw_col4 = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+            const hbf16* pd_r = pd_lds_w + r * H_PAD + sw_col4;
+            auto v            = __builtin_amdgcn_ds_read_m32x16f16_alt(
+                (__attribute__((address_space(3))) __fp16*)(my_op_w + vl * 8), 0);
+            DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a_cur, a_nxt;
+            *(uint64_t*)&a_cur.x[0] = *(const uint64_t*)(pd_r);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            load_op_hg(do_desc, 0);
+            prefetch_win_pd(p_ws, dt, pd_regs);
+            DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+            *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+            *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+#pragma unroll
+            for (int f = 0; f < KB_WIN; ++f) {
+                if (f + 1 < KB_WIN) *(uint64_t*)&a_nxt.x[0] = *(const uint64_t*)(pd_r + (f + 1) * (16 * H_PAD));
+                du_mma_sync(acc[f][0], a_cur, b0, acc[f][0]);
+                du_mma_sync(acc[f][1], a_cur, b1, acc[f][1]);
+                a_cur = a_nxt;
+            }
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        csa2_bar();
+        store_win_pd(pd_regs);
+        csa2_bar();
+
+#pragma unroll
+        for (int hg = 0; hg < HG - 1; ++hg) {
+            run_win_mma_overlap(hg, do_desc, hg + 1, true);
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        }
+        {
+            const int hg      = HG - 1;
+            const int sw_col4 = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+            const hbf16* pd_r = pd_lds_w + r * H_PAD + sw_col4;
+            auto v            = __builtin_amdgcn_ds_read_m32x16f16_alt(
+                (__attribute__((address_space(3))) __fp16*)(my_op_w + vl * 8), 0);
+            DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a_cur, a_nxt;
+            *(uint64_t*)&a_cur.x[0] = *(const uint64_t*)(pd_r);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (dt + 1 < q_loc1) {
+                load_op_hg(csa2_make_desc(q_chunk + (size_t)(dt + 1) * H * D), 0);
+                prefetch_win_pd(dl_ws, dt + 1, pd_regs);
+            }
+            DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+            *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+            *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+#pragma unroll
+            for (int f = 0; f < KB_WIN; ++f) {
+                if (f + 1 < KB_WIN) *(uint64_t*)&a_nxt.x[0] = *(const uint64_t*)(pd_r + (f + 1) * (16 * H_PAD));
+                du_mma_sync(acc[f][0], a_cur, b0, acc[f][0]);
+                du_mma_sync(acc[f][1], a_cur, b1, acc[f][1]);
+                a_cur = a_nxt;
+            }
+        }
+        if (dt + 1 < q_loc1) {
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            csa2_bar();
+            store_win_pd(pd_regs);
+            csa2_bar();
+        }
+    }
+
+#pragma unroll
+    for (int f = 0; f < KB_WIN; ++f) {
+        if (f < f_hi) {
+            const int rel = k_rel0 + f * 16 + r;
+            if (rel <= max_k) {
+                float* dst = dkv_float + (size_t)(base + rel) * D + d_half * 256 + wave * 32 + 4 * g;
+                csa2_atomic_add_f32x4(dst + 0, acc[f][0].x[0], acc[f][0].x[1], acc[f][0].x[2], acc[f][0].x[3]);
+                csa2_atomic_add_f32x4(dst + 16, acc[f][1].x[0], acc[f][1].x[1], acc[f][1].x[2], acc[f][1].x[3]);
+            }
+        }
+    }
+#else
+    (void)q_chunk; (void)dout_chunk; (void)p_ws; (void)dl_ws; (void)dkv_float; (void)flags; (void)t0; (void)Tc; (void)base;
+#endif
+}
+
+// Kernel 6e: High-occupancy 1-CTA Full-D=512 Swizzled Query-Centric Compressed dKV (O(S*K), ZERO inv_comp!).
+// - Reads p_ws + dl_ws ONCE per query (NOT 2x), handles compressed [0..511] when flags[0]==0 (CSA2 window handled
+//   by dkv_win_chunk), or all [0..639] when flags[0]!=0 (built-in arbitrary-index fallback!).
+// - Interleaves per-column FP32 atomicAdd behind the next D-column's MFMAs (hides atomic latency, keeps 1 acc live!).
+// - Grid: dim3(Tc) (reverse t for causal balance), 512 threads (8 waves, 64 D-cols/wave), 0%-BC swizzled LDS!
+template<int H, bool FALLBACK_ONLY = false>
+__global__ void __launch_bounds__(512, 1)
+    csa2_fast_dkv_comp_q_kernel(const bf16* __restrict__ q_chunk, const bf16* __restrict__ dout_chunk,
+                                const bf16* __restrict__ p_ws, const bf16* __restrict__ dl_ws,
+                                const int* __restrict__ idxs_chunk, float* __restrict__ dkv_float,
+                                const int* __restrict__ flags, int Tc, int T_kv) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if constexpr (FALLBACK_ONLY) {
+        if (flags[0] == 0) return;
+    }
+    constexpr int D       = 512;
+    constexpr int K       = 640;
+    constexpr int HG      = (H + 15) / 16;
+    constexpr int H_PAD   = HG * 16;
+    constexpr int C4_MASK = (H_PAD >> 2) - 1;
+    constexpr int H8_CNT  = H >> 3;
+    constexpr int H8_PAD  = H_PAD >> 3;
+    constexpr int P_ELEMS = 32 * H_PAD;        // 2048 for H=64, 1024 for H=32, 512 for H=16/8
+    constexpr int B_ELEMS = 2 * P_ELEMS;       // p + dl per buffer
+
+    const int t    = Tc - 1 - (int)blockIdx.x;
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);  // 0..7 (64 D-cols/wave)
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+
+    extern __shared__ char smem_raw[];
+    hbf16* stage_lds = (hbf16*)(smem_raw + 0);      // 16384 B (op0/op1 in prologue, double-buffered p+dl in main loop)
+    int* idx_lds     = (int*)(smem_raw + 16384);    // 2560 B (640 int32)
+
+    const int n_kt32 = (flags[0] == 0) ? 16 : 20;
+    const int n_keys = n_kt32 * 32;
+    const int* irow  = idxs_chunk + (size_t)t * K;
+    for (int i = threadIdx.x; i < n_keys; i += 512) idx_lds[i] = irow[i];
+
+    // Prologue: load Q[t, :, wave*64..+64] and dO[t, :, wave*64..+64] once into registers (4 slabs/wave).
+    int q_base_off;
+    int hrow_dma;
+    {
+        const int flat = lane * 8;
+        const int unsw = flat ^ (((flat >> 6) & 7) << 3);
+        hrow_dma       = unsw >> 5;  // 0..15
+        q_base_off     = (hrow_dma * D + wave * 64 + (unsw & 31)) * 2;
+    }
+    const int vl       = lane ^ ((lane >> 3) & 7);
+    hbf16* my_op0      = stage_lds + (wave * 2 + 0) * 512;  // 0..16383 B (2 x 512 hbf16 per wave!)
+    hbf16* my_op1      = stage_lds + (wave * 2 + 1) * 512;
+    const csa2_i4 q_d  = csa2_make_desc(q_chunk + (size_t)t * H * D);
+    const csa2_i4 do_d = csa2_make_desc(dout_chunk + (size_t)t * H * D);
+
+    DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> qq[HG][4], dd[HG][4];
+    auto load_pair_4 = [&](const csa2_i4& desc, int hg, DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> out_f[4]) {
+        const int base_off = (hg * 16 + hrow_dma < H) ? (q_base_off + hg * (16 * D * 2)) : (int)0x80000000u;
+        csa2_lds_load_u4(desc, base_off, my_op0);
+        csa2_lds_load_u4(desc, base_off == (int)0x80000000u ? base_off : (base_off + 64), my_op1);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        auto v0 = __builtin_amdgcn_ds_read_m32x16f16_alt(
+            (__attribute__((address_space(3))) __fp16*)(my_op0 + vl * 8), 0);
+        auto v1 = __builtin_amdgcn_ds_read_m32x16f16_alt(
+            (__attribute__((address_space(3))) __fp16*)(my_op1 + vl * 8), 0);
+        *(uint64_t*)&out_f[0].x[0] = ((const uint64_t*)&v0)[0];
+        *(uint64_t*)&out_f[1].x[0] = ((const uint64_t*)&v0)[1];
+        *(uint64_t*)&out_f[2].x[0] = ((const uint64_t*)&v1)[0];
+        *(uint64_t*)&out_f[3].x[0] = ((const uint64_t*)&v1)[1];
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    };
+#pragma unroll
+    for (int s = 0; s < HG; ++s) {
+        load_pair_4(q_d, s, qq[s]);
+        load_pair_4(do_d, s, dd[s]);
+    }
+    __syncthreads();  // Release stage_lds + ensure idx_lds visible
+
+    // Double-buffered coalesced NT loads of p_ws + dl_ws for 32 keys per iteration (<= 1 u4 per thread!).
+    constexpr int TOTAL_U4 = 2 * 32 * H8_PAD;
+    const bool ld_active   = (threadIdx.x < TOTAL_U4);
+    const int half_f       = threadIdx.x / (32 * H8_PAD);
+    const int rem_ld       = threadIdx.x - half_f * (32 * H8_PAD);
+    const int kl_load      = rem_ld / H8_PAD;
+    const int h8_load      = rem_ld % H8_PAD;
+    const bf16* src_w      = half_f ? dl_ws : p_ws;
+
+    auto load_pd = [&](int kt32) -> csa2_u4 {
+        if (ld_active && h8_load < H8_CNT) {
+            return csa2_nt_load_u4(src_w + ((size_t)t * K + kt32 * 32 + kl_load) * H + h8_load * 8);
+        }
+        return csa2_u4{0, 0, 0, 0};
+    };
+    auto store_pd = [&](hbf16* buf, csa2_u4 x) {
+        if (ld_active) {
+            csa2_store_swizzled_h8_pad<H_PAD>(buf + half_f * P_ELEMS, kl_load, h8_load, x);
+        }
+    };
+
+    csa2_u4 next_x = load_pd(0);
+    store_pd(stage_lds, next_x);
+    csa2_bar();
+
+#pragma unroll 1
+    for (int kt32 = 0; kt32 < n_kt32; ++kt32) {
+        if (kt32 + 1 < n_kt32) next_x = load_pd(kt32 + 1);
+        hbf16* cur_buf  = stage_lds + (kt32 & 1) * B_ELEMS;
+        hbf16* next_buf = stage_lds + ((kt32 + 1) & 1) * B_ELEMS;
+
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int key = idx_lds[kt32 * 32 + sub * 16 + r];
+            if (!__builtin_amdgcn_readfirstlane(__any(key >= 0 && key < T_kv))) continue;
+            const hbf16* p_sub = cur_buf + sub * 16 * H_PAD;
+            const hbf16* d_sub = cur_buf + P_ELEMS + sub * 16 * H_PAD;
+            DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> pa[HG], da[HG];
+#pragma unroll
+            for (int hg = 0; hg < HG; ++hg) {
+                const int sw_col4      = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+                *(uint64_t*)&pa[hg].x[0] = *(const uint64_t*)(p_sub + r * H_PAD + sw_col4);
+                *(uint64_t*)&da[hg].x[0] = *(const uint64_t*)(d_sub + r * H_PAD + sw_col4);
+            }
+            const bool valid_key = (key >= 0 && key < T_kv);
+            float* dst_base      = valid_key ? (dkv_float + (size_t)key * D + wave * 64 + 4 * g) : nullptr;
+            // Column-interleaved MFMA + atomicAdd_f32x4: hides atomic latency behind the next column's MFMAs!
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                DUFragment<accumulator, 16, 16, 16, float> acc;
+                du_fill_fragment(acc, 0.0f);
+#pragma unroll
+                for (int hg = 0; hg < HG; ++hg) {
+                    du_mma_sync(acc, pa[hg], dd[hg][j], acc);
+                    du_mma_sync(acc, da[hg], qq[hg][j], acc);
+                }
+                if (valid_key) {
+                    csa2_atomic_add_f32x4(dst_base + j * 16, acc.x[0], acc.x[1], acc.x[2], acc.x[3]);
+                }
+            }
+        }
+        if (kt32 + 1 < n_kt32) {
+            store_pd(next_buf, next_x);
+            csa2_bar();
+        }
+    }
+#else
+    (void)q_chunk; (void)dout_chunk; (void)p_ws; (void)dl_ws; (void)idxs_chunk; (void)dkv_float; (void)flags; (void)Tc; (void)T_kv;
+#endif
+}
+
 // Kernel 7: Unswizzle + cast ALL FP32 even/odd slab dkv_float[0..T_kv) -> BF16 dkv (16B uint4 stores).
 __global__ void __launch_bounds__(256)
     csa2_fast_cast_dkv_kernel(const float* __restrict__ dkv_float, bf16* __restrict__ dkv, size_t n8) {
@@ -1845,19 +2943,94 @@ __global__ void __launch_bounds__(512)
 
 namespace ftrain {
 
-std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int kv_tokens) noexcept {
-    const std::uint64_t base = static_cast<std::uint64_t>(kv_tokens - tokens);
-    std::uint64_t bytes      = 0;
-    const auto add           = [&](std::uint64_t sz) {
+static constexpr int kCsa2FastChunkT = 4096;
+
+static inline bool csa2FastUseDenseInv(int tokens, int heads, int kv_tokens) noexcept {
+    const int base = kv_tokens - tokens;
+    return heads == 64 && base > 0 && base <= 2048;
+}
+
+static inline bool csa2FastUseChunkInvH(int tokens, int heads, int kv_tokens) noexcept {
+    const int base = kv_tokens - tokens;
+    return heads < 64 && base > 0 && base <= 4096;
+}
+
+std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int heads, int kv_tokens) noexcept {
+    const std::uint64_t base  = static_cast<std::uint64_t>(kv_tokens - tokens);
+    const bool dense_inv      = csa2FastUseDenseInv(tokens, heads, kv_tokens);
+    const bool single_shot    = dense_inv && tokens <= 8192;
+    const bool chunk_inv_h    = !single_shot && csa2FastUseChunkInvH(tokens, heads, kv_tokens);
+    const std::uint64_t t_ws  = single_shot ? static_cast<std::uint64_t>(tokens)
+                                            : static_cast<std::uint64_t>(tokens < kCsa2FastChunkT ? tokens : kCsa2FastChunkT);
+    std::uint64_t bytes       = 0;
+    const auto add            = [&](std::uint64_t sz) {
         bytes = (bytes + 255) & ~std::uint64_t{255};
         bytes += sz;
     };
-    add(64);                                                            // flags
-    add(static_cast<std::uint64_t>(tokens) * base * sizeof(uint16_t));  // inv_comp
-    add(static_cast<std::uint64_t>(kv_tokens) * 512 * sizeof(float));   // dkv_float
-    add(static_cast<std::uint64_t>(tokens) * 640 * 64 * sizeof(bf16));  // p_ws  (335 MB)
-    add(static_cast<std::uint64_t>(tokens) * 640 * 64 * sizeof(bf16));  // dl_ws (335 MB)
+    add(64);                                                                             // flags
+    if (single_shot || chunk_inv_h) add(t_ws * base * sizeof(uint16_t));                 // inv_comp (<= 32 MB)
+    add(static_cast<std::uint64_t>(kv_tokens) * 512 * sizeof(float));                    // dkv_float
+    add(t_ws * 640 * static_cast<std::uint64_t>(heads) * sizeof(bf16));                  // p_ws
+    add(t_ws * 640 * static_cast<std::uint64_t>(heads) * sizeof(bf16));                  // dl_ws
     return bytes;
+}
+
+template<int H_FIXED, bool EMIT_TARGET>
+static void launchChunkH(hipStream_t stream, const bf16* q_c, const bf16* kv, const bf16* out_c, const bf16* dout_c,
+                         const float* lse_c, const float* attn_sink, const int* idx_c, const float* ilse_c,
+                         const uint16_t* sc_c, bf16* p_ws, bf16* dl_ws, bf16* dq_c, float* dsink, float* tgt_c,
+                         uint16_t* inv_comp, float* dkv_float, int* flags, int t0, int Tc, int T_kv, int base,
+                         float softmax_scale) {
+    if constexpr (H_FIXED == 64) {
+        if (sc_c != nullptr) {
+            constexpr int kStatsDqShm = 20992;
+            hipLaunchKernelGGL((csa2_fast_stats_dq_bk16_kernel<EMIT_TARGET>), dim3(Tc, 1), 256, kStatsDqShm, stream, kv,
+                               out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c, p_ws, dl_ws, dq_c, dsink, tgt_c,
+                               flags, Tc, T_kv, softmax_scale);
+        } else {
+            constexpr int kStatsShm = 17408;
+            hipLaunchKernelGGL((csa2_fast_stats_kernel<EMIT_TARGET>), dim3(Tc, 1), 256, kStatsShm, stream, q_c, kv,
+                               out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, p_ws, dl_ws, dsink, tgt_c, flags, Tc,
+                               T_kv, softmax_scale);
+            constexpr int kDqShm = 32768;
+            hipLaunchKernelGGL(csa2_fast_dq_kernel, dim3(Tc, 1), 512, kDqShm, stream, kv, dl_ws, idx_c, dq_c, Tc, T_kv);
+        }
+    } else {
+        constexpr int kSplitDShm = 20480;
+        if (sc_c != nullptr) {
+            hipLaunchKernelGGL((csa2_fast_stats_dq_bk16_splitd_kernel<H_FIXED, EMIT_TARGET, true>), dim3(Tc, 1), 256,
+                               kSplitDShm, stream, q_c, kv, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c, p_ws,
+                               dl_ws, dq_c, dsink, tgt_c, flags, Tc, T_kv, softmax_scale);
+        } else {
+            hipLaunchKernelGGL((csa2_fast_stats_dq_bk16_splitd_kernel<H_FIXED, EMIT_TARGET, false>), dim3(Tc, 1), 256,
+                               kSplitDShm, stream, q_c, kv, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, nullptr,
+                               p_ws, dl_ws, dq_c, dsink, tgt_c, flags, Tc, T_kv, softmax_scale);
+        }
+    }
+
+    constexpr int kCompQShm = 18944;
+    constexpr int kWinShm   = 26624;
+    if constexpr (H_FIXED < 64) {
+        if (inv_comp != nullptr && base > 0 && base <= 4096) {
+            hipLaunchKernelGGL(csa2_fast_classify_inv_chunk_kernel, dim3(Tc), 256, 0, stream, idx_c, inv_comp, flags, t0,
+                               Tc, base);
+            constexpr int kInvHShm = 16384 + 128 * ((H_FIXED + 15) / 16) * 16 * 2;
+            const int n_comp_kblk  = (base + 127) >> 7;
+            hipLaunchKernelGGL((csa2_fast_dkv_comp_inv_h_kernel<H_FIXED, 32>), dim3(n_comp_kblk * 2, (Tc + 31) / 32),
+                               512, kInvHShm, stream, q_c, dout_c, p_ws, dl_ws, inv_comp, dkv_float, flags, Tc, base);
+            hipLaunchKernelGGL((csa2_fast_dkv_win_chunk_kernel<H_FIXED, 16>), dim3(2, (Tc + 15) / 16), 512, kWinShm,
+                               stream, q_c, dout_c, p_ws, dl_ws, dkv_float, flags, t0, Tc, base);
+            hipLaunchKernelGGL((csa2_fast_dkv_comp_q_kernel<H_FIXED, true>), dim3(Tc), 512, kCompQShm, stream, q_c,
+                               dout_c, p_ws, dl_ws, idx_c, dkv_float, flags, Tc, T_kv);
+            return;
+        }
+    }
+
+    hipLaunchKernelGGL(csa2_fast_check_win_kernel, dim3((Tc + 1) / 2), 256, 0, stream, idx_c, flags, t0, Tc, base);
+    hipLaunchKernelGGL((csa2_fast_dkv_comp_q_kernel<H_FIXED, false>), dim3(Tc), 512, kCompQShm, stream, q_c, dout_c,
+                       p_ws, dl_ws, idx_c, dkv_float, flags, Tc, T_kv);
+    hipLaunchKernelGGL((csa2_fast_dkv_win_chunk_kernel<H_FIXED, 16>), dim3(2, (Tc + 15) / 16), 512, kWinShm, stream, q_c,
+                       dout_c, p_ws, dl_ws, dkv_float, flags, t0, Tc, base);
 }
 
 template<bool EMIT_TARGET>
@@ -1865,67 +3038,114 @@ static bool launchBf16SparseAttnBwdCsa2FastImpl(FTrainStream stream_handle, cons
                                                 const void* out, const void* dout, const float* lse,
                                                 const float* attn_sink, const int* topk_idxs, const float* index_lse,
                                                 const void* scores_fp16, void* dq, void* dkv, float* dsink,
-                                                float* target_out, void* workspace, int T, int T_kv,
+                                                float* target_out, void* workspace, int T, int H, int T_kv,
                                                 float softmax_scale) {
-    auto stream       = static_cast<hipStream_t>(stream_handle);
-    const int base    = T_kv - T;
-    auto* ws          = static_cast<unsigned char*>(workspace);
-    std::uint64_t off = 0;
-    const auto take   = [&](std::uint64_t sz) {
+    auto stream            = static_cast<hipStream_t>(stream_handle);
+    const int base         = T_kv - T;
+    const bool dense_inv   = csa2FastUseDenseInv(T, H, T_kv);
+    const bool single_shot = dense_inv && T <= 8192;
+    const bool chunk_inv_h = !single_shot && csa2FastUseChunkInvH(T, H, T_kv);
+    const int t_ws         = single_shot ? T : (T < kCsa2FastChunkT ? T : kCsa2FastChunkT);
+    auto* ws               = static_cast<unsigned char*>(workspace);
+    std::uint64_t off      = 0;
+    const auto take        = [&](std::uint64_t sz) {
         off                = (off + 255) & ~std::uint64_t{255};
         unsigned char* ptr = ws + off;
         off += sz;
         return ptr;
     };
     int* flags         = reinterpret_cast<int*>(take(64));
-    uint16_t* inv_comp = reinterpret_cast<uint16_t*>(take(static_cast<std::uint64_t>(T) * base * sizeof(uint16_t)));
+    uint16_t* inv_comp = (single_shot || chunk_inv_h)
+                             ? reinterpret_cast<uint16_t*>(take(static_cast<std::uint64_t>(t_ws) * base * sizeof(uint16_t)))
+                             : nullptr;
     float* dkv_float   = reinterpret_cast<float*>(take(static_cast<std::uint64_t>(T_kv) * 512 * sizeof(float)));
-    bf16* p_ws         = reinterpret_cast<bf16*>(take(static_cast<std::uint64_t>(T) * 640 * 64 * sizeof(bf16)));
-    bf16* dl_ws        = reinterpret_cast<bf16*>(take(static_cast<std::uint64_t>(T) * 640 * 64 * sizeof(bf16)));
+    bf16* p_ws         = reinterpret_cast<bf16*>(take(static_cast<std::uint64_t>(t_ws) * 640 * H * sizeof(bf16)));
+    bf16* dl_ws        = reinterpret_cast<bf16*>(take(static_cast<std::uint64_t>(t_ws) * 640 * H * sizeof(bf16)));
 
-    if (const hipError_t st = hipMemsetAsync(dsink, 0, 64 * sizeof(float), stream); st != hipSuccess) {
+    if (const hipError_t st = hipMemsetAsync(dsink, 0, static_cast<size_t>(H) * sizeof(float), stream);
+        st != hipSuccess) {
         throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Csa2Fast memset dsink failed: %s", hipGetErrorString(st));
     }
 
-    if (scores_fp16 != nullptr) {
-        // 1+2 FUSED (BK=16): Single-load 16 KB KV-in-LDS + 4.5 KB disjoint p/dl/tgt = 20992 B (41x512 B) -> FULL 3 CTAs/CU = 12 waves/CU!
-        // Also zeros flags[0] in CTA 0 so classify_inv below requires ZERO workspace hipMemsetAsync!
-        constexpr int kStatsDqShm = 20992;
-        hipLaunchKernelGGL((csa2_fast_stats_dq_bk16_kernel<EMIT_TARGET>), dim3(T, 1), 256, kStatsDqShm, stream,
-                           static_cast<const bf16*>(kv), static_cast<const bf16*>(out), static_cast<const bf16*>(dout),
-                           lse, attn_sink, topk_idxs, index_lse, static_cast<const uint16_t*>(scores_fp16), p_ws, dl_ws,
-                           static_cast<bf16*>(dq), dsink, target_out, flags, T, T_kv, softmax_scale);
+    if (single_shot) {
+        // ---- H=64, S <= 8192 (base <= 2048): exact locked 5K-19b dense-inv fast path (4K: 2.02x, 8K: dkv=6.6 ms!) ----
+        if (scores_fp16 != nullptr) {
+            constexpr int kStatsDqShm = 20992;
+            hipLaunchKernelGGL((csa2_fast_stats_dq_bk16_kernel<EMIT_TARGET>), dim3(T, 1), 256, kStatsDqShm, stream,
+                               static_cast<const bf16*>(kv), static_cast<const bf16*>(out),
+                               static_cast<const bf16*>(dout), lse, attn_sink, topk_idxs, index_lse,
+                               static_cast<const uint16_t*>(scores_fp16), p_ws, dl_ws, static_cast<bf16*>(dq), dsink,
+                               target_out, flags, T, T_kv, softmax_scale);
+        } else {
+            constexpr int kStatsShm = 17408;
+            hipLaunchKernelGGL((csa2_fast_stats_kernel<EMIT_TARGET>), dim3(T, 1), 256, kStatsShm, stream,
+                               static_cast<const bf16*>(q), static_cast<const bf16*>(kv), static_cast<const bf16*>(out),
+                               static_cast<const bf16*>(dout), lse, attn_sink, topk_idxs, index_lse, p_ws, dl_ws, dsink,
+                               target_out, flags, T, T_kv, softmax_scale);
+            constexpr int kDqShm = 32768;
+            hipLaunchKernelGGL(csa2_fast_dq_kernel, dim3(T, 1), 512, kDqShm, stream, static_cast<const bf16*>(kv), dl_ws,
+                               topk_idxs, static_cast<bf16*>(dq), T, T_kv);
+        }
+
+        hipLaunchKernelGGL(csa2_fast_classify_inv_kernel, dim3(T), 256, 0, stream, topk_idxs, inv_comp, dkv_float,
+                           flags, T, base, T_kv);
+
+        constexpr int kUnifiedDkvShm = 32768;
+        const int n_comp_kblk        = (base + 127) >> 7;
+        hipLaunchKernelGGL((csa2_fast_dkv_unified_kernel<16>), dim3((n_comp_kblk + 1) * 2, (T + 15) / 16), 512,
+                           kUnifiedDkvShm, stream, static_cast<const bf16*>(q), static_cast<const bf16*>(dout), p_ws,
+                           dl_ws, inv_comp, dkv_float, flags, T, base);
+
+        constexpr int kFbShm = 19968;
+        const int fb_grid    = T < 80 ? T : 80;
+        hipLaunchKernelGGL(csa2_fast_dkv_fallback_kernel, dim3(fb_grid, 1), 512, kFbShm, stream,
+                           static_cast<const bf16*>(q), static_cast<const bf16*>(dout), p_ws, dl_ws, topk_idxs,
+                           dkv_float, flags, T, T_kv);
     } else {
-        // 1. 4-wave 64-key h64-style ring-buffered stats + dsink (+ optional fused teacher target + zeros flags[0]!)
-        constexpr int kStatsShm = 17408;
-        hipLaunchKernelGGL((csa2_fast_stats_kernel<EMIT_TARGET>), dim3(T, 1), 256, kStatsShm, stream,
-                           static_cast<const bf16*>(q), static_cast<const bf16*>(kv), static_cast<const bf16*>(out),
-                           static_cast<const bf16*>(dout), lse, attn_sink, topk_idxs, index_lse, p_ws, dl_ws, dsink,
-                           target_out, flags, T, T_kv, softmax_scale);
-        // 2. 8-wave Split-D 64-key h64-style ring-buffered dQ (v=124, s=0, 16 waves/CU, 1.16 ms!)
-        constexpr int kDqShm = 32768;
-        hipLaunchKernelGGL(csa2_fast_dq_kernel, dim3(T, 1), 512, kDqShm, stream, static_cast<const bf16*>(kv), dl_ws,
-                           topk_idxs, static_cast<bf16*>(dq), T, T_kv);
+        // ---- Chunked O(S*K) bounded-memory path for long sequences (16K-64K) AND TP=2/4/8 (H=32,16,8) ----
+        const size_t zero_n4   = (size_t)T_kv * 128u;
+        const size_t zero_grid = std::min<size_t>((zero_n4 + 255u) / 256u, 4096u);
+        hipLaunchKernelGGL(csa2_fast_zero_dkv_kernel, dim3(zero_grid), 256, 0, stream, dkv_float, flags, zero_n4);
+
+        const auto* q_all      = static_cast<const bf16*>(q);
+        const auto* kv_all     = static_cast<const bf16*>(kv);
+        const auto* out_all    = static_cast<const bf16*>(out);
+        const auto* dout_all   = static_cast<const bf16*>(dout);
+        const auto* sc_all     = static_cast<const uint16_t*>(scores_fp16);
+        auto* dq_all           = static_cast<bf16*>(dq);
+        const int sc_h         = (H == 8) ? 16 : H;
+
+        for (int t0 = 0; t0 < T; t0 += kCsa2FastChunkT) {
+            const int Tc         = (T - t0 < kCsa2FastChunkT) ? (T - t0) : kCsa2FastChunkT;
+            const bf16* q_c      = q_all + (size_t)t0 * H * 512;
+            const bf16* out_c    = out_all + (size_t)t0 * H * 512;
+            const bf16* dout_c   = dout_all + (size_t)t0 * H * 512;
+            const float* lse_c   = lse + (size_t)t0 * H;
+            const int* idx_c     = topk_idxs + (size_t)t0 * 640;
+            const float* ilse_c  = index_lse ? (index_lse + (size_t)t0 * H) : nullptr;
+            const uint16_t* sc_c = sc_all ? (sc_all + (size_t)t0 * 640 * sc_h) : nullptr;
+            bf16* dq_c           = dq_all + (size_t)t0 * H * 512;
+            float* tgt_c         = target_out ? (target_out + (size_t)t0 * 512) : nullptr;
+
+            if (H == 64) {
+                launchChunkH<64, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c,
+                                              p_ws, dl_ws, dq_c, dsink, tgt_c, nullptr, dkv_float, flags, t0, Tc, T_kv,
+                                              base, softmax_scale);
+            } else if (H == 32) {
+                launchChunkH<32, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c,
+                                              p_ws, dl_ws, dq_c, dsink, tgt_c, inv_comp, dkv_float, flags, t0, Tc, T_kv,
+                                              base, softmax_scale);
+            } else if (H == 16) {
+                launchChunkH<16, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c,
+                                              p_ws, dl_ws, dq_c, dsink, tgt_c, inv_comp, dkv_float, flags, t0, Tc, T_kv,
+                                              base, softmax_scale);
+            } else {
+                launchChunkH<8, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c, sc_c,
+                                             p_ws, dl_ws, dq_c, dsink, tgt_c, inv_comp, dkv_float, flags, t0, Tc, T_kv,
+                                             base, softmax_scale);
+            }
+        }
     }
-
-    // 3. Fused zero(dkv_float + inv_comp) + classify CSA2 indices right BEFORE dkv_unified so inv_comp stays hot in L2!
-    hipLaunchKernelGGL(csa2_fast_classify_inv_kernel, dim3(T), 256, 0, stream, topk_idxs, inv_comp, dkv_float, flags, T,
-                       base, T_kv);
-
-    // 4. UNIFIED KB_COMP=8 (untouched double-buffered op_lds0+1, 16 waves/CU) + Single-CTA KB_WIN=9 (144 keys ->
-    //    (n_comp+1)*2 = 18 CTAs/qgrp instead of 20 -> -0.54 GB L2 Q+dO reads while keeping Q+dO hot in L2!)
-    constexpr int kUnifiedDkvShm = 32768;
-    const int n_comp_kblk        = (base + 127) >> 7;
-    hipLaunchKernelGGL((csa2_fast_dkv_unified_kernel<16>), dim3((n_comp_kblk + 1) * 2, (T + 15) / 16), 512,
-                       kUnifiedDkvShm, stream, static_cast<const bf16*>(q), static_cast<const bf16*>(dout), p_ws, dl_ws,
-                       inv_comp, dkv_float, flags, T, base);
-
-    // 5. Guarded persistent fallback for arbitrary non-CSA2 indices (only <=80 CTAs -> ~2 us no-op on CSA2!)
-    constexpr int kFbShm = 19968;
-    const int fb_grid    = T < 80 ? T : 80;
-    hipLaunchKernelGGL(csa2_fast_dkv_fallback_kernel, dim3(fb_grid, 1), 512, kFbShm, stream,
-                       static_cast<const bf16*>(q), static_cast<const bf16*>(dout), p_ws, dl_ws, topk_idxs, dkv_float,
-                       flags, T, T_kv);
 
     // 7. Single unswizzle + cast FP32 dkv_float[0..T_kv) -> BF16 dkv
     const size_t total_n8 = (size_t)T_kv * (512 / 8);
@@ -1940,10 +3160,10 @@ static bool launchBf16SparseAttnBwdCsa2FastImpl(FTrainStream stream_handle, cons
 
 bool launchBf16SparseAttnBwdCsa2Fast(FTrainStream stream_handle, const void* q, const void* kv, const void* out,
                                      const void* dout, const float* lse, const float* attn_sink, const int* topk_idxs,
-                                     void* dq, void* dkv, float* dsink, void* workspace, int T, int T_kv,
+                                     void* dq, void* dkv, float* dsink, void* workspace, int T, int H, int T_kv,
                                      float softmax_scale) {
     return launchBf16SparseAttnBwdCsa2FastImpl<false>(stream_handle, q, kv, out, dout, lse, attn_sink, topk_idxs,
-                                                      nullptr, nullptr, dq, dkv, dsink, nullptr, workspace, T, T_kv,
+                                                      nullptr, nullptr, dq, dkv, dsink, nullptr, workspace, T, H, T_kv,
                                                       softmax_scale);
 }
 
@@ -1951,25 +3171,28 @@ bool launchBf16SparseAttnBwdCsa2Fast(FTrainStream stream_handle, const void* q, 
 
 extern "C" {
 
-FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastQueryWorkspace(int tokens, int kv_tokens,
+FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastQueryWorkspace(int tokens, int heads, int kv_tokens,
                                                                   uint64_t* workspace_bytes) {
-    if (!workspace_bytes || tokens <= 0 || kv_tokens <= tokens) return FTRAIN_STATUS_INVALID_ARGUMENT;
-    *workspace_bytes = ftrain::getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens, kv_tokens);
+    if (!workspace_bytes || tokens <= 0 || kv_tokens <= tokens ||
+        !(heads == 64 || heads == 32 || heads == 16 || heads == 8)) {
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    *workspace_bytes = ftrain::getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens, heads, kv_tokens);
     return FTRAIN_STATUS_SUCCESS;
 }
 
 FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastWithTarget(
     const void* q, const void* kv, const void* out, const void* dout, const float* lse, const float* attn_sink,
     const int* topk_idxs, const float* index_lse, void* dq, void* dkv, float* dsink, float* target_out, void* workspace,
-    int T, int T_kv, float softmax_scale, FTrainStream stream) {
+    int T, int H, int T_kv, float softmax_scale, FTrainStream stream) {
     if (!q || !kv || !out || !dout || !lse || !attn_sink || !topk_idxs || !index_lse || !dq || !dkv || !dsink ||
-        !target_out || !workspace || T <= 0 || T_kv <= T) {
+        !target_out || !workspace || T <= 0 || T_kv <= T || !(H == 64 || H == 32 || H == 16 || H == 8)) {
         return FTRAIN_STATUS_INVALID_ARGUMENT;
     }
     try {
         ftrain::launchBf16SparseAttnBwdCsa2FastImpl<true>(stream, q, kv, out, dout, lse, attn_sink, topk_idxs,
                                                           index_lse, nullptr, dq, dkv, dsink, target_out, workspace, T,
-                                                          T_kv, softmax_scale);
+                                                          H, T_kv, softmax_scale);
         return FTRAIN_STATUS_SUCCESS;
     } catch (...) {
         return FTRAIN_STATUS_INTERNAL_ERROR;
@@ -1979,15 +3202,15 @@ FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastWithTarget(
 FTRAIN_API FTrainStatus ftrainSparseAttnBwdCsa2FastFromScoresWithTarget(
     const void* q, const void* kv, const void* out, const void* dout, const float* lse, const float* attn_sink,
     const int* topk_idxs, const float* index_lse, const void* scores_fp16, void* dq, void* dkv, float* dsink,
-    float* target_out, void* workspace, int T, int T_kv, float softmax_scale, FTrainStream stream) {
+    float* target_out, void* workspace, int T, int H, int T_kv, float softmax_scale, FTrainStream stream) {
     if (!q || !kv || !out || !dout || !lse || !attn_sink || !topk_idxs || !index_lse || !scores_fp16 || !dq || !dkv ||
-        !dsink || !target_out || !workspace || T <= 0 || T_kv <= T) {
+        !dsink || !target_out || !workspace || T <= 0 || T_kv <= T || !(H == 64 || H == 32 || H == 16 || H == 8)) {
         return FTRAIN_STATUS_INVALID_ARGUMENT;
     }
     try {
         ftrain::launchBf16SparseAttnBwdCsa2FastImpl<true>(stream, q, kv, out, dout, lse, attn_sink, topk_idxs,
                                                           index_lse, scores_fp16, dq, dkv, dsink, target_out, workspace,
-                                                          T, T_kv, softmax_scale);
+                                                          T, H, T_kv, softmax_scale);
         return FTRAIN_STATUS_SUCCESS;
     } catch (...) {
         return FTRAIN_STATUS_INTERNAL_ERROR;
