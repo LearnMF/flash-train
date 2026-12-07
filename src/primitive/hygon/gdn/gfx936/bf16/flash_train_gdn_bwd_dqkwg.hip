@@ -30,6 +30,9 @@ constexpr int kC       = 64;
 constexpr int kThreads = 256;
 constexpr int kVB      = 32;  // V columns per pass
 
+__device__ __forceinline__ void lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 __device__ __forceinline__ float wave_sum(float x) {
 #pragma unroll
@@ -162,34 +165,18 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
             const int e  = tid + i * kThreads;
             const int vr = e / kCPS, cm = e % kCPS, p = cm >> 2, mm = cm & 3;
             const int rbase = 2 * p * 16 + mm;
-            unsigned hp[8];
 #pragma unroll
             for (int jj = 0; jj < 8; ++jj) {
-                const unsigned v0 = xh[i][jj];
-                s1               += bf2f(static_cast<unsigned short>(v0)) * bf2f(xdh[i][jj]);
-                hp[jj]            = v0 | (__shfl_xor(v0, SHFL_VR, 64) << 16);
+                s1 += bf2f(xh[i][jj]) * bf2f(xdh[i][jj]);
             }
             asm volatile("" : "+v"(s1));
-            if ((vr & 1) == 0) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int off0                                 = swz32(rbase + 4 * j, vr);
-                    *reinterpret_cast<unsigned*>(sHT + off0)       = hp[j];
-                    *reinterpret_cast<unsigned*>(sHT + off0 + 512) = hp[j + 4];
-                }
-            }
-#pragma unroll
-            for (int jj = 0; jj < 8; ++jj) {
-                const unsigned v0 = xdh[i][jj];
-                hp[jj]            = v0 | (__shfl_xor(v0, SHFL_VR, 64) << 16);
-            }
-            if ((vr & 1) == 0) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int off0                                 = swz32(rbase + 4 * j, vr);
-                    *reinterpret_cast<unsigned*>(sDT + off0)       = hp[j];
-                    *reinterpret_cast<unsigned*>(sDT + off0 + 512) = hp[j + 4];
-                }
+            for (int j = 0; j < 4; ++j) {
+                const int off0   = swz32(rbase + 4 * j, vr);
+                sHT[off0]        = xh[i][j];
+                sHT[off0 + 512]  = xh[i][j + 4];
+                sDT[off0]        = xdh[i][j];
+                sDT[off0 + 512]  = xdh[i][j + 4];
             }
         }
     };
@@ -250,14 +237,14 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
 
 #pragma unroll 1
     for (int sp = 0; sp < NP; ++sp) {
-        if (sp > 0) __syncthreads();
+        if (sp > 0) lds_barrier();
         stage_pass();
         asm volatile("" ::: "memory");  // release old x* VGPRs before issuing next pass loads
         if (sp + 1 < NP) load_pass(sp + 1);
-        __syncthreads();
+        lds_barrier();  // overlap load_pass(sp+1) with compute_pass() (no vmcnt(0)!)
         compute_pass();
     }
-    __syncthreads();  // Phase 1 tiles dead
+    lds_barrier();  // Phase 1 tiles dead
 
     // Issue q/k half 0 loads after Phase 1 dies (overlaps with dw store + ds build, saves 16 VGPRs at peak!).
     load_qk_half(0);
@@ -306,30 +293,19 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
         dqacc[tk] *= et;
         dkacc[tk] *= ek;
     }
-    __syncthreads();  // all waves finished dw store (sOut free) & sDSs written
+    lds_barrier();  // all waves finished dw store (sOut free) & sDSs written; q/k half 0 still overlaps!
 
     auto stage_t64 = [&](unsigned short* dstT, const u16x8* x, const float* rstd_s, bool permuted) {
 #pragma unroll
         for (int i = 0; i < NQ64; ++i) {
-            const int e    = tid + i * kThreads;
-            const int s    = e / kCPS64, cm = e % kCPS64, p = cm >> 2, mm = cm & 3;
-            const int col  = permuted ? ((s & ~15) | ((s & 3) << 2) | ((s >> 2) & 3)) : s;
-            const float r  = rstd_s ? rstd_s[s] : 1.0f;
-            const int shfl = permuted ? 32 : 8;
-            const bool wr  = permuted ? ((s & 4) == 0) : ((s & 1) == 0);
-            unsigned wp[8];
+            const int e   = tid + i * kThreads;
+            const int s   = e / kCPS64, cm = e % kCPS64, p = cm >> 2, mm = cm & 3;
+            const int col = permuted ? ((s & ~15) | ((s & 3) << 2) | ((s >> 2) & 3)) : s;
+            const float r = rstd_s ? rstd_s[s] : 1.0f;
 #pragma unroll
             for (int jj = 0; jj < 8; ++jj) {
-                const unsigned v0 = rstd_s ? static_cast<unsigned>(f2bf(bf2f(x[i][jj]) * r))
-                                           : static_cast<unsigned>(x[i][jj]);
-                wp[jj]            = v0 | (__shfl_xor(v0, shfl, 64) << 16);
-            }
-            if (wr) {
-#pragma unroll
-                for (int jj = 0; jj < 8; ++jj) {
-                    const int row = (2 * p + (jj >> 2)) * 16 + mm + 4 * (jj & 3);
-                    *reinterpret_cast<unsigned*>(dstT + row * KTS + col) = wp[jj];
-                }
+                const unsigned short val = rstd_s ? f2bf(bf2f(x[i][jj]) * r) : x[i][jj];
+                dstT[((2 * p + (jj >> 2)) * 16 + mm + 4 * (jj & 3)) * KTS + col] = val;
             }
         }
     };
@@ -346,7 +322,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
         stage_t64(sKT, xk, k_rstd ? sKr : nullptr, true);
         stage_t64(sQT, xq, q_rstd ? sQr : nullptr, false);
         if (ks + 1 < kHalfK) load_qk_half(ks + 1);
-        __syncthreads();
+        lds_barrier();  // overlap load_qk_half(1) with ks=0 mmacs (no vmcnt(0)!)
 
         const int tk0 = ks * 4;
 #pragma unroll
@@ -391,7 +367,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
                 qn_pack0[lt][1] = static_cast<unsigned>(qb[2]) | (static_cast<unsigned>(qb[3]) << 16);
             }
         }
-        if (ks + 1 < kHalfK) __syncthreads();
+        if (ks + 1 < kHalfK) lds_barrier();
     }
 
     dgl = wave_sum(dgl);
@@ -421,7 +397,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
             }
         }
     }
-    __syncthreads();  // sRed ready; all waves done reading sQT -> sOut free
+    lds_barrier();  // sRed ready; all waves done reading sQT -> sOut free
 
     if (hq == 0) {
         float dgr = dot_q - dot_k;

@@ -31,6 +31,9 @@ constexpr int kC       = 64;
 constexpr int kThreads = 256;
 constexpr float kLog2e = 1.4426950408889634f;
 
+__device__ __forceinline__ void lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 // ============================================================================ intra
@@ -149,15 +152,14 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
     load_tile<K>(kreg, k + (row0 * H + hk) * K, static_cast<std::size_t>(H) * K, tid);
     load_tile<V>(vreg, v + (row0 * HV + hv) * V, static_cast<std::size_t>(HV) * V, tid);
 
-    // ---- stage k, gates ----
+    // ---- stage k directly from kreg (eliminates duplicate global read of k!), gates ----
     {
-        const uint16_t* kp = k + (row0 * H + hk) * K;
-        constexpr int PER  = K / 8;
-        for (int e = tid; e < kC * PER; e += kIT) {
-            const int t = e / PER, c = (e % PER) * 8;
-            const u16x8 x = *reinterpret_cast<const u16x8*>(kp + static_cast<std::size_t>(t) * H * K + c);
-            *reinterpret_cast<u16x4*>(sK + t * KS + c)     = u16x4{x[0], x[1], x[2], x[3]};
-            *reinterpret_cast<u16x4*>(sK + t * KS + c + 4) = u16x4{x[4], x[5], x[6], x[7]};
+        if (tid < 16 * (K / 4)) {
+            const int sq = (tid & 3) | (((tid >> 5) & 3) << 2);
+            const int nq = ((tid >> 2) & 7) | ((tid >> 7) << 3);
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                *reinterpret_cast<u16x4*>(sK + (sq * 4 + r) * KS + nq * 4) = kreg.x[r];
         }
         if (wave == 0) {
             float x = g[(row0 + lane) * HV + hv] * kLog2e;
@@ -175,7 +177,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             gc_out[(row0 + lane) * HV + hv] = x;
         }
     }
-    __syncthreads();
+    lds_barrier();  // vreg loads keep overlapping across M + solve + w GEMM!
 
     // ---- M = strict_tril(beta_i 2^(gc_i-gc_j) k_i.k_j): one 16x16 tile per wave ----
     {
@@ -188,7 +190,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             for (int k0 = 0; k0 < K; k0 += 16)
                 acc = mmac(*reinterpret_cast<const v4s*>(ap + k0), *reinterpret_cast<const v4s*>(bp + k0), acc);
         }
-        __syncthreads();  // sK is overwritten by X below
+        lds_barrier();  // sK is overwritten by X below; vreg still overlaps!
         if (tn <= tm) {
             const int r    = tm * 16 + lo;
             const float br = sB[r] * sKr[r], gr = sGc[r];
@@ -199,7 +201,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             }
         }
     }
-    __syncthreads();
+    lds_barrier();
 
     // X holds Inv^T ([col][row]) in its diagonal + upper tiles, so it is directly the
     // [n][k] B operand of Inv_mj; sD keeps the diagonal blocks in normal layout for Inv_ii.
@@ -220,7 +222,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             sD[blk * 256 + i * 16 + j]      = col[i];
         }
     }
-    __syncthreads();
+    lds_barrier();
 
     // ---- off-diagonal block rows (tf32 mmac): Inv_ij = -Inv_ii sum_{m=j}^{i-1} M_im Inv_mj ----
     // One wave per block column bj.  X^T = (sum_m M_im Inv_mj)^T is staged in sX.
@@ -253,7 +255,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             __builtin_amdgcn_wave_barrier();
         }
     }
-    __syncthreads();
+    lds_barrier();
 
     // ---- Inv rows of this wave's output tile -> bf16 A fragments, kept in registers ----
     // wave -> (tm = wave & 3, tn = wave >> 2 + 4 r); Inv[t][s] = X[s][t], zero for s-block > t-block.
@@ -267,12 +269,6 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             for (int e = 0; e < 4; ++e) afr[bs][e] = f2bf(sXm[(bs * 16 + hi4 + e) * XS + atm * 16 + lo]);
         }
     }
-    // A (optional output): (I+M)^-1 is lower triangular, so afr of row tile atm has the blocks
-    // bs <= atm non-zero.  Those are packed into the solver scratch sRB (dead since the
-    // off-diagonal phase; 6 KB, row stride 16(atm+1)+8 elements), which needs no extra barrier
-    // before the existing one below; each thread then writes one 16-byte piece of a row and the
-    // blocks above the diagonal are written as zeros.  8-byte fragment stores straight from the
-    // registers left only 32 B contiguous per row (+0.46 ms at llm32k).
     unsigned short* sAp = reinterpret_cast<unsigned short*>(sRB);
     static_assert((128 * 3 * (3 + 2) + 16 * (16 * 4 + 8)) * 2 <= 7 * 256 * 4, "A staging fits sRB");
     if constexpr (WRITE_A) {
@@ -283,7 +279,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
                 if (bs <= atm) *reinterpret_cast<v4s*>(rp + bs * 16) = afr[bs];
         }
     }
-    __syncthreads();  // X is dead; its region becomes kb^T
+    lds_barrier();  // X is dead; its region becomes kb^T
     if constexpr (WRITE_A) {
         if (tid < kC * (kC / 8)) {
             const int t = tid / 8, j = tid % 8, ta = t >> 4, bs = j >> 1;
@@ -294,7 +290,8 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
         }
     }
 
-    // ---- out[t][n] = sum_s Inv[t][s] T[n][s]; acc held in registers, then staged into sKO ----
+    // ---- out[t][n] = sum_s Inv[t][s] T[n][s]: fl B-mapping -> u16x4 (ds_write_b64) into sKO! ----
+    const int fl = 4 * (lo & 3) + (lo >> 2);
     auto gemm_out = [&](auto nn) {
         constexpr int NN = decltype(nn)::value;
         constexpr int R  = NN / 64;
@@ -302,18 +299,17 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             acc[r]                   = v4f{0.f, 0.f, 0.f, 0.f};
-            const unsigned short* bp = sT + (((wave >> 2) + 4 * r) * 16 + lo) * BS + hi4;
+            const unsigned short* bp = sT + (((wave >> 2) + 4 * r) * 16 + fl) * BS + hi4;
 #pragma unroll
             for (int bs = 0; bs < 4; ++bs)
                 if (bs <= atm) acc[r] = mmac(afr[bs], *reinterpret_cast<const v4s*>(bp + bs * 16), acc[r]);
         }
-        __syncthreads();  // kb^T / vb^T is overwritten by the staging tile
+        lds_barrier();  // kb^T / vb^T is overwritten by the staging tile
 #pragma unroll
         for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int q = 0; q < 4; ++q)
-                sKO[(atm * 16 + lo) * OS + ((wave >> 2) + 4 * r) * 16 + hq + 4 * q] = f2bf(acc[r][q]);
-        __syncthreads();
+            *reinterpret_cast<u16x4*>(sKO + (atm * 16 + lo) * OS + ((wave >> 2) + 4 * r) * 16 + hi4) =
+                u16x4{f2bf(acc[r][0]), f2bf(acc[r][1]), f2bf(acc[r][2]), f2bf(acc[r][3])};
+        lds_barrier();
     };
     auto store_rows = [&](uint16_t* dst, int NN) {
         const int per = NN / 8;
@@ -325,13 +321,13 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
     };
     // kb^T[kk][s] = k[s][kk] beta_s 2^gc_s k_rstd_s (k tile prefetched in registers: its LDS copy was reused)
     store_tile<K, BS, true>(sT, kreg, sB, sEKr, tid);
-    __syncthreads();
+    lds_barrier();
     gemm_out(std::integral_constant<int, K>{});
     store_rows(w + (row0 * HV + hv) * K, K);
-    __syncthreads();
+    lds_barrier();
     // vb^T[v][s] = v[s][v] beta_s
     store_tile<V, BS, false>(sT, vreg, sB, sB, tid);
-    __syncthreads();
+    lds_barrier();
     gemm_out(std::integral_constant<int, V>{});
     store_rows(u + (row0 * HV + hv) * V, V);
 }
@@ -451,7 +447,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
         *reinterpret_cast<u16x4*>(sK + s * KS + c)     = u16x4{xk[i][0], xk[i][1], xk[i][2], xk[i][3]};
         *reinterpret_cast<u16x4*>(sK + s * KS + c + 4) = u16x4{xk[i][4], xk[i][5], xk[i][6], xk[i][7]};
     }
-    __syncthreads();
+    lds_barrier();  // xh/xv global loads keep overlapping with P = q k^T!
     v4f pacc[4];
 #pragma unroll
     for (int ts = 0; ts < 4; ++ts) {
@@ -463,7 +459,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                 pacc[ts] = mmac(qa[tk], *reinterpret_cast<const v4s*>(kp + 16 * tk), pacc[ts]);
         }
     }
-    __syncthreads();  // sK is overwritten by the first h / vn pass
+    lds_barrier();  // sK is overwritten by the first h / vn pass; xh/xv still overlap!
 
     auto store_pass = [&](int j) {
 #pragma unroll
@@ -493,7 +489,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
         sKr[tid] = krv;
     }
     store_pass(0);
-    __syncthreads();
+    lds_barrier();
 
     // ---- gate + causal mask in registers: P becomes the A operand of P.vn ----
     const float gt  = sGc[tr];
@@ -519,7 +515,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
     for (int j = 0; j < NP; ++j) {
         if (j > 0) {
             store_pass(j);
-            __syncthreads();
+            lds_barrier();
         }
 #pragma unroll
         for (int tv = 0; tv < VT16; ++tv) {
@@ -537,7 +533,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                 if (ts <= tm)
                     og[j % OG][tv] = mmac(af[ts], *reinterpret_cast<const v4s*>(bp + ts * 16), og[j % OG][tv]);
         }
-        __syncthreads();  // nobody reads this pass's sH / sVT any more
+        lds_barrier();  // nobody reads this pass's sH / sVT any more
         if (j % OG == OG - 1) {
 #pragma unroll
             for (int g = 0; g < OG; ++g)
@@ -555,7 +551,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                     u16x8{x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]};
             }
             __builtin_amdgcn_wave_barrier();
-            if (j + 1 < NP) __syncthreads();  // sH is about to be refilled
+            if (j + 1 < NP) lds_barrier();  // sH is about to be refilled
         }
     }
 }

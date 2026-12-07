@@ -52,16 +52,39 @@ __device__ __forceinline__ unsigned elem(uint4 q, int e) {  // bf16 bits of elem
     return (w >> (16 * (e & 1))) & 0xffffu;
 }
 __device__ __forceinline__ unsigned pack2(unsigned lo, unsigned hi) { return lo | (hi << 16); }
+__device__ __forceinline__ void lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
 __device__ __forceinline__ v4f mma(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 // 16B -> two 8B LDS stores (row stride 68 is only 8B aligned)
 __device__ __forceinline__ void put8(uint16_t* dst, uint4 q) {
     *reinterpret_cast<uint2*>(dst)     = make_uint2(q.x, q.y);
     *reinterpret_cast<uint2*>(dst + 4) = make_uint2(q.z, q.w);
 }
-// transposed store: base[(col0 + e) * ST + row] = element e
+// transposed store: base[(col0 + e) * ST + row] = element e (plain ds_write_b16: zero ds_bpermute_b32!)
 __device__ __forceinline__ void put_T(uint16_t* base, int col0, int row, uint4 q) {
 #pragma unroll
     for (int e = 0; e < 8; ++e) base[(col0 + e) * ST + row] = static_cast<uint16_t>(elem(q, e));
+}
+// Permuted row-major A store ONCE in prologue (4 shuffles -> kills 64 ds_read_u16 + 48 pack VALU in Y = X A^T!).
+__device__ __forceinline__ void put_A_perm(uint16_t* sAp, int r, int hq, const uint4 aq[2]) {
+    const int is_hi = hq & 1;
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const unsigned p0 = pack2(elem(aq[c], 0), elem(aq[c], 4));
+        const unsigned p1 = pack2(elem(aq[c], 1), elem(aq[c], 5));
+        const unsigned p2 = pack2(elem(aq[c], 2), elem(aq[c], 6));
+        const unsigned p3 = pack2(elem(aq[c], 3), elem(aq[c], 7));
+        const unsigned s0 = is_hi ? p0 : p2;
+        const unsigned s1 = is_hi ? p1 : p3;
+        const unsigned k0 = is_hi ? p2 : p0;
+        const unsigned k1 = is_hi ? p3 : p1;
+        const unsigned r0 = __shfl_xor(s0, 16, 64);
+        const unsigned r1 = __shfl_xor(s1, 16, 64);
+        const int col     = 32 * c + 16 * (hq >> 1) + 8 * is_hi;
+        *reinterpret_cast<uint2*>(sAp + r * ST + col)     = is_hi ? make_uint2(r0, k0) : make_uint2(k0, r0);
+        *reinterpret_cast<uint2*>(sAp + r * ST + col + 4) = is_hi ? make_uint2(r1, k1) : make_uint2(k1, r1);
+    }
 }
 // B-operand row for output tile q (pair m = q>>1, half rr = q&1) so that lane (lo, hq) element i
 // of D holds column 32m + 8hq + 4rr + i: eight consecutive columns per lane over a tile pair.
@@ -83,9 +106,9 @@ __global__ void __launch_bounds__(256)
                       float* __restrict__ gdg, float* __restrict__ gdbeta, uint16_t* __restrict__ gdbeta_bf16,
                       int B, int S, int H, int HV, int nplanes, int fuse_k_l2norm_bwd) {
     constexpr int NKS = K / 64, NVS = V / 64, NS = NKS + NVS;
-    __shared__ __align__(16) uint16_t sAT[TILE];
-    __shared__ __align__(16) uint16_t sR1[TILE];
-    __shared__ __align__(16) uint16_t sR2[TILE];
+    __shared__ __align__(16) uint16_t sAp[TILE];  // A_perm for Y = X A^T (16 ds_read_b64 vs 64 ds_read_u16)
+    __shared__ __align__(16) uint16_t sR1[TILE];  // A^T in prologue -> k/v slice -> dA'
+    __shared__ __align__(16) uint16_t sR2[TILE];  // dw/dv2^T slice -> Y^T -> k^T
     __shared__ __align__(16) float sGc[64];
     __shared__ __align__(16) float sBeta[64];
     __shared__ __align__(16) float sBE[64];
@@ -144,11 +167,24 @@ __global__ void __launch_bounds__(256)
         sKr[tid]   = krv;
         sBE[tid]   = be;
         sBEK[tid]  = be * krv;
-        for (int p = 0; p < nplanes; ++p) plane += gplanes[static_cast<size_t>(p) * B * S * HV + tt * HV + hv];
+        if (nplanes == 1)
+            plane = gplanes[tt * HV + hv];
+        else
+            for (int p = 0; p < nplanes; ++p) plane += gplanes[static_cast<size_t>(p) * B * S * HV + tt * HV + hv];
     }
 #pragma unroll
-    for (int c = 0; c < 2; ++c) put_T(sAT, 8 * (hq + 4 * c), r, aq[c]);
+    for (int c = 0; c < 2; ++c) put_T(sR1, 8 * (hq + 4 * c), r, aq[c]);
+    put_A_perm(sAp, r, hq, aq);
     if (tid < 64) sDg[tid] = plane;
+    lds_barrier();  // sR1 (A^T), sAp (A_perm), and scalars ready; cur slice loads still overlap!
+
+    v4s afr[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) afr[ks] = *reinterpret_cast<const v4s*>(sR1 + r * ST + 16 * ks + 4 * hq);
+    const float betar = sBeta[r];
+    const float bbe   = sBE[r];
+    const float krr   = sKr[r];
+    lds_barrier();  // sR1 done with A^T -> free for slice loop; cur slice loads still overlap!
 
     v4f dAk[4], dAv[4], Gm[4];
 #pragma unroll
@@ -160,8 +196,6 @@ __global__ void __launch_bounds__(256)
     float dkacc[NKS][2][8];  // dk(dqkwg) is added later; this holds beta e Dk
     uint4 kreg[NKS][2];      // raw k, kept for the dk chain product
     float sK = 0.0f, sV = 0.0f;
-    v4s afr[4];
-    float betar = 0.0f, bbe = 0.0f, krr = 1.0f;
 
 #pragma unroll
     for (int s = 0; s < NS; ++s) {
@@ -172,14 +206,7 @@ __global__ void __launch_bounds__(256)
             put_T(sR2, 8 * (hq + 4 * c), r, cur.b[c]);
         }
         if (s + 1 < NS) load_slice(s + 1, nxt);
-        __syncthreads();
-        if (s == 0) {
-#pragma unroll
-            for (int ks = 0; ks < 4; ++ks) afr[ks] = *reinterpret_cast<const v4s*>(sAT + r * ST + 16 * ks + 4 * hq);
-            betar = sBeta[r];
-            bbe   = sBE[r];
-            krr   = sKr[r];
-        }
+        lds_barrier();  // overlap load_slice(s+1, nxt) with slice s mmacs (no vmcnt(0)!)
         // dA += (dw|dv2) (k|v)^T, Gram += k k^T
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
@@ -240,7 +267,7 @@ __global__ void __launch_bounds__(256)
                     make_uint4(o[0], o[1], o[2], o[3]);
             }
         }
-        __syncthreads();
+        lds_barrier();
         if (s + 1 < NS) cur = nxt;
     }
     sK = rsum4(sK) * krr;
@@ -266,24 +293,23 @@ __global__ void __launch_bounds__(256)
         }
         Xfr[it] = pk4(pack2(x[0], x[1]), pack2(x[2], x[3]));
     }
-    // Y = X A^T : contraction index x = 16 it + hq + 4 s on both operands; B[c][x] = A[c][x] = AT[x][c]
+    // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (replaces 64 scalar ds_read_u16!).
     v4f Y[4];
 #pragma unroll
     for (int cn = 0; cn < 4; ++cn) {
-        Y[cn] = v4f{0, 0, 0, 0};
+        Y[cn]              = v4f{0, 0, 0, 0};
+        const uint16_t* ap = sAp + (16 * cn + lo) * ST + 4 * hq;
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
-            unsigned g[4];
-#pragma unroll
-            for (int s = 0; s < 4; ++s) g[s] = sAT[(16 * it + hq + 4 * s) * ST + 16 * cn + lo];
-            Y[cn] = mma(Xfr[it], pk4(pack2(g[0], g[1]), pack2(g[2], g[3])), Y[cn]);
+            const v4s bq = *reinterpret_cast<const v4s*>(ap + 16 * it);
+            Y[cn]        = mma(Xfr[it], bq, Y[cn]);
         }
     }
 #pragma unroll
     for (int cn = 0; cn < 4; ++cn)
 #pragma unroll
         for (int e = 0; e < 4; ++e) sR2[(16 * cn + hq + 4 * e) * ST + r] = static_cast<uint16_t>(f2bf(Y[cn][e]));
-    __syncthreads();
+    lds_barrier();  // dki loads keep overlapping!
     // Z = A^T Y
     v4f Z[4];
 #pragma unroll
@@ -317,7 +343,7 @@ __global__ void __launch_bounds__(256)
         }
     }
     rb = rsum4(rb);
-    __syncthreads();
+    lds_barrier();  // dki loads keep overlapping!
     // Mtot[j][x] = beta_j dA'[j][x] + beta_x dA'[x][j] as A fragments, contraction x = 16 ks + 4 hq + s
     v4s Mfr[4];
 #pragma unroll
@@ -353,7 +379,7 @@ __global__ void __launch_bounds__(256)
     for (int s = 0; s < NKS; ++s) {
 #pragma unroll
         for (int m = 0; m < 2; ++m) put_T(sR2, 8 * (hq + 4 * m), r, kreg[s][m]);
-        __syncthreads();
+        lds_barrier();  // dki loads keep overlapping until epilogue consumes dki!
         v4f ch[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) ch[q] = v4f{0, 0, 0, 0};
@@ -395,7 +421,7 @@ __global__ void __launch_bounds__(256)
                 *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
             }
         }
-        if (s + 1 < NKS) __syncthreads();
+        if (s + 1 < NKS) lds_barrier();
     }
     if (fuse_k_l2norm_bwd) {
         dot_k             = rsum4(dot_k);
@@ -420,7 +446,7 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
-    __syncthreads();
+    lds_barrier();
     // reverse in-chunk cumsum of dg (one wave, lane = token)
     if (wave == 0) {
         float v = sDg[lane];

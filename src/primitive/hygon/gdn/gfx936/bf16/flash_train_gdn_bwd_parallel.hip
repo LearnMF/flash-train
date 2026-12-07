@@ -30,6 +30,9 @@ typedef unsigned short u16x8 __attribute__((ext_vector_type(8)));
 constexpr int kC       = 64;
 constexpr int kThreads = 256;
 
+__device__ __forceinline__ void lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 template<int K, int V>
@@ -106,7 +109,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
         sQr[tid] = qrv;
         sKr[tid] = krv;
     }
-    __syncthreads();
+    lds_barrier();  // xd global loads keep overlapping with P^T = k q^T!
 
     // ---- P^T[s][t] = k_s . q_t for the t tiles ts >= tm ----
     v4f pacc[4];
@@ -126,7 +129,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
             }
         }
     }
-    __syncthreads();  // sQ is overwritten by do^T
+    lds_barrier();  // sQ is overwritten by do^T; xd still overlaps!
 
     // ---- stage do^T[v][perm(t)]; position within a 16-group: (t&3)<<2 | (t>>2)&3 ----
 #pragma unroll
@@ -136,7 +139,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
 #pragma unroll
         for (int r = 0; r < 8; ++r) sDT[(c + r) * VS + pt] = xd[i][r];
     }
-    __syncthreads();
+    lds_barrier();
 
     // ---- gate + causal mask in registers: P^T becomes the A operand ----
     const float gs  = sGc[tr];
@@ -167,7 +170,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
         for (int ts = 0; ts < 4; ++ts)
             if (ts >= tm) acc[tv] = mmac(af[ts], *reinterpret_cast<const v4s*>(bp + ts * 16), acc[tv]);
     }
-    __syncthreads();  // everyone is done with do^T
+    lds_barrier();  // everyone is done with do^T
 
     // ---- output: stage rows in LDS (wave-local rows), then 16B row stores ----
 #pragma unroll
