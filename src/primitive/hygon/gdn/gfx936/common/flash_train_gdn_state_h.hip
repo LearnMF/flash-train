@@ -103,10 +103,7 @@ __global__ __launch_bounds__(64 *
         const int t = wave + i * NW, tv = t / KT16, tk = t % KT16;
         if (h0 == nullptr) {
             hreg[i] = v4f{0.f, 0.f, 0.f, 0.f};
-        } else if (h_vk) {  // h0[bhv][v][kk]
-            hreg[i] = *reinterpret_cast<const v4f*>(h0 + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K +
-                                                    tk * 16 + 4 * hq);
-        } else {  // h0[bhv][kk][v]
+        } else {  // h0 is always K-first [B,HV,K,V] per FlashTrainGDNStateHArgs
 #pragma unroll
             for (int r = 0; r < 4; ++r)
                 hreg[i][r] = h0[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo];
@@ -293,14 +290,10 @@ __global__ __launch_bounds__(64 *
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {
             const int t = wave + i * NW, tv = t / KT16, tk = t % KT16;
-            if (h_vk) {  // ht[bhv][v][kk]
-                *reinterpret_cast<v4f*>(ht + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 +
-                                        4 * hq) = hreg[i];
-            } else {  // ht[bhv][kk][v]
+            // ht is always K-first [B,HV,K,V] per FlashTrainGDNStateHArgs
 #pragma unroll
-                for (int r = 0; r < 4; ++r)
-                    ht[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] = hreg[i][r];
-            }
+            for (int r = 0; r < 4; ++r)
+                ht[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] = hreg[i][r];
         }
     }
 }

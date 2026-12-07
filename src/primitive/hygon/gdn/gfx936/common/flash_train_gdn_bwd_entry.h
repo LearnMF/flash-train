@@ -55,6 +55,66 @@ size_t flash_train_gdn_chunk_backward_workspace_bytes(FlashTrainGDNChunkShape sh
 // Returns a FlashTrainGDNChunkStatus value.
 int flash_train_gdn_chunk_bf16_backward_launch(const FlashTrainGDNChunkBackwardArgs* args, void* stream);
 
+// Forward (chunk = 64, bf16) with optional saved context (h, w, vn, A, gc) for training backward.
+// h0 / ht are optional [B,HV,K,V] fp32. When save pointers are non-null, outputs are written directly
+// into them and omitted from the workspace.
+typedef struct FlashTrainGDNSavedForwardArgs {
+    const uint16_t* q;
+    const uint16_t* k;
+    const uint16_t* v;
+    const float* g;
+    const void* beta;   // fp32 (beta_bf16==0) or bf16 (beta_bf16==1)
+    const float* h0;    // optional [B,HV,K,V] fp32
+    uint16_t* out;      // [B,S,HV,V] bf16
+    float* ht;          // optional [B,HV,K,V] fp32
+    uint16_t* h_out;    // optional [B,S/64,HV,V,K] bf16 (V-first)
+    uint16_t* w_out;    // optional [B,S,HV,K] bf16
+    uint16_t* vn_out;   // optional [B,S,HV,V] bf16
+    uint16_t* A_out;    // optional [B,S,HV,64] bf16
+    float* gc_out;      // optional [B,S,HV] fp32
+    float* q_rstd_out;  // optional [B,S,H] fp32 (l2norm_qk only)
+    float* k_rstd_out;  // optional [B,S,H] fp32 (l2norm_qk only)
+    int B, S, H, HV, K, V;
+    float scale;
+    int beta_bf16;
+    int l2norm_qk;
+} FlashTrainGDNSavedForwardArgs;
+
+// Backward (chunk = 64, bf16) consuming saved (h, w, vn, A, gc) — skips R1 intra & R2 state_h.
+// dht / dh0 are optional [B,HV,K,V] fp32 (K-first, matching public API).
+typedef struct FlashTrainGDNSavedBackwardArgs {
+    const uint16_t* q;
+    const uint16_t* k;
+    const uint16_t* v;
+    const float* g;
+    const void* beta;   // fp32 (beta_bf16==0) or bf16 (beta_bf16==1)
+    const uint16_t* do_;
+    const float* dht;   // optional [B,HV,K,V] fp32
+    const uint16_t* h_in;
+    const uint16_t* w_in;
+    const uint16_t* vn_in;
+    const uint16_t* A_in;
+    const float* gc_in;
+    const float* q_rstd_in;  // optional [B,S,H] fp32 (l2norm_qk only)
+    const float* k_rstd_in;  // optional [B,S,H] fp32 (l2norm_qk only)
+    uint16_t* dq;
+    uint16_t* dk;
+    uint16_t* dv;
+    float* dg;
+    void* dbeta;        // fp32 (beta_bf16==0) or bf16 (beta_bf16==1)
+    float* dh0;         // optional [B,HV,K,V] fp32
+    int B, S, H, HV, K, V;
+    float scale;
+    int beta_bf16;
+} FlashTrainGDNSavedBackwardArgs;
+
+size_t flash_train_gdn_saved_forward_workspace_bytes(const FlashTrainGDNSavedForwardArgs* args);
+int flash_train_gdn_saved_forward_bf16(const FlashTrainGDNSavedForwardArgs* args, void* workspace,
+                                       size_t workspace_bytes, void* stream);
+size_t flash_train_gdn_saved_backward_workspace_bytes(const FlashTrainGDNSavedBackwardArgs* args);
+int flash_train_gdn_saved_backward_bf16(const FlashTrainGDNSavedBackwardArgs* args, void* workspace,
+                                        size_t workspace_bytes, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

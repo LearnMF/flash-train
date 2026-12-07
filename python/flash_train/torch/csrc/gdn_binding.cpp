@@ -12,6 +12,8 @@
 #include <tuple>
 #include <vector>
 
+#include "gdn_saved_bridge.h"
+
 namespace py = pybind11;
 
 namespace flash_train_torch {
@@ -186,6 +188,133 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     return {dq, dk, dv, dg, db, dw};
 }
 
+std::tuple<at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>, std::optional<at::Tensor>,
+           std::optional<at::Tensor>, std::optional<at::Tensor>, std::optional<at::Tensor>,
+           std::optional<at::Tensor>, std::optional<at::Tensor>>
+gdnForwardSaved(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& g,
+                const at::Tensor& beta, std::optional<double> scale, std::optional<at::Tensor> initial_state,
+                bool output_final_state, bool save_ctx, bool l2norm_qk) {
+    const Shape shape = checkQkv(q, k, v, false);
+    checkTensor(q, "q", at::kBFloat16, {shape.b, shape.s, shape.h, shape.k}, q);
+    checkTensor(k, "k", at::kBFloat16, {shape.b, shape.s, shape.h, shape.k}, q);
+    checkTensor(v, "v", at::kBFloat16, {shape.b, shape.s, shape.hv, shape.v}, q);
+    checkTensor(g, "g", at::kFloat, {shape.b, shape.s, shape.hv}, q);
+    const bool beta_bf16 = beta.scalar_type() == at::kBFloat16;
+    checkTensor(beta, "beta", beta_bf16 ? at::kBFloat16 : at::kFloat, {shape.b, shape.s, shape.hv}, q);
+    checkOptionalState(initial_state, "initial_state", shape, q);
+    auto out = torch::empty_like(v);
+    std::optional<at::Tensor> ht, h_t, w_t, vn_t, a_t, gc_t, qr_t, kr_t;
+    if (output_final_state) ht = torch::empty({shape.b, shape.hv, shape.k, shape.v}, q.options().dtype(at::kFloat));
+    if (save_ctx) {
+        const std::int64_t nt = shape.s / 64;
+        h_t  = torch::empty({shape.b, nt, shape.hv, shape.v, shape.k}, q.options());
+        w_t  = torch::empty({shape.b, shape.s, shape.hv, shape.k}, q.options());
+        vn_t = torch::empty_like(v);
+        a_t  = torch::empty({shape.b, shape.s, shape.hv, 64}, q.options());
+        gc_t = torch::empty({shape.b, shape.s, shape.hv}, q.options().dtype(at::kFloat));
+        if (l2norm_qk) {
+            qr_t = torch::empty({shape.b, shape.s, shape.h}, q.options().dtype(at::kFloat));
+            kr_t = torch::empty({shape.b, shape.s, shape.h}, q.options().dtype(at::kFloat));
+        }
+    }
+    flash_train_torch::GdnSavedFwdBridgeArgs args{
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        g.data_ptr(),
+        beta.data_ptr(),
+        initial_state ? initial_state->data_ptr() : nullptr,
+        out.data_ptr(),
+        ht ? ht->data_ptr() : nullptr,
+        h_t ? h_t->data_ptr() : nullptr,
+        w_t ? w_t->data_ptr() : nullptr,
+        vn_t ? vn_t->data_ptr() : nullptr,
+        a_t ? a_t->data_ptr() : nullptr,
+        gc_t ? gc_t->data_ptr() : nullptr,
+        qr_t ? qr_t->data_ptr() : nullptr,
+        kr_t ? kr_t->data_ptr() : nullptr,
+        static_cast<int>(shape.b),
+        static_cast<int>(shape.s),
+        static_cast<int>(shape.h),
+        static_cast<int>(shape.hv),
+        static_cast<int>(shape.k),
+        static_cast<int>(shape.v),
+        getScale(scale, shape),
+        beta_bf16 ? 1 : 0,
+        l2norm_qk ? 1 : 0,
+    };
+    std::uint64_t required = 0;
+    unsigned char status   = flash_train_torch::queryGdnSavedForwardWorkspace(&args, &required);
+    TORCH_CHECK(status == 0, "GDN forward saved workspace: ", flash_train_torch::lastGdnMessage());
+    at::Tensor workspace;
+    if (required) workspace = torch::empty({static_cast<std::int64_t>(required)}, q.options().dtype(at::kByte));
+    status = flash_train_torch::runGdnSavedForward(&args, required ? workspace.data_ptr() : nullptr, required,
+                                                   currentStream());
+    TORCH_CHECK(status == 0, "GDN forward saved execution: ", flash_train_torch::lastGdnMessage());
+    return {out, ht, h_t, w_t, vn_t, a_t, gc_t, qr_t, kr_t};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, std::optional<at::Tensor>> gdnBackwardSaved(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& g, const at::Tensor& beta,
+    const at::Tensor& dout, const at::Tensor& h_in, const at::Tensor& w_in, const at::Tensor& vn_in,
+    const at::Tensor& A_in, const at::Tensor& gc_in, std::optional<double> scale, std::optional<at::Tensor> dht,
+    std::optional<at::Tensor> q_rstd_in, std::optional<at::Tensor> k_rstd_in, bool need_dh0) {
+    const Shape shape = checkQkv(q, k, v, false);
+    checkTensor(q, "q", at::kBFloat16, {shape.b, shape.s, shape.h, shape.k}, q);
+    checkTensor(k, "k", at::kBFloat16, {shape.b, shape.s, shape.h, shape.k}, q);
+    checkTensor(v, "v", at::kBFloat16, {shape.b, shape.s, shape.hv, shape.v}, q);
+    checkTensor(g, "g", at::kFloat, {shape.b, shape.s, shape.hv}, q);
+    const bool beta_bf16 = beta.scalar_type() == at::kBFloat16;
+    checkTensor(beta, "beta", beta_bf16 ? at::kBFloat16 : at::kFloat, {shape.b, shape.s, shape.hv}, q);
+    checkTensor(dout, "do", at::kBFloat16, {shape.b, shape.s, shape.hv, shape.v}, q);
+    checkOptionalState(dht, "dht", shape, q);
+    if (q_rstd_in) checkTensor(*q_rstd_in, "q_rstd", at::kFloat, {shape.b, shape.s, shape.h}, q);
+    if (k_rstd_in) checkTensor(*k_rstd_in, "k_rstd", at::kFloat, {shape.b, shape.s, shape.h}, q);
+    auto dq = torch::empty_like(q), dk = torch::empty_like(k), dv = torch::empty_like(v);
+    auto dg = torch::empty_like(g), dbeta = torch::empty_like(beta);
+    std::optional<at::Tensor> dh0;
+    if (need_dh0) dh0 = torch::empty({shape.b, shape.hv, shape.k, shape.v}, q.options().dtype(at::kFloat));
+    flash_train_torch::GdnSavedBwdBridgeArgs args{
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        g.data_ptr(),
+        beta.data_ptr(),
+        dout.data_ptr(),
+        dht ? dht->data_ptr() : nullptr,
+        h_in.data_ptr(),
+        w_in.data_ptr(),
+        vn_in.data_ptr(),
+        A_in.data_ptr(),
+        gc_in.data_ptr(),
+        q_rstd_in ? q_rstd_in->data_ptr() : nullptr,
+        k_rstd_in ? k_rstd_in->data_ptr() : nullptr,
+        dq.data_ptr(),
+        dk.data_ptr(),
+        dv.data_ptr(),
+        dg.data_ptr(),
+        dbeta.data_ptr(),
+        dh0 ? dh0->data_ptr() : nullptr,
+        static_cast<int>(shape.b),
+        static_cast<int>(shape.s),
+        static_cast<int>(shape.h),
+        static_cast<int>(shape.hv),
+        static_cast<int>(shape.k),
+        static_cast<int>(shape.v),
+        getScale(scale, shape),
+        beta_bf16 ? 1 : 0,
+    };
+    std::uint64_t required = 0;
+    unsigned char status   = flash_train_torch::queryGdnSavedBackwardWorkspace(&args, &required);
+    TORCH_CHECK(status == 0, "GDN backward saved workspace: ", flash_train_torch::lastGdnMessage());
+    at::Tensor workspace;
+    if (required) workspace = torch::empty({static_cast<std::int64_t>(required)}, q.options().dtype(at::kByte));
+    status = flash_train_torch::runGdnSavedBackward(&args, required ? workspace.data_ptr() : nullptr, required,
+                                                    currentStream());
+    TORCH_CHECK(status == 0, "GDN backward saved execution: ", flash_train_torch::lastGdnMessage());
+    return {dq, dk, dv, dg, dbeta, dh0};
+}
+
 }  // namespace
 
 void bindGdn(py::module_& m) {
@@ -199,4 +328,11 @@ void bindGdn(py::module_& m) {
           py::arg("b"), py::arg("w"), py::arg("scale") = std::nullopt);
     m.def("gdn2_backward", &gdn2Backward, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"),
           py::arg("b"), py::arg("w"), py::arg("do"), py::arg("scale") = std::nullopt);
+    m.def("gdn_forward_saved", &gdnForwardSaved, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"),
+          py::arg("beta"), py::arg("scale") = std::nullopt, py::arg("initial_state") = std::nullopt,
+          py::arg("output_final_state") = false, py::arg("save_ctx") = true, py::arg("l2norm_qk") = false);
+    m.def("gdn_backward_saved", &gdnBackwardSaved, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"),
+          py::arg("beta"), py::arg("do"), py::arg("h"), py::arg("w"), py::arg("vn"), py::arg("A"), py::arg("gc"),
+          py::arg("scale") = std::nullopt, py::arg("dht") = std::nullopt, py::arg("q_rstd") = std::nullopt,
+          py::arg("k_rstd") = std::nullopt, py::arg("need_dh0") = false);
 }

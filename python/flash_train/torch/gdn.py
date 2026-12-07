@@ -5,7 +5,14 @@
 
 import torch
 
-from ._flash_train_torch import gdn2_backward, gdn2_forward, gdn_backward, gdn_forward
+from ._flash_train_torch import (
+    gdn2_backward,
+    gdn2_forward,
+    gdn_backward,
+    gdn_backward_saved,
+    gdn_forward,
+    gdn_forward_saved,
+)
 
 
 def _unsupported(**options):
@@ -27,24 +34,45 @@ def _backward_shape(q, v):
 
 class _Gdn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, g, beta, scale, initial_state, output_final_state):
+    def forward(ctx, q, k, v, g, beta, scale, initial_state, output_final_state, save_ctx, l2norm_qk):
         ctx.scale = scale
         ctx.has_state = initial_state is not None
-        ctx.save_for_backward(q, k, v, g, beta, *(() if initial_state is None else (initial_state,)))
+        ctx.l2norm_qk = l2norm_qk
         ctx.set_materialize_grads(False)
+        if _backward_shape(q, v):
+            beta_f = beta.float().contiguous()
+            out, ht, h, w, vn, A, gc, q_rstd, k_rstd = gdn_forward_saved(
+                q, k, v, g, beta_f, scale, initial_state, output_final_state, save_ctx, l2norm_qk,
+            )
+            if save_ctx:
+                rstd_pair = (q_rstd, k_rstd) if l2norm_qk else ()
+                ctx.save_for_backward(q, k, v, g, beta, h, w, vn, A, gc, *rstd_pair)
+            else:
+                ctx.save_for_backward(q, k, v, g, beta)
+            return out, ht
+        ctx.save_for_backward(q, k, v, g, beta, *(() if initial_state is None else (initial_state,)))
         return gdn_forward(q, k, v, g, beta.float().contiguous(), scale, initial_state, output_final_state)
 
     @staticmethod
     def backward(ctx, dout, dht):
         saved = ctx.saved_tensors
         q, k, v, g, beta = saved[:5]
-        h0 = saved[5] if ctx.has_state else None
-        dq, dk, dv, dg, dbeta, dh0 = gdn_backward(
-            q, k, v, g, beta.float().contiguous(),
-            torch.zeros_like(v) if dout is None else dout.contiguous(),
-            ctx.scale, h0, None if dht is None else dht.contiguous(), ctx.has_state,
-        )
-        return dq, dk, dv, dg, dbeta.to(beta.dtype), None, dh0, None
+        dout_c = torch.zeros_like(v) if dout is None else dout.contiguous()
+        dht_c = None if dht is None else dht.contiguous()
+        if len(saved) >= 10:
+            h, w, vn, A, gc = saved[5:10]
+            q_rstd, k_rstd = saved[10:12] if ctx.l2norm_qk else (None, None)
+            dq, dk, dv, dg, dbeta, dh0 = gdn_backward_saved(
+                q, k, v, g, beta.float().contiguous(), dout_c, h, w, vn, A, gc,
+                ctx.scale, dht_c, q_rstd, k_rstd, ctx.has_state,
+            )
+        else:
+            h0 = saved[5] if ctx.has_state else None
+            dq, dk, dv, dg, dbeta, dh0 = gdn_backward(
+                q, k, v, g, beta.float().contiguous(), dout_c, ctx.scale, h0, dht_c, ctx.has_state,
+            )
+        dbeta_out = dbeta if dbeta.dtype == beta.dtype else dbeta.to(beta.dtype)
+        return dq, dk, dv, dg, dbeta_out, None, dh0, None, None, None
 
 
 class _Gdn2(torch.autograd.Function):
@@ -85,12 +113,15 @@ def chunk_gated_delta_rule(
         raise ValueError("FlashTrain only supports chunk_size=64")
     if kwargs:
         raise TypeError(f"unsupported GDN arguments: {', '.join(kwargs)}")
-    if any(t.requires_grad for t in (q, k, v, g, beta) if isinstance(t, torch.Tensor)) or (
-        initial_state is not None and initial_state.requires_grad
-    ):
-        if not _backward_shape(q, v):
-            raise ValueError("FlashTrain GDN backward requires bf16, S>=512, S%64=0, K/V in {64,128}")
-    return _Gdn.apply(q, k, v, g, beta, scale, initial_state, output_final_state)
+    need_grad = torch.is_grad_enabled() and (
+        any(t.requires_grad for t in (q, k, v, g, beta) if isinstance(t, torch.Tensor))
+        or (initial_state is not None and initial_state.requires_grad)
+    )
+    if need_grad and not _backward_shape(q, v):
+        raise ValueError("FlashTrain GDN backward requires bf16, S>=512, S%64=0, K/V in {64,128}")
+    return _Gdn.apply(
+        q, k, v, g, beta, scale, initial_state, output_final_state, need_grad, bool(use_qk_l2norm_in_kernel),
+    )
 
 
 @torch.compiler.disable
