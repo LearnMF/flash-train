@@ -961,9 +961,9 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
             for (int st = 0; st < 4; ++st) acc = mmac(aa[st], ld8(S + (16 * vt + pm) * kPT + 16 * st + 4 * q), acc);
             const v4bh vv = PF ? pvrow[vt] : (trok ? ld8(v_ + ro + 16 * vt) : v4bh{0, 0, 0, 0});   // kra P-83
             vrow[vt] = vv;
-            v4bh o;
+            const v4bh o = g2_pack4_bf(acc[0] * beta_t, acc[1] * beta_t, acc[2] * beta_t, acc[3] * beta_t);
             #pragma unroll
-            for (int e = 0; e < 4; ++e) { o[e] = bfr(acc[e] * beta_t); db = __builtin_fmaf(acc[e], bf2f(vv[e]), db); }
+            for (int e = 0; e < 4; ++e) db = __builtin_fmaf(acc[e], bf2f(vv[e]), db);
             if (trok) *reinterpret_cast<v4bh*>(dv2_ + ro + 16 * vt) = o;
         }
         f4 dA[4];
@@ -1006,10 +1006,9 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
                 for (int vt = 0; vt < 8; ++vt) a4[vt & 3] = mmac(af[vt], bf[vt], a4[vt & 3]);
                 const f4 acc = (a4[0] + a4[1]) + (a4[2] + a4[3]);
                 const int kc = 16 * kt;
-                v4bh dwn;
+                const v4bh dwn = g2_pack4_bf(-acc[0], -acc[1], -acc[2], -acc[3]);
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    dwn[e] = bfr(-acc[e]);
 #if G2_S4A_LEAN
                     reinterpret_cast<short*>(dwTg)[(kc + 4 * q + e) * kBT + tr] = dwn[e];   // [col][tr], pitch kBT
 #else
@@ -1150,11 +1149,22 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
 // from the global dA, db from db_part, single-buffered intra tables (the WAR closed by
 // a second end-of-iteration barrier instead of the second table buffer).
 struct S4BSmem {
+#if G2_ARCH_946
+    // gfx946 128 KB LDS: place stg[2][2][8*256] (16 KB) at offset 0 (4096 B aligned via __align__(4096) on sm)
+    // so MLS+bps h/dh streaming and 32 KB coalesced qk_lds coexist inside 64768 B <= 64 KB (2 CTAs/CU!).
+    bf16 stg[2][2][8 * 256];
+    float TA[16 * 64], TQ[16 * 64], TK[16 * 64];
+    float gM[4][16];
+    float cs1[2][4][16], cs2[2][4][16];
+    bf16 dwTs[16 * 64];          // kra P-29: dwT tile of step kt, column groups XOR-swizzled by row
+    bf16 qk_lds[2][64 * 128];    // 32 KB coalesced 256 B row-burst q + k tile (64-bank XOR swizzled)
+#else
     float TA[16 * ipi::TS], TQ[16 * ipi::TS], TK[16 * ipi::TS];
     float gM[4][16];
     float cs1[2][4][16], cs2[2][4][16];
     bf16 stg[2][2][8 * 256];
     bf16 dwTs[16 * 64];          // kra P-29: dwT tile of step kt, column groups XOR-swizzled by row
+#endif
 };
 
 // kra P-938tz (gfx938): s4b's intra tables indexed as 64-float rows with the 4-float group XOR-ed by
@@ -1209,10 +1219,12 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             g2_mls_tile(dAg + (size_t)(32 * (t >> 2)) * RA + 16 * (t & 3), 2 * RA, base + 16384 + t * 2048);
             g2_mls_tile(aq_ + (size_t)(32 * (t >> 2)) * RA + 16 * (t & 3), 2 * RA, base + t * 2048);
         }
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        g2_mls_wait();
         lds_barrier();
         auto at = [&](int off, int r, int c) {
-            return reinterpret_cast<const float*>(base + off + (((r >> 5) * 4 + (c >> 4)) * 32 + (r & 31)) * 64 + (c & 15) * 4);
+            const int tile_idx = (r >> 5) * 4 + (c >> 4);
+            const float* tb = reinterpret_cast<const float*>(base + off + tile_idx * 2048);
+            return tb + g2_mls_off_f(r & 31, c & 15, tile_idx & 1);
         };
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) dak[ut] = *reinterpret_cast<const f4*>(at(16384, row, 16 * ut + 4 * q));
@@ -1293,6 +1305,33 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             }
         }
     }
+#if G2_ARCH_946
+    // gfx946 128 KB LDS: cooperatively preload all 64x128 q_ and k_ in coalesced 256 B row bursts (16 lanes x 16 B)
+    // with 64-bank XOR swizzle (sc16 = c16 ^ (rr & 15)) for 0% store & read bank conflict.
+    {
+        const int rbase = threadIdx.x >> 4, c16 = threadIdx.x & 15, c8 = c16 * 8;
+        int4* ql = reinterpret_cast<int4*>(&sm.qk_lds[0][0]);
+        int4* kl = reinterpret_cast<int4*>(&sm.qk_lds[1][0]);
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int rr = rbase + 16 * it;
+            const bool okr = g2_row_ok<M>(rr, cl);
+            const int sc16 = c16 ^ (rr & 15);
+            ql[rr * 16 + sc16] = okr ? *reinterpret_cast<const int4*>(q_ + (size_t)rr * R + c8) : int4{0, 0, 0, 0};
+            kl[rr * 16 + sc16] = okr ? *reinterpret_cast<const int4*>(k_ + (size_t)rr * R + c8) : int4{0, 0, 0, 0};
+        }
+    }
+#endif
+#if G2_ARCH_946 && G2_MLS938
+    // gfx946 MLS+bps streaming of 64 KB h/dh: 0 VGPR prefetch buffers, Bypass L1, overlapped with TF32 intra MMAC.
+    #pragma unroll
+    for (int t0 = 0; t0 < 2; ++t0) {
+        const int which = A >> 1, half = A & 1;
+        g2_mls_tile((which ? dhb : hb) + (size_t)t0 * 2048 + half * 1024, 32, &sm.stg[t0][which][half * 1024]);
+    }
+    g2_mls_wait();
+    lds_barrier();
+#else
     const int4* hg4 = reinterpret_cast<const int4*>(hb);
     const int4* dhg4 = reinterpret_cast<const int4*>(dhb);
     int4* stg4 = reinterpret_cast<int4*>(&sm.stg[0][0][0]);
@@ -1302,6 +1341,7 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         stg4[(t0 * 2 + 1) * 256 + threadIdx.x] = dhg4[t0 * 256 + threadIdx.x];
     }
     lds_barrier();
+#endif
 
     float dbacc = 0.f;
     #pragma unroll 1
@@ -1310,18 +1350,34 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         // kra P-29: this kt's dwT tile, one 8 B load per thread (issued first: oldest in vmcnt)
         const int dwr = threadIdx.x >> 4, dwc = threadIdx.x & 15;
         const v4bh dwv = ld8(dwTg + (kc + dwr) * kBT + 4 * dwc);
-        int4 pfh, pfd;
         const bf16* sh = &sm.stg[buf][0][0];
         const bf16* sdh = &sm.stg[buf][1][0];
+#if G2_ARCH_946 && G2_MLS938
+        auto mls_h = [&](const bf16* base_tile, int vt) -> v4bh {
+            const float* tb = reinterpret_cast<const float*>(base_tile + (vt >> 2) * 1024);
+            const int off_f = g2_mls_off_f((vt & 3) * 8 + (l >> 3), (l & 7) * 2, vt >> 2);
+            return *reinterpret_cast<const v4bh*>(tb + off_f);
+        };
+        auto HB = [&](int vt) { return mls_h(sh, vt); };
+        auto DHB = [&](int vt) { return mls_h(sdh, vt); };
+#else
+        int4 pfh, pfd;
         auto HB = [&](int vt) { return ld8(sh + vt * 256 + l * 4); };
         auto DHB = [&](int vt) { return ld8(sdh + vt * 256 + l * 4); };
         if (kt + 2 < 8) {
             pfh = hg4[(kt + 2) * 256 + threadIdx.x];
             pfd = dhg4[(kt + 2) * 256 + threadIdx.x];
         }
+#endif
         const f4 gv = ld16f(g_ + rog + kc);
+#if G2_ARCH_946
+        const int qk_col = (kc + 4 * q) ^ ((row & 15) << 3);
+        const v4bh kk = ld8(&sm.qk_lds[1][row * 128 + qk_col]);
+        const v4bh qq = ld8(&sm.qk_lds[0][row * 128 + qk_col]);
+#else
         const v4bh kk = rok ? ld8(k_ + ro + kc) : v4bh{0, 0, 0, 0};
         const v4bh qq = rok ? ld8(q_ + ro + kc) : v4bh{0, 0, 0, 0};
+#endif
         const f4 gn = ld16f(g_ + rgn + kc);
         f4 dkp, dgK;
         {   // pass K tile kt  [verbatim; cs partials replace the fused kernel's atomics]
@@ -1389,10 +1445,18 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         for (int e = 0; e < 4; ++e) sm.gM[A][4 * e + q] = g8[e];   // kra P-40: every lane, same value
         *reinterpret_cast<v4bh*>(&sm.dwTs[dwr * 64 + 4 * (dwc ^ dwr)]) = dwv;   // kra P-29
         lds_barrier();
+#if G2_ARCH_946 && G2_MLS938
+        if (kt + 2 < 8) {                          // async MLS+bps prefetch of kt+2 overlapped with TF32 intra MMAC
+            const int which = A >> 1, half = A & 1;
+            g2_mls_tile((which ? dhb : hb) + (size_t)(kt + 2) * 2048 + half * 1024, 32,
+                        &sm.stg[buf][which][half * 1024]);
+        }
+#else
         if (kt + 2 < 8) {                          // tile kt+2 -> the buffer tile kt freed
             stg4[(buf * 2 + 0) * 256 + threadIdx.x] = pfh;
             stg4[(buf * 2 + 1) * 256 + threadIdx.x] = pfd;
         }
+#endif
         // p3 epilogue product: dkgb = A^T (-dw), tile kt -- dwT from GLOBAL (pitch kBT)
         f4 acc = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -1460,19 +1524,31 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             // kra P-938q: the tail's dtype cast done here (same bf_rne per element): dq / dk leave as bf16 and the
             // fp32 copies are neither written nor read back by bwd_tail
             if (p.dq_bf != nullptr) {
-                v4bh bq, bk;
-                #pragma unroll
-                for (int e = 0; e < 4; ++e) { bq[e] = bf_rne(oq[e]); bk[e] = bf_rne(ok[e]); }
+                const v4bh bq = g2_pack4_bf(oq[0], oq[1], oq[2], oq[3]);
+                const v4bh bk = g2_pack4_bf(ok[0], ok[1], ok[2], ok[3]);
                 *reinterpret_cast<v4bh*>(p.dq_bf + cb + ro + kc) = bq;
                 *reinterpret_cast<v4bh*>(p.dk_bf + cb + ro + kc) = bk;
             } else
 #endif
             {
+#if G2_ARCH_946
+            // Full 64 B cacheline (4 lanes x 16 B) non-temporal streaming stores prevent L2 eviction of h/dh/g/q/k.
+            __builtin_nontemporal_store(oq, reinterpret_cast<f4*>(dq_ + ro + kc));
+            __builtin_nontemporal_store(ok, reinterpret_cast<f4*>(dk_ + ro + kc));
+#else
             *reinterpret_cast<f4*>(dq_ + ro + kc) = oq;
             *reinterpret_cast<f4*>(dk_ + ro + kc) = ok;
+#endif
             }
+#if G2_ARCH_946
+            __builtin_nontemporal_store(og, reinterpret_cast<f4*>(dg_ + ro + kc));
+#else
             *reinterpret_cast<f4*>(dg_ + ro + kc) = og;
+#endif
         }
+#if G2_ARCH_946 && G2_MLS938
+        if (kt + 2 < 8) g2_mls_wait();
+#endif
         lds_barrier();                             // table WAR: kt's reads done before kt+1 writes
     }
     db = xsum16(db) + xsum16(dbacc);
@@ -1482,7 +1558,11 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
 template <bool VL>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3)))
 p3_wy_s4b_kernel(WyS4BParams p) {
+#if G2_ARCH_946
+    __shared__ __align__(4096) S4BSmem sm;
+#else
     __shared__ __align__(16) S4BSmem sm;
+#endif
     const int tid = threadIdx.x, r = tid >> 6, l = tid & 63, m = l & 15, q = l >> 4;
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
     // inferring it from gridDim fell back to chunk-fastest whenever H == NT (e.g. T 4096 / H 64).
@@ -1557,7 +1637,7 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
         int afs_maxh = g2::g2_cur_gfx938() ? (1 << 30) : 12;
         if (const char* e = g2::g2_getenv("KDA_G2_S4A_AFS_MAXH")) afs_maxh = atoi(e);
         const bool afs = H <= afs_maxh;
-        const bool pf = g2::g2_env_long("KDA_G2_S4A_PF", 1) != 0;   // kra P-83 (default on)
+        const bool pf = g2::g2_env_long("KDA_G2_S4A_PF", g2::g2_cur_gfx946() ? 0 : 1) != 0;   // gfx946: PF=0 -> 155 VGPR (3 CTAs/CU)
         if (ctok) {
             if (afs) { if (pf) hipLaunchKernelGGL((p3_wy_s4a_kernel<true, true, 1>), s4grd, dim3(256), 0, s, pa);
                        else    hipLaunchKernelGGL((p3_wy_s4a_kernel<true, true>), s4grd, dim3(256), 0, s, pa); }

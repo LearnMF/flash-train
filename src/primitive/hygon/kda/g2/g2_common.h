@@ -37,6 +37,12 @@ __device__ __forceinline__ int c_col(int l, int e) { return (l >> 4) + 4 * e; }
 #define G2_ARCH_938P 0
 #endif
 
+#if defined(__gfx946__) && !defined(G2_946_CONSERVATIVE)
+#define G2_ARCH_946 1
+#else
+#define G2_ARCH_946 0
+#endif
+
 __device__ __forceinline__ f4 mmac(v4bh a, v4bh b, f4 c) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
@@ -104,11 +110,17 @@ __device__ __forceinline__ float g2_sig_b1(float x) {
 }
 #endif
 
-// kra P-938t: gfx938 MLS as a tile copier: one wave instruction moves 32 rows x 64 B (row stride stride_b16 2-byte
-// elements) from memory into 2 KB of contiguous LDS, no VGPRs, 0.29x the TA work per byte of per-lane loads
-// (ta_forms.hip).  Tracked by vmcnt.
+// kra P-938t: gfx938/gfx946 MLS as a tile copier: one wave instruction moves 32 rows x 64 B (row stride stride_b16
+// 2-byte elements) from memory into 2 KB of LDS, no VGPRs, 0.29x the TA work per byte of per-lane loads.
+// On gfx946 (Shaobo), MLS writes LDS with 64-bank hardware swizzle (g2_mls_off_f) and supports bps=1 Bypass L1
+// tracked by independent s_waitcnt_vbcnt 0.
 #if G2_ARCH_938P && !defined(G2_946_NO_MLS) && __has_builtin(__builtin_hcu_matrix_load_32x32_b16)
 #define G2_MLS938 1
+#if G2_ARCH_946
+#define G2_MLS946_SWIZZLE 1
+#else
+#define G2_MLS946_SWIZZLE 0
+#endif
 __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void* lds) {
     typedef int v4i_t __attribute__((ext_vector_type(4)));
     const uint64_t a = reinterpret_cast<uint64_t>(g) & 0xffffffffffffull;
@@ -118,14 +130,40 @@ __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void*
     r[2] = __builtin_amdgcn_readfirstlane(stride_b16);
     r[3] = 0;
     const int so = __builtin_amdgcn_readfirstlane((int)(size_t)lds);
-#if defined(G2_MLS_HAS_BPS)
-    __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0, 0);
+#if G2_ARCH_946 && !defined(G2_946_NO_BPS)
+    constexpr bool kBps = true;
+#else
+    constexpr bool kBps = false;
+#endif
+#if defined(G2_MLS_HAS_BPS) || G2_ARCH_946
+    __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0, kBps);
 #else
     __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0);
 #endif
 }
+__device__ __forceinline__ void g2_mls_wait() {
+#if G2_ARCH_946 && !defined(G2_946_NO_BPS)
+    asm volatile("s_waitcnt_vbcnt 0" ::: "memory");
+#else
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+// gfx946 64-bank Swizzle inverse for a 32-row x 64-byte (512-float) MLS tile at any 2 KB-aligned LDS offset:
+// Hardware-verified on gfx946 (0/512 mismatches for both bps=0 and bps=1):
+//   odd2k = (lds_byte_offset >> 11) & 1
+//   sr = r ^ (odd2k << 1) ^ (r >> 4),  sc4 = (c >> 2) ^ ((r >> 2) & 3)
+__device__ __forceinline__ int g2_mls_off_f(int r, int c, int odd2k = 0) {
+#if G2_MLS946_SWIZZLE
+    const int sr  = r ^ (odd2k << 1) ^ (r >> 4);
+    const int sc4 = (c >> 2) ^ ((r >> 2) & 3);
+    return (sr << 4) + (sc4 << 2) + (c & 3);
+#else
+    return (r << 4) + c;
+#endif
+}
 #else
 #define G2_MLS938 0
+#define G2_MLS946_SWIZZLE 0
 #endif
 // kra L16 paired native layout (Wn Wb Un Kn KgA Qn QgA AqkA): inside every 512-element group
 // the two 256-element sub-blocks are interleaved per lane (o = 256s + 4l + e -> 8l + 4s + e),
@@ -166,6 +204,17 @@ __device__ __forceinline__ short bf_rne_int(float x) {
     uint32_t u = __float_as_uint(x);
     u += 0x7fffu + ((u >> 16) & 1u);
     return (short)(u >> 16);
+}
+__device__ __forceinline__ v4bh g2_pack4_bf(float a, float b, float c, float d) {
+#if G2_ARCH_946 && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+    const uint32_t p0 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, a, 0, b, false);
+    const uint32_t p1 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, c, 0, d, false);
+    union { uint32_t u[2]; v4bh v; } x;
+    x.u[0] = p0; x.u[1] = p1;
+    return x.v;
+#else
+    return v4bh{bf_rne(a), bf_rne(b), bf_rne(c), bf_rne(d)};
+#endif
 }
 __device__ __forceinline__ short bfr(float x) { return bf_rne(x); }
 __device__ __forceinline__ float bf2f(short s) { return __uint_as_float(((uint32_t)(unsigned short)s) << 16); }
@@ -239,11 +288,29 @@ inline bool g2_cur_gfx938() {
     }
     return known[d] == 1;
 }
-// kra P-61e / P-938z: the lane-permuted Kn / natural-k Gn layout (kp) for H <= 20; on gfx938 not at H <= 8, where the
-// 16-column fwd_h slabs (8 CTAs per head, P-938z) need the plain layout.  One rule for every producer / consumer.
+inline bool g2_cur_gfx946() {
+    static int known[64] = {};   // 0 unknown, 1 gfx946 (unless conservative), 2 other
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return false;
+    if (known[d] == 0) {
+        hipDeviceProp_t prop;
+        bool is946 = false;
+#if !defined(G2_946_CONSERVATIVE)
+        if (hipGetDeviceProperties(&prop, d) == hipSuccess)
+            is946 = strncmp(prop.gcnArchName, "gfx946", 6) == 0;
+#endif
+        known[d] = is946 ? 1 : 2;
+    }
+    return known[d] == 1;
+}
+inline long g2_narrow_max_h() {
+    return g2_env_long("KDA_G2_NARROW_MAX_H", g2_cur_gfx946() ? 12 : 8);
+}
+// kra P-61e / P-938z: the lane-permuted Kn / natural-k Gn layout (kp) for H <= 20; on gfx938 not at H <= 8,
+// and on 96-CU gfx946 not at H <= 12, where the 16-column fwd_h slabs (8 CTAs per head) need the plain layout.
 inline bool g2_kp_layout(long H) {
     if (const char* e = g2_getenv("KDA_G2_KPERM_MAX_H")) return H <= atol(e);
-    if (H <= 8 && g2_cur_gfx938()) return false;
+    if (H <= g2_narrow_max_h() && g2_cur_gfx938()) return false;
     return H <= 20;
 }
 

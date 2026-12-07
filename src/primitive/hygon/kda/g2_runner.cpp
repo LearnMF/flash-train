@@ -175,7 +175,24 @@ inline bool g2CurGfx938Or946() {
     return known[d] == 1;
 }
 
-// H <= 20, except on gfx938 at H <= 8 (the 16-column fwd_h slabs need the plain layout).
+inline bool g2CurGfx946() {
+    static int known[64] = {};
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) { return false; }
+    if (known[d] == 0) {
+        hipDeviceProp_t prop;
+        bool is946 = false;
+#if !defined(G2_946_CONSERVATIVE)
+        if (hipGetDeviceProperties(&prop, d) == hipSuccess) {
+            is946 = std::strncmp(prop.gcnArchName, "gfx946", 6) == 0;
+        }
+#endif
+        known[d] = is946 ? 1 : 2;
+    }
+    return known[d] == 1;
+}
+
+// H <= 20, except on gfx938 at H <= 8 and 96-CU gfx946 at H <= 12 (16-col fwd_h slabs need plain layout).
 inline bool g2KpLayout(long H) {
     static const bool dev = [] {
         const char* e = std::getenv(FTRAIN_KDA_DEV);
@@ -183,7 +200,9 @@ inline bool g2KpLayout(long H) {
     }();
     const char* e = dev ? std::getenv("KDA_G2_KPERM_MAX_H") : nullptr;
     if (e) { return H <= std::atol(e); }
-    if (H <= 8 && g2CurGfx938Or946()) { return false; }
+    const char* ne = dev ? std::getenv("KDA_G2_NARROW_MAX_H") : nullptr;
+    const long narrow_max = ne ? std::atol(ne) : (g2CurGfx946() ? 12L : 8L);
+    if (H <= narrow_max && g2CurGfx938Or946()) { return false; }
     return H <= 20;
 }
 

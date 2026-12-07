@@ -254,7 +254,11 @@ __device__ __forceinline__ float exp2_inrange(float x) { return __builtin_amdgcn
 // the call, use_qk_l2norm_in_kernel=False): qn = q, kn = k bit for bit, so skipping the l2norm block
 // leaves every output equal to the X1 chain's (gate -> fwd_intra2_split -> to_gn) on the raw q / k.
 template <int GATE, bool VL, bool L2N = true>
+#if G2_ARCH_946
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2))) g2_fwd_prep_a_kernel(PrepAParams p) {
+#else
 __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
+#endif
     using namespace fi2;
     // One 21 KB arena (3 CTAs/CU), phases alias it (floats):
     //   l2n exchange X      [0, 512)                           before the gate
@@ -264,7 +268,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     //                       rows 16rb+8 (P1a), 4-6 = rows 16rb (P1b), 7 = row 63 (gn, Gn, clamp)
     //   T2 / R              [0, 4352) / [0, 5120)              as fwd_intra2a; R blocks 17-19 overlap
     //                       slots 0-5: a barrier precedes the P1b sp=1 RED (last REF read before it)
-#if G2_ARCH_938P
+#if G2_ARCH_938P && !G2_ARCH_946
     // kra P-938a16 (C4): a 16 KB arena -> 4 CTAs per CU on gfx938 (168 VGPRs still allow 4: resid_probe).  The gate
     // tile goes in 4 rounds of 16 rows (8 KB), the Kn transpose in two token halves (T2 [128][36] bf16), the R partial
     // blocks are flushed to global after P1a and after each P1b half; the REF slots stay at [3072, 4096) throughout.
@@ -357,9 +361,11 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 p.k_rstd[ri] = rk;
             }
             #pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                qv[rb][u >> 2][u & 3] = bf_rne(bf2f(qv[rb][u >> 2][u & 3]) * rq);
-                kv[rb][u >> 2][u & 3] = bf_rne(bf2f(kv[rb][u >> 2][u & 3]) * rk);
+            for (int h = 0; h < 2; ++h) {
+                qv[rb][h] = g2_pack4_bf(bf2f(qv[rb][h][0]) * rq, bf2f(qv[rb][h][1]) * rq,
+                                        bf2f(qv[rb][h][2]) * rq, bf2f(qv[rb][h][3]) * rq);
+                kv[rb][h] = g2_pack4_bf(bf2f(kv[rb][h][0]) * rk, bf2f(kv[rb][h][1]) * rk,
+                                        bf2f(kv[rb][h][2]) * rk, bf2f(kv[rb][h][3]) * rk);
             }
             if (p.qn_out != nullptr && g2_row_ok<M>(row, cl)) {   // kra P-77b: qn / kn for the backward
                 const size_t o2 = cta0 + (size_t)row * rs + cbase;
@@ -512,6 +518,48 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     }
     if (p.stop == 4) return;
     f4* const Rg4 = reinterpret_cast<f4*>(p.R + g2_nat_blk(i, hh, p.H, p.NT, false, 5120));
+#if G2_ARCH_946
+    {   // gfx946: split P1a into 2 rb-halves (acc[4] instead of acc[8]) so prep_a hits 128 VGPR (4 CTAs/CU).
+        #pragma unroll
+        for (int hrb = 0; hrb < 2; ++hrb) {
+            f4 acc[4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) acc[b] = f4{0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int rbi = 0; rbi < 2; ++rbi) {
+                const int rb = 2 * hrb + rbi;
+                float gm[8];
+                ldref(rb, gm);
+                #pragma unroll
+                for (int kt = 0; kt < 4; ++kt) {
+                    const int s0 = 2 * kt, s1 = 2 * kt + 1;
+#if G2_PK2 & 4
+                    const f2 d01 = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gm[s0], gm[s1]});
+                    const float d0 = d01.x, d1 = d01.y;
+#else
+                    const float d0 = G_(rb, s0) - gm[s0], d1 = G_(rb, s1) - gm[s1];
+#endif
+                    const f2 eA = f2{exp2_inrange(d0), exp2_inrange(d1)};
+                    const f2 eB = f2{exp2_inrange(-d0), exp2_inrange(-d1)};
+                    const f2 Bd = f2{K(rb, s0), K(rb, s1)} * eB;
+                    acc[rbi]     = mmac32(f2{Q(rb, s0), Q(rb, s1)} * eA, Bd, acc[rbi]);
+                    acc[2 + rbi] = mmac32(f2{K(rb, s0), K(rb, s1)} * eA, Bd, acc[2 + rbi]);
+                }
+            }
+            const int b0 = 2 * hrb;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                switch ((wv + s) & 3) {
+                    case 0: PA_RED(b0 + 0, acc[0]) break;
+                    case 1: PA_RED(b0 + 1, acc[1]) break;
+                    case 2: PA_RED(4 + b0 + 0, acc[2]) break;
+                    default: PA_RED(4 + b0 + 1, acc[3]) break;
+                }
+                lds_barrier();
+            }
+        }
+    }
+#else
     {   // ---- P1a (verbatim; reference = REF slot rb)
         f4 acc[8];
         #pragma unroll
@@ -558,6 +606,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             lds_barrier();
         }
     }
+#endif
     if (p.stop == 5) return;
     {   // ---- P1b (verbatim; reference = REF slot 3 + rb)
         #pragma unroll
@@ -661,13 +710,20 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
     };
 
 #if G2_MLS938
-    // kra P-938b (gfx938): R blocks I..I+1 and 4+I..5+I (2 KB contiguous each) by MLS into a wave-private 4 KB LDS
-    // slot (smem is free until the first barrier; 4 slots = 16 KB) -- 2 tile loads instead of 8 x 4 B gathers per lane
+    // kra P-938b (gfx938/gfx946): R blocks I..I+1 and 4+I..5+I (2 KB each) by MLS into a wave-private 4 KB LDS slot.
+    // On gfx946, tile 0 sits at 4096*I (odd2k=0) and tile 1 at 4096*I+2048 (odd2k=1) -> odd2k = (slot >> 1) & 1.
     float* rl = smem + I * 1024;
     g2_mls_tile(Rg + I * 256, 32, rl);
     g2_mls_tile(Rg + (4 + I) * 256, 32, rl + 512);
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    auto R4l = [&](int slot) { const float* r = rl + slot * 256 + 4 * m + q4; return f4{r[0], r[64], r[128], r[192]}; };
+    g2_mls_wait();
+    auto R4l = [&](int slot) {
+        const int odd2k = (slot >> 1) & 1;
+        const float* tb = rl + (slot >> 1) * 512;
+        const int r0 = 16 * (slot & 1) + (m >> 2);
+        const int c  = 4 * (m & 3) + q4;
+        return f4{tb[g2_mls_off_f(r0, c, odd2k)], tb[g2_mls_off_f(r0 + 4, c, odd2k)],
+                  tb[g2_mls_off_f(r0 + 8, c, odd2k)], tb[g2_mls_off_f(r0 + 12, c, odd2k)]};
+    };
     f4 Aqkd = R4l(0), Ld = R4l(2);
     f4 Aqko[NA], Akko[NA];
 #if KDA_P938B2
@@ -678,7 +734,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");    // previous LDS reads of the slot have returned
         #pragma unroll
         for (int t = 0; t < 2; ++t) if (bb + 2 * t <= b0 + I - 1) g2_mls_tile(Rg + (bb + 2 * t) * 256, 32, rl + 512 * t);
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        g2_mls_wait();
         #pragma unroll
         for (int cb = 0; cb < I; ++cb) dst[cb] = R4l(b0 + cb - bb);
     };
@@ -856,7 +912,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
 template <bool VL>
 __global__ void __launch_bounds__(256) g2_fwd_prep_b_kernel(PrepBParams p) {
 #if G2_ARCH_938P
-    __shared__ __align__(16) float smem[4096];       // kra P-938w: 16 KB (4 CTAs per CU), T2 swizzled
+    __shared__ __align__(4096) float smem[4096];     // 16 KB (4-8 CTAs/CU), 4 KB-aligned base for gfx946 MLS odd2k
 #else
     __shared__ __align__(16) float smem[4352];
 #endif

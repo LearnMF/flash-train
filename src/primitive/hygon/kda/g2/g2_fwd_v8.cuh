@@ -380,12 +380,21 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
     auto write_h = [&](int kb, f4* ht, int ib = -1) {
         #pragma unroll
         for (int vt = 0; vt < 2; ++vt) {
+#if G2_ARCH_946
+            hx[vt] = g2_pack4_bf(ht[vt][0], ht[vt][1], ht[vt][2], ht[vt][3]);
+            if constexpr (!KP) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    reinterpret_cast<short*>(hB)[(16 * vt + m) * kPadK + 16 * kb + c_col(l, e)] = hx[vt][e];
+            }
+#else
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 hx[vt][e] = bf_rne_int(ht[vt][e]);
                 if constexpr (!KP)
                     reinterpret_cast<short*>(hB)[(16 * vt + m) * kPadK + 16 * kb + c_col(l, e)] = hx[vt][e];
             }
+#endif
             if constexpr (KP)   // kra P-61e: Kn lane-permuted -> lane holds k = 4 q4 + e (consecutive)
                 *reinterpret_cast<v4bh*>(hB + (16 * vt + hrow) * kPadK + 16 * kb + 4 * q4) = hx[vt];
             if constexpr (BP) {   // kra P-63: bN(h) slot straight from the registers
@@ -469,6 +478,16 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);   // kra P-11: keep load spacing
         {
             v4bh x0, x1;
+#if G2_ARCH_946
+            x0 = g2_pack4_bf(bf2f(uf0[0]) - acc0[0], bf2f(uf0[1]) - acc0[1], bf2f(uf0[2]) - acc0[2], bf2f(uf0[3]) - acc0[3]);
+            x1 = g2_pack4_bf(bf2f(uf1[0]) - acc1[0], bf2f(uf1[1]) - acc1[1], bf2f(uf1[2]) - acc1[2], bf2f(uf1[3]) - acc1[3]);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int vc = VP ? 4 * q4 + e : c_col(l, e);
+                reinterpret_cast<short*>(vB)[(16 * 0 + vc) * kPadT + 16 * r1 + m] = x0[e];
+                reinterpret_cast<short*>(vB)[(16 * 1 + vc) * kPadT + 16 * r1 + m] = x1[e];
+            }
+#else
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const float u0 = __uint_as_float(((uint32_t)(unsigned short)uf0[e]) << 16);
@@ -479,6 +498,7 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
                 reinterpret_cast<short*>(vB)[(16 * 0 + vc) * kPadT + 16 * r1 + m] = x0[e];
                 reinterpret_cast<short*>(vB)[(16 * 1 + vc) * kPadT + 16 * r1 + m] = x1[e];
             }
+#endif
             if constexpr (!VP) {
             if (hasVn) {                       // forward: Vn unused (null)
                 *reinterpret_cast<v4bh*>(p.Vn + (((chunk + i) * 4 + r1) * 8 + 2 * vs + 0) * 256 + l * 4) = x0;
@@ -1019,20 +1039,23 @@ extern "C" int g2_fwd_h_v8o2(const void* Wn, const void* Kn, const void* Un, con
     else if (O == nullptr && Ob != nullptr && !Vn && HbN && !ANv) mode = 5;   // kra P-82: forward saves h
     // kra P-24: at deep saturation cap v8o4 at 2 CTAs/CU (24 KB LDS per CTA) so the K-side
     // operands shared by a head's 4 V-slab CTAs stay in L2.
-    const bool throttle = 4L * nseg * H >= g2_env_long("KDA_G2_V8O4_THROTTLE_MIN_CTAS", 224);
+    const bool is946 = g2_cur_gfx946();
+    const long v8_th_min = g2_env_long("KDA_G2_V8O4_THROTTLE_MIN_CTAS", is946 ? 288 : 224);
+    const long v8_topup_kb = g2_env_long("KDA_G2_V8O4_TOPUP_KB", is946 ? 0 : 24);
+    const bool throttle = v8_topup_kb > 0 && 4L * nseg * H >= v8_th_min;
     auto launch4 = [&](auto kern) {
-        const size_t dyn = throttle ? g2_lds_topup(kern, 24 * 1024) : 0;
+        const size_t dyn = throttle ? g2_lds_topup(kern, (size_t)v8_topup_kb * 1024) : 0;
         hipLaunchKernelGGL(kern, grid, dim3(256), dyn, s, p);
     };
     // kra P-52: narrow MODE 4 at deep saturation keeps the production instance on the raw Gn
     const bool raw4 = GnRaw != nullptr && 4L * nseg * H >= g2_env_long("KDA_G2_BN_RAW_MIN_CTAS", 192);
     auto launch4raw = [&](auto kern) {
         FwdOParams q = p; q.Gn = (const float*)GnRaw;
-        const size_t dyn = throttle ? g2_lds_topup(kern, 24 * 1024) : 0;
+        const size_t dyn = throttle ? g2_lds_topup(kern, (size_t)v8_topup_kb * 1024) : 0;
         hipLaunchKernelGGL(kern, grid, dim3(256), dyn, s, q);
     };
     // kra P-58: SGPR wave index only in the chain-bound regime (at most one CTA per CU)
-    const bool sg = 4L * nseg * H <= g2_env_long("KDA_G2_SGPR_MAX_CTAS", 80);
+    const bool sg = 4L * nseg * H <= g2_env_long("KDA_G2_SGPR_MAX_CTAS", is946 ? 96 : 80);
     const bool st = H0 != nullptr || Ht != nullptr;   // state ports: the same instance with ST
     // kra P-938cp1: the CP summary pass (state only, no output) on its own compile-time instance (MODE 6) instead of
     // the generic one, whose runtime-optional outputs make the waitcnt pass count the skip path (P-9).  gfx938, 16K:
@@ -1101,7 +1124,7 @@ extern "C" int g2_fwd_h_v8o2(const void* Wn, const void* Kn, const void* Un, con
     // pass 0.35 -> 0.30 at H = 8 (narrow) but 0.93 -> 1.03 at H = 64 and 1.38 -> 1.69 at H = 96, so it never goes wide.
     // The transition-matrix slabs exist in v8o4 only.  KDA_G2_CP_WST=0: state ports always on v8o4.
     const bool wst = HtAux == nullptr && (!st || (g2_cur_gfx938() && g2_env_long("KDA_G2_CP_WST", 1) != 0));
-    const bool narrow938 = r1a && !kp && wst && H <= 8 && g2_cur_gfx938();
+    const bool narrow938 = r1a && !kp && wst && H <= g2_narrow_max_h() && g2_cur_gfx938();
     // kra P-938wd: gfx938 at H >= 64 (>= 128 wide CTAs): wide at every NT -- the hand-off-free ceiling showed fwd_h's
     // K-side reads at 30-55% of its time there; wide 1.04x (2K) .. 1.16x (16K).  At H = 32 (64 CTAs) it loses 0.74-0.79x.
     const long wmin_nt = g2_env_long("KDA_G2_V8O4W_MIN_NT", g2_cur_gfx938() && H >= 64 ? 0 : 512);

@@ -427,11 +427,19 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                         #pragma unroll
                         for (int off = 1; off < 64; off <<= 1)
                             dot += __shfl_xor(dot, off, 64);    // fixed-order tree
+#if G2_ARCH_946 && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+                        const uint32_t o2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(
+                            0, dyv[w2][u].x * r4[w2][u] - dot * y0 * r4[w2][u],
+                            0, dyv[w2][u].y * r4[w2][u] - dot * y1 * r4[w2][u], false);
+                        if (g2_row_ok<M>(r0 + u, cl))
+                            *reinterpret_cast<uint32_t*>(out + so + u * (p.H * kK) + c2) = o2;
+#else
                         short2 o;
                         o.x = bf_rne_int(dyv[w2][u].x * r4[w2][u] - dot * y0 * r4[w2][u]);
                         o.y = bf_rne_int(dyv[w2][u].y * r4[w2][u] - dot * y1 * r4[w2][u]);
                         if (g2_row_ok<M>(r0 + u, cl))
                             *reinterpret_cast<short2*>(out + so + u * (p.H * kK) + c2) = o;
+#endif
                     }
                 }
             }

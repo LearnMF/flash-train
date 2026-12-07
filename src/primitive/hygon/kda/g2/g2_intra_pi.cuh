@@ -44,6 +44,10 @@ typedef float f2v __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ f4 mm8(f2v a, f2v b, f4 c) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     return __builtin_amdgcn_mmac_f32_16x16x8f32(a, b, c);
+#elif G2_ARCH_946 && !defined(G2_FORCE_MMAC4_F32) && __has_builtin(__builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts)
+    typedef int g2_i2 __attribute__((ext_vector_type(2)));
+    union { f2v f; g2_i2 i; } ua{a}, ub{b};
+    return __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(ua.i, ub.i, c, false, false);
 #elif (defined(__gfx946__) || defined(G2_FORCE_MMAC4_F32)) && __has_builtin(__builtin_hcu_mmac_16x16x4_f32_vstep_lts)
     c = __builtin_hcu_mmac_16x16x4_f32_vstep_lts(a[0], b[0], c, 0, false);
     c = __builtin_hcu_mmac_16x16x4_f32_vstep_lts(a[1], b[1], c, 0, false);

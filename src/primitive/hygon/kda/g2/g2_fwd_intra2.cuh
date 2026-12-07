@@ -39,6 +39,10 @@ typedef float f2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ f4 mmac32(f2 a, f2 b, f4 c) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     return __builtin_amdgcn_mmac_f32_16x16x8f32(a, b, c);
+#elif G2_ARCH_946 && !defined(G2_FORCE_MMAC4_F32) && __has_builtin(__builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts)
+    typedef int g2_i2 __attribute__((ext_vector_type(2)));
+    union { f2 f; g2_i2 i; } ua{a}, ub{b};
+    return __builtin_hcu_mmac_f32_16x16x8_tf32_lit_lts(ua.i, ub.i, c, false, false);
 #elif (defined(__gfx946__) || defined(G2_FORCE_MMAC4_F32)) && __has_builtin(__builtin_hcu_mmac_16x16x4_f32_vstep_lts)
     c = __builtin_hcu_mmac_16x16x4_f32_vstep_lts(a[0], b[0], c, 0, false);
     c = __builtin_hcu_mmac_16x16x4_f32_vstep_lts(a[1], b[1], c, 0, false);
@@ -73,9 +77,7 @@ __device__ __forceinline__ void wave_lds_order() {
     __builtin_amdgcn_sched_barrier(0);
 }
 __device__ __forceinline__ v4bh pack4(f4 x) {
-    v4bh r;
-    r[0] = bf_rne(x[0]); r[1] = bf_rne(x[1]); r[2] = bf_rne(x[2]); r[3] = bf_rne(x[3]);
-    return r;
+    return g2_pack4_bf(x[0], x[1], x[2], x[3]);
 }
 __device__ __forceinline__ constexpr int pidx(int rb, int cb) { return rb * (rb - 1) / 2 + cb; }
 __device__ __forceinline__ float lo_bf(uint32_t w) { return bf2f((short)(w & 0xffffu)); }
