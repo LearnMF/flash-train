@@ -40,9 +40,9 @@ class _Gdn(torch.autograd.Function):
         ctx.l2norm_qk = l2norm_qk
         ctx.set_materialize_grads(False)
         if _backward_shape(q, v):
-            beta_f = beta.float().contiguous()
+            beta_in = beta.contiguous() if beta.dtype in (torch.bfloat16, torch.float32) else beta.float().contiguous()
             out, ht, h, w, vn, A, gc, q_rstd, k_rstd = gdn_forward_saved(
-                q, k, v, g, beta_f, scale, initial_state, output_final_state, save_ctx, l2norm_qk,
+                q, k, v, g, beta_in, scale, initial_state, output_final_state, save_ctx, l2norm_qk,
             )
             if save_ctx:
                 rstd_pair = (q_rstd, k_rstd) if l2norm_qk else ()
@@ -50,6 +50,10 @@ class _Gdn(torch.autograd.Function):
             else:
                 ctx.save_for_backward(q, k, v, g, beta)
             return out, ht
+        if l2norm_qk:
+            qf, kf = q.float(), k.float()
+            q = (qf * torch.rsqrt((qf * qf).sum(-1, keepdim=True) + 1e-6)).to(q.dtype).contiguous()
+            k = (kf * torch.rsqrt((kf * kf).sum(-1, keepdim=True) + 1e-6)).to(k.dtype).contiguous()
         ctx.save_for_backward(q, k, v, g, beta, *(() if initial_state is None else (initial_state,)))
         return gdn_forward(q, k, v, g, beta.float().contiguous(), scale, initial_state, output_final_state)
 
@@ -62,8 +66,9 @@ class _Gdn(torch.autograd.Function):
         if len(saved) >= 10:
             h, w, vn, A, gc = saved[5:10]
             q_rstd, k_rstd = saved[10:12] if ctx.l2norm_qk else (None, None)
+            beta_in = beta.contiguous() if beta.dtype in (torch.bfloat16, torch.float32) else beta.float().contiguous()
             dq, dk, dv, dg, dbeta, dh0 = gdn_backward_saved(
-                q, k, v, g, beta.float().contiguous(), dout_c, h, w, vn, A, gc,
+                q, k, v, g, beta_in, dout_c, h, w, vn, A, gc,
                 ctx.scale, dht_c, q_rstd, k_rstd, ctx.has_state,
             )
         else:
@@ -102,7 +107,6 @@ def chunk_gated_delta_rule(
     cu_seqlens_cpu=None, cp_context=None, **kwargs,
 ):
     _unsupported(
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
         allow_neg_eigval=allow_neg_eigval, state_v_first=state_v_first,
         cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, cp_context=cp_context,

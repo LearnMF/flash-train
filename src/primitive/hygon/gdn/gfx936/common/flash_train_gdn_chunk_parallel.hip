@@ -81,9 +81,35 @@ __device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs& 
     }
 }
 
+template<int K>
+__global__ __launch_bounds__(256) void gdn_qk_l2norm_rstd_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+    float* __restrict__ q_rstd, float* __restrict__ k_rstd, std::size_t ntok) {
+    constexpr int TPT = K / 8;  // 16 for K=128, 8 for K=64
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const std::size_t tok = tid / TPT;
+    const int lg          = threadIdx.x & (TPT - 1);
+    const uint16_t* src   = blockIdx.y == 0 ? q : k;
+    float* dst            = blockIdx.y == 0 ? q_rstd : k_rstd;
+    float ss              = 0.0f;
+    if (tok < ntok) {
+        const u16x8 v = *reinterpret_cast<const u16x8*>(src + tok * K + lg * 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float f = bf2f(v[i]);
+            ss += f * f;
+        }
+    }
+#pragma unroll
+    for (int off = 1; off < TPT; off <<= 1) ss += __shfl_xor(ss, off, 64);
+    if (tok < ntok && lg == 0) dst[tok] = rsqrtf(ss + 1e-6f);
+}
+
 template<int K, int V, bool WRITE_A>
 __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
                                                         const float* __restrict__ g, const float* __restrict__ beta,
+                                                        const uint16_t* __restrict__ beta_bf16,
+                                                        const float* __restrict__ k_rstd,
                                                         uint16_t* __restrict__ w, uint16_t* __restrict__ u,
                                                         float* __restrict__ gc_out, uint16_t* __restrict__ A_out, int S,
                                                         int H, int HV) {
@@ -98,7 +124,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
     // fp32 64x64) -> kb^T / vb^T (bf16 [n][s]) -> w/u output staging.
     __shared__ __align__(16) unsigned char sRA[RA];
     __shared__ __align__(16) float sRB[7 * 256];  // sX (3 x 16x16) + sD (4 x 16x16) solver scratch
-    __shared__ float sGc[kC], sB[kC], sE[kC];
+    __shared__ float sGc[kC], sB[kC], sEKr[kC], sKr[kC];
     unsigned short* sK  = reinterpret_cast<unsigned short*>(sRA);
     float* sXm          = reinterpret_cast<float*>(sRA);
     unsigned short* sT  = reinterpret_cast<unsigned short*>(sRA);
@@ -140,10 +166,12 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
                 const float y = __shfl_up(x, o, 64);
                 if (lane >= o) x += y;
             }
-            const float bt                  = beta[(row0 + lane) * HV + hv];
+            const float bt = beta_bf16 ? bf2f(beta_bf16[(row0 + lane) * HV + hv]) : beta[(row0 + lane) * HV + hv];
+            const float kr = k_rstd ? k_rstd[(row0 + lane) * H + hk] : 1.0f;
             sGc[lane]                       = x;
             sB[lane]                        = bt;
-            sE[lane]                        = exp2f(x);
+            sKr[lane]                       = kr;
+            sEKr[lane]                      = exp2f(x) * kr;
             gc_out[(row0 + lane) * HV + hv] = x;
         }
     }
@@ -163,11 +191,11 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
         __syncthreads();  // sK is overwritten by X below
         if (tn <= tm) {
             const int r    = tm * 16 + lo;
-            const float br = sB[r], gr = sGc[r];
+            const float br = sB[r] * sKr[r], gr = sGc[r];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const int c = tn * 16 + hq + 4 * q;
-                if (r > c) sXm[r * XS + c] = br * exp2f(gr - sGc[c]) * acc[q];
+                if (r > c) sXm[r * XS + c] = br * sKr[c] * exp2f(gr - sGc[c]) * acc[q];
             }
         }
     }
@@ -295,8 +323,8 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
                 *reinterpret_cast<const u16x8*>(sKO + t * OS + c);
         }
     };
-    // kb^T[kk][s] = k[s][kk] beta_s 2^gc_s  (k tile prefetched in registers: its LDS copy was reused)
-    store_tile<K, BS, true>(sT, kreg, sB, sE, tid);
+    // kb^T[kk][s] = k[s][kk] beta_s 2^gc_s k_rstd_s (k tile prefetched in registers: its LDS copy was reused)
+    store_tile<K, BS, true>(sT, kreg, sB, sEKr, tid);
     __syncthreads();
     gemm_out(std::integral_constant<int, K>{});
     store_rows(w + (row0 * HV + hv) * K, K);
@@ -341,7 +369,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                                                                const uint16_t* __restrict__ k,
                                                                const uint16_t* __restrict__ vn,
                                                                const uint16_t* __restrict__ h,
-                                                               const float* __restrict__ gc, uint16_t* __restrict__ o,
+                                                               const float* __restrict__ gc,
+                                                               const float* __restrict__ q_rstd,
+                                                               const float* __restrict__ k_rstd, uint16_t* __restrict__ o,
                                                                int S, int H, int HV, int V, float scale) {
     constexpr int KT16 = K / 16, VT16 = VB / 16, BV = VB * NP;
     constexpr int VS = kC + 4, HS = K + 4, OS = OG * VB + 4;
@@ -353,7 +383,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
     constexpr int KS  = K + 4;  // sK[s][kk]
     constexpr int BUF = (HSZ + VB * VS > kC * KS) ? HSZ + VB * VS : kC * KS;
     __shared__ __align__(16) unsigned short sBuf[BUF];
-    __shared__ float sGc[kC];
+    __shared__ float sGc[kC], sQr[kC], sKr[kC];
     unsigned short* const sH  = sBuf;  // h pass, later the output staging
     unsigned short* const sVT = sBuf + HSZ;
     unsigned short* const sO  = sH;
@@ -411,6 +441,8 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
     for (int tk = 0; tk < KT16; ++tk)
         qa[tk] = *reinterpret_cast<const v4s*>(qB + static_cast<std::size_t>(tr) * qkRow + 16 * tk);
     const float gcv = tid < kC ? gc[(row0 + tid) * HV + hv] : 0.f;
+    const float qrv = (tid < kC && q_rstd) ? q_rstd[(row0 + tid) * H + hk] : 1.f;
+    const float krv = (tid < kC && k_rstd) ? k_rstd[(row0 + tid) * H + hk] : 1.f;
 
     // ---- P = q k^T over the s-tiles <= this wave's row tile (runs under the loads) ----
 #pragma unroll
@@ -455,13 +487,18 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
             }
         }
     };
-    if (tid < kC) sGc[tid] = gcv;
+    if (tid < kC) {
+        sGc[tid] = gcv;
+        sQr[tid] = qrv;
+        sKr[tid] = krv;
+    }
     store_pass(0);
     __syncthreads();
 
     // ---- gate + causal mask in registers: P becomes the A operand of P.vn ----
-    const float gt = sGc[tr];
-    const float et = exp2f(gt) * scale;
+    const float gt  = sGc[tr];
+    const float qrt = sQr[tr];
+    const float et  = exp2f(gt) * scale * qrt;
     v4s af[4];
 #pragma unroll
     for (int ts = 0; ts < 4; ++ts) {
@@ -470,7 +507,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int c   = ts * 16 + hq + 4 * i;
-                const float x = (c <= tr) ? pacc[ts][i] * exp2f(gt - sGc[c]) * scale : 0.0f;
+                const float x = (c <= tr) ? pacc[ts][i] * exp2f(gt - sGc[c]) * scale * qrt * sKr[c] : 0.0f;
                 af[ts][i]     = static_cast<short>(f2bf(x));
             }
         }
@@ -525,21 +562,39 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
 
 }  // namespace
 
+extern "C" int flash_train_gdn_qk_l2norm_rstd_bf16(const uint16_t* q, const uint16_t* k, float* q_rstd, float* k_rstd,
+                                                   int B, int S, int H, int K, void* stream) {
+    if (!q || !k || !q_rstd || !k_rstd) return 1;
+    if (B <= 0 || S <= 0 || H <= 0 || (K != 64 && K != 128)) return 2;
+    const std::size_t ntok = static_cast<std::size_t>(B) * S * H;
+    const int tpt          = K / 8;
+    const unsigned blocks  = static_cast<unsigned>((ntok * tpt + 255) / 256);
+    hipStream_t st         = static_cast<hipStream_t>(stream);
+    if (K == 128) {
+        hipLaunchKernelGGL((gdn_qk_l2norm_rstd_kernel<128>), dim3(blocks, 2), dim3(256), 0, st, q, k, q_rstd, k_rstd,
+                           ntok);
+    } else {
+        hipLaunchKernelGGL((gdn_qk_l2norm_rstd_kernel<64>), dim3(blocks, 2), dim3(256), 0, st, q, k, q_rstd, k_rstd,
+                           ntok);
+    }
+    return hipGetLastError() == hipSuccess ? 0 : 5;
+}
+
 extern "C" int flash_train_gdn_intra_bf16(const FlashTrainGDNIntraArgs* a, void* stream) {
-    if (!a || !a->k || !a->v || !a->g || !a->beta || !a->w || !a->u || !a->gc) return 1;
+    if (!a || !a->k || !a->v || !a->g || (!a->beta && !a->beta_bf16) || !a->w || !a->u || !a->gc) return 1;
     if (a->S % kC || a->HV % a->H) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     dim3 grid(a->S / kC, a->B * a->HV);
-#define L(KK, VV)                                                                                                    \
-    if (a->K == KK && a->V == VV) {                                                                                  \
-        if (a->A) {                                                                                                  \
-            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, true>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,  \
-                               a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);                                          \
-        } else {                                                                                                     \
-            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, false>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta, \
-                               a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV);                                       \
-        }                                                                                                            \
-        return hipGetLastError() == hipSuccess ? 0 : 5;                                                              \
+#define L(KK, VV)                                                                                                      \
+    if (a->K == KK && a->V == VV) {                                                                                    \
+        if (a->A) {                                                                                                    \
+            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, true>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,    \
+                               a->beta_bf16, a->k_rstd, a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);                   \
+        } else {                                                                                                       \
+            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, false>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,   \
+                               a->beta_bf16, a->k_rstd, a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV);                \
+        }                                                                                                              \
+        return hipGetLastError() == hipSuccess ? 0 : 5;                                                                \
     }
     L(128, 128)
     L(64, 128)
@@ -559,7 +614,7 @@ extern "C" int flash_train_gdn_chunk_o_bf16(const FlashTrainGDNChunkOArgs* a, vo
     const dim3 grid(static_cast<unsigned>((a->V / bv) * (a->S / kC) * a->B * a->HV));
 #define CO_LAUNCH(KK, NPP)                                                                                             \
     hipLaunchKernelGGL((gdn_chunk_o_kernel<KK, kCoVB, NPP, kCoOG>), grid, dim3(kThreads), 0, st, a->q, a->k, a->v_new, \
-                       a->h, a->gc, a->o, a->S, a->H, a->HV, a->V, a->scale)
+                       a->h, a->gc, a->q_rstd, a->k_rstd, a->o, a->S, a->H, a->HV, a->V, a->scale)
     if (a->K == 128) {
         if (wide)
             CO_LAUNCH(128, kCoNP);

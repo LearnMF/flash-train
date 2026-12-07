@@ -77,9 +77,11 @@ template<int K, int V>
 __global__ void __launch_bounds__(256)
     gdn_bwd_wy_kernel(const uint16_t* __restrict__ gk, const uint16_t* __restrict__ gv, const uint16_t* __restrict__ gA,
                       const uint16_t* __restrict__ gdw, const uint16_t* __restrict__ gdu, const uint16_t* gdkin,
-                      const float* __restrict__ gbeta, const float* __restrict__ ggc, const float* __restrict__ gplanes,
-                      uint16_t* gdk, uint16_t* __restrict__ gdv, float* __restrict__ gdg, float* __restrict__ gdbeta,
-                      int B, int S, int H, int HV, int nplanes) {
+                      const float* __restrict__ gbeta, const uint16_t* __restrict__ gbeta_bf16,
+                      const float* __restrict__ ggc, const float* __restrict__ gk_rstd,
+                      const float* __restrict__ gplanes, uint16_t* gdk, uint16_t* __restrict__ gdv,
+                      float* __restrict__ gdg, float* __restrict__ gdbeta, uint16_t* __restrict__ gdbeta_bf16,
+                      int B, int S, int H, int HV, int nplanes, int fuse_k_l2norm_bwd) {
     constexpr int NKS = K / 64, NVS = V / 64, NS = NKS + NVS;
     __shared__ __align__(16) uint16_t sAT[TILE];
     __shared__ __align__(16) uint16_t sR1[TILE];
@@ -87,6 +89,8 @@ __global__ void __launch_bounds__(256)
     __shared__ __align__(16) float sGc[64];
     __shared__ __align__(16) float sBeta[64];
     __shared__ __align__(16) float sBE[64];
+    __shared__ __align__(16) float sBEK[64];
+    __shared__ __align__(16) float sKr[64];
     __shared__ float sCol[256];
     __shared__ float sDg[64];
 
@@ -131,10 +135,15 @@ __global__ void __launch_bounds__(256)
     float plane = 0.0f;
     if (tid < 64) {
         const size_t tt = tokbase + tid;
-        const float gcv = ggc[tt * HV + hv], bv = gbeta[tt * HV + hv];
+        const float gcv = ggc[tt * HV + hv];
+        const float bv  = gbeta_bf16 ? bf2f(gbeta_bf16[tt * HV + hv]) : gbeta[tt * HV + hv];
+        const float krv = gk_rstd ? gk_rstd[tt * H + hk] : 1.0f;
+        const float be  = bv * exp2f(gcv);
         sGc[tid]   = gcv;
         sBeta[tid] = bv;
-        sBE[tid]   = bv * exp2f(gcv);
+        sKr[tid]   = krv;
+        sBE[tid]   = be;
+        sBEK[tid]  = be * krv;
         for (int p = 0; p < nplanes; ++p) plane += gplanes[static_cast<size_t>(p) * B * S * HV + tt * HV + hv];
     }
 #pragma unroll
@@ -152,7 +161,7 @@ __global__ void __launch_bounds__(256)
     uint4 kreg[NKS][2];      // raw k, kept for the dk chain product
     float sK = 0.0f, sV = 0.0f;
     v4s afr[4];
-    float betar = 0.0f, bbe = 0.0f;
+    float betar = 0.0f, bbe = 0.0f, krr = 1.0f;
 
 #pragma unroll
     for (int s = 0; s < NS; ++s) {
@@ -169,6 +178,7 @@ __global__ void __launch_bounds__(256)
             for (int ks = 0; ks < 4; ++ks) afr[ks] = *reinterpret_cast<const v4s*>(sAT + r * ST + 16 * ks + 4 * hq);
             betar = sBeta[r];
             bbe   = sBE[r];
+            krr   = sKr[r];
         }
         // dA += (dw|dv2) (k|v)^T, Gram += k k^T
 #pragma unroll
@@ -233,7 +243,7 @@ __global__ void __launch_bounds__(256)
         __syncthreads();
         if (s + 1 < NS) cur = nxt;
     }
-    sK = rsum4(sK);
+    sK = rsum4(sK) * krr;
     sV = rsum4(sV);
     // dk(dqkwg) rows: issue now, used after the chain
     uint4 dki[NKS][2];
@@ -251,7 +261,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int j     = 16 * it + hq + 4 * e;
-            const float val = dAk[it][e] * sBE[j] + dAv[it][e] * sBeta[j];
+            const float val = dAk[it][e] * sBEK[j] + dAv[it][e] * sBeta[j];
             x[e]            = (r > j) ? f2bf(val) : 0u;
         }
         Xfr[it] = pk4(pack2(x[0], x[1]), pack2(x[2], x[3]));
@@ -296,7 +306,7 @@ __global__ void __launch_bounds__(256)
             const unsigned bits  = (r > c) ? f2bf(-Z[it][e] * exp2f(gcr - sGc[c])) : 0u;
             sR1[r * ST + c]      = static_cast<uint16_t>(bits);
             const float dap      = bf2f(static_cast<uint16_t>(bits));
-            const float gg       = Gm[it][e];
+            const float gg       = Gm[it][e] * krr * sKr[c];
             rb                  += dap * gg;
             float cw             = dap * betar * gg;  // column partial: sum over rows (lo) and waves
             cw                  += __shfl_xor(cw, 1);
@@ -322,18 +332,23 @@ __global__ void __launch_bounds__(256)
             const unsigned w1 = (s >> 1) == 0 ? t1.x : t1.y;
             const float d1    = bf2f(static_cast<uint16_t>((w1 >> (16 * (s & 1))) & 0xffffu));
             const float d2    = bf2f(sR1[(x0 + s) * ST + r]);
-            m4[s]             = f2bf(betar * d1 + bxv[s] * d2);
+            m4[s]             = f2bf((betar * d1 + bxv[s] * d2) * sKr[x0 + s]);
         }
         Mfr[ks] = pk4(pack2(m4[0], m4[1]), pack2(m4[2], m4[3]));
     }
     // per-row scalars (valid in the hq == 0 lanes, used there)
     if (hq == 0) {
-        const float csum                = sCol[r] + sCol[64 + r] + sCol[128 + r] + sCol[192 + r];
-        const float e2                  = exp2f(gcr);
-        sDg[r]                          = sDg[r] + betar * e2 * sK + betar * rb - csum;
-        gdbeta[(tokbase + r) * HV + hv] = e2 * sK + sV + rb;
+        const float csum = sCol[r] + sCol[64 + r] + sCol[128 + r] + sCol[192 + r];
+        const float e2   = exp2f(gcr);
+        sDg[r]           = sDg[r] + betar * e2 * sK + betar * rb - csum;
+        const float dbv  = e2 * sK + sV + rb;
+        if (gdbeta_bf16)
+            gdbeta_bf16[(tokbase + r) * HV + hv] = f2bf(dbv);
+        else
+            gdbeta[(tokbase + r) * HV + hv] = dbv;
     }
-    // ---- dk = dk(dqkwg) + beta e Dk + Mtot k ----
+    // ---- dk = dk(dqkwg) + beta e Dk + Mtot k_norm (+ optional fused l2norm_bwd) ----
+    float dot_k = 0.0f;
 #pragma unroll
     for (int s = 0; s < NKS; ++s) {
 #pragma unroll
@@ -350,24 +365,60 @@ __global__ void __launch_bounds__(256)
                 ch[q]        = mma(Mfr[ks], bq, ch[q]);
             }
         }
+        if (fuse_k_l2norm_bwd) {
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
-            unsigned o[4];
+            for (int m = 0; m < 2; ++m) {
 #pragma unroll
-            for (int e2 = 0; e2 < 4; ++e2) {
-                unsigned h2v[2];
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int e = 2 * e2 + j;
+                for (int e = 0; e < 8; ++e) {
                     const float tot =
                         bf2f(static_cast<uint16_t>(elem(dki[s][m], e))) + dkacc[s][m][e] + ch[2 * m + (e >> 2)][e & 3];
-                    h2v[j] = f2bf(tot);
+                    dkacc[s][m][e] = tot;
+                    dot_k         += tot * bf2f(static_cast<uint16_t>(elem(kreg[s][m], e)));
                 }
-                o[e2] = pack2(h2v[0], h2v[1]);
             }
-            *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
+        } else {
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                unsigned o[4];
+#pragma unroll
+                for (int e2 = 0; e2 < 4; ++e2) {
+                    unsigned h2v[2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int e = 2 * e2 + j;
+                        const float tot = bf2f(static_cast<uint16_t>(elem(dki[s][m], e))) + dkacc[s][m][e] +
+                                          ch[2 * m + (e >> 2)][e & 3];
+                        h2v[j] = f2bf(tot);
+                    }
+                    o[e2] = pack2(h2v[0], h2v[1]);
+                }
+                *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
+            }
         }
         if (s + 1 < NKS) __syncthreads();
+    }
+    if (fuse_k_l2norm_bwd) {
+        dot_k             = rsum4(dot_k);
+        const float kr3d  = krr * krr * krr * dot_k;
+#pragma unroll
+        for (int s = 0; s < NKS; ++s) {
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                unsigned o[4];
+#pragma unroll
+                for (int e2 = 0; e2 < 4; ++e2) {
+                    unsigned h2v[2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int e     = 2 * e2 + j;
+                        const float kv  = bf2f(static_cast<uint16_t>(elem(kreg[s][m], e)));
+                        h2v[j]          = f2bf(krr * dkacc[s][m][e] - kr3d * kv);
+                    }
+                    o[e2] = pack2(h2v[0], h2v[1]);
+                }
+                *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
+            }
+        }
     }
     __syncthreads();
     // reverse in-chunk cumsum of dg (one wave, lane = token)
@@ -384,30 +435,95 @@ __global__ void __launch_bounds__(256)
 
 // Group sum of per-v-head dq / dk to the H key heads: out[b,s,hk] = sum_g in[b,s,hk*G+g].  Fixed
 // summation order (g ascending, fp32), no atomics.  grid.y selects dq or dk.
+// When rstd0 / rstd1 are non-null, fuses L2-norm backward projection against x0 (q) / x1 (k).
+template<int K>
 __global__ void __launch_bounds__(256)
     gdn_bwd_groupsum_kernel(const uint16_t* __restrict__ in0, const uint16_t* __restrict__ in1,
-                            uint16_t* __restrict__ out0, uint16_t* __restrict__ out1, size_t nchunks, int H, int HV,
-                            int K) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (idx >= nchunks) return;
-    const uint16_t* in = blockIdx.y == 0 ? in0 : in1;
-    uint16_t* out      = blockIdx.y == 0 ? out0 : out1;
-    const int cpr      = K / 8;  // 16B chunks per row
-    const int c        = static_cast<int>(idx % cpr);
-    const size_t rest  = idx / cpr;
-    const int hk       = static_cast<int>(rest % H);
-    const size_t t     = rest / H;
-    const int G        = HV / H;
-    float acc[8]       = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int g = 0; g < G; ++g) {
-        const uint4 q = *reinterpret_cast<const uint4*>(in + (t * HV + hk * G + g) * K + 8 * c);
+                            const uint16_t* __restrict__ x0, const uint16_t* __restrict__ x1,
+                            const float* __restrict__ rstd0, const float* __restrict__ rstd1,
+                            uint16_t* __restrict__ out0, uint16_t* __restrict__ out1, size_t nchunks, int H, int HV) {
+    constexpr int cpr = K / 8;  // 16B chunks per row (16 or 8)
+    const size_t idx  = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const bool active = idx < nchunks;
+    const uint16_t* in  = blockIdx.y == 0 ? in0 : in1;
+    const uint16_t* x   = blockIdx.y == 0 ? x0 : x1;
+    const float* rstd   = blockIdx.y == 0 ? rstd0 : rstd1;
+    uint16_t* out       = blockIdx.y == 0 ? out0 : out1;
+    const int c         = static_cast<int>(idx % cpr);
+    const size_t rest   = idx / cpr;
+    const int hk        = static_cast<int>(rest % H);
+    const size_t t      = rest / H;
+    const int G         = HV / H;
+    float acc[8]        = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (active) {
+        for (int g = 0; g < G; ++g) {
+            const uint4 q = *reinterpret_cast<const uint4*>(in + (t * HV + hk * G + g) * K + 8 * c);
 #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] += bf2f(static_cast<uint16_t>(elem(q, e)));
+            for (int e = 0; e < 8; ++e) acc[e] += bf2f(static_cast<uint16_t>(elem(q, e)));
+        }
     }
-    unsigned o[4];
+    if (rstd != nullptr) {
+        float xv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float dot   = 0.0f;
+        float r     = 1.0f;
+        if (active) {
+            const uint4 xq = *reinterpret_cast<const uint4*>(x + (t * H + hk) * K + 8 * c);
+            r              = rstd[t * H + hk];
 #pragma unroll
-    for (int e2 = 0; e2 < 4; ++e2) o[e2] = pack2(f2bf(acc[2 * e2]), f2bf(acc[2 * e2 + 1]));
-    *reinterpret_cast<uint4*>(out + (t * H + hk) * K + 8 * c) = make_uint4(o[0], o[1], o[2], o[3]);
+            for (int e = 0; e < 8; ++e) {
+                xv[e] = bf2f(static_cast<uint16_t>(elem(xq, e)));
+                dot  += acc[e] * xv[e];
+            }
+        }
+#pragma unroll
+        for (int off = 1; off < cpr; off <<= 1) dot += __shfl_xor(dot, off, 64);
+        const float r3d = r * r * r * dot;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = r * acc[e] - r3d * xv[e];
+    }
+    if (active) {
+        unsigned o[4];
+#pragma unroll
+        for (int e2 = 0; e2 < 4; ++e2) o[e2] = pack2(f2bf(acc[2 * e2]), f2bf(acc[2 * e2 + 1]));
+        *reinterpret_cast<uint4*>(out + (t * H + hk) * K + 8 * c) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+template<int K>
+__global__ void __launch_bounds__(256)
+    gdn_bwd_l2norm_inplace_kernel(const uint16_t* __restrict__ x, const float* __restrict__ rstd,
+                                  uint16_t* __restrict__ dx, size_t ntok) {
+    constexpr int cpr = K / 8;
+    const size_t idx  = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t tok  = idx / cpr;
+    const int c       = threadIdx.x & (cpr - 1);
+    const bool active = tok < ntok;
+    float xv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float dv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float dot   = 0.0f;
+    float r     = 1.0f;
+    if (active) {
+        const uint4 xq = *reinterpret_cast<const uint4*>(x + tok * K + 8 * c);
+        const uint4 dq = *reinterpret_cast<const uint4*>(dx + tok * K + 8 * c);
+        r              = rstd[tok];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            xv[e] = bf2f(static_cast<uint16_t>(elem(xq, e)));
+            dv[e] = bf2f(static_cast<uint16_t>(elem(dq, e)));
+            dot  += dv[e] * xv[e];
+        }
+    }
+#pragma unroll
+    for (int off = 1; off < cpr; off <<= 1) dot += __shfl_xor(dot, off, 64);
+    if (active) {
+        const float r3d = r * r * r * dot;
+        unsigned o[4];
+#pragma unroll
+        for (int e2 = 0; e2 < 4; ++e2) {
+            o[e2] = pack2(f2bf(r * dv[2 * e2] - r3d * xv[2 * e2]), f2bf(r * dv[2 * e2 + 1] - r3d * xv[2 * e2 + 1]));
+        }
+        *reinterpret_cast<uint4*>(dx + tok * K + 8 * c) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
 }
 
 bool shape_ok(int B, int S, int H, int HV, int K, int V) {
@@ -418,8 +534,9 @@ bool shape_ok(int B, int S, int H, int HV, int K, int V) {
 
 extern "C" int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* a, void* stream) {
     if (a == nullptr || a->k == nullptr || a->v == nullptr || a->A == nullptr || a->dw == nullptr ||
-        a->dv2 == nullptr || a->dk_in == nullptr || a->beta == nullptr || a->gc == nullptr || a->dg_planes == nullptr ||
-        a->dk == nullptr || a->dv == nullptr || a->dg == nullptr || a->dbeta == nullptr)
+        a->dv2 == nullptr || a->dk_in == nullptr || (!a->beta && !a->beta_bf16) || a->gc == nullptr ||
+        a->dg_planes == nullptr || a->dk == nullptr || a->dv == nullptr || a->dg == nullptr ||
+        (!a->dbeta && !a->dbeta_bf16))
         return 1;
     if (!shape_ok(a->B, a->S, a->H, a->HV, a->K, a->V)) return 2;
     const long long blocks = static_cast<long long>(a->B) * (a->S / 64) * a->HV;
@@ -428,8 +545,8 @@ extern "C" int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* a, void
     hipStream_t st   = static_cast<hipStream_t>(stream);
 #define FT_WY(K_, V_)                                                                                                  \
     hipLaunchKernelGGL((gdn_bwd_wy_kernel<K_, V_>), dim3(static_cast<unsigned>(blocks)), dim3(256), 0, st, a->k, a->v, \
-                       a->A, a->dw, a->dv2, a->dk_in, a->beta, a->gc, a->dg_planes, a->dk, a->dv, a->dg, a->dbeta,     \
-                       a->B, a->S, a->H, a->HV, planes)
+                       a->A, a->dw, a->dv2, a->dk_in, a->beta, a->beta_bf16, a->gc, a->k_rstd, a->dg_planes, a->dk,    \
+                       a->dv, a->dg, a->dbeta, a->dbeta_bf16, a->B, a->S, a->H, a->HV, planes, a->fuse_k_l2norm_bwd)
     if (a->K == 128 && a->V == 128)
         FT_WY(128, 128);
     else if (a->K == 128)
@@ -444,10 +561,31 @@ extern "C" int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* a, void
 
 extern "C" int flash_train_gdn_bwd_groupsum_bf16(const FlashTrainGDNBwdGroupSumArgs* a, void* stream) {
     if (a == nullptr || a->dq_in == nullptr || a->dk_in == nullptr || a->dq == nullptr || a->dk == nullptr) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV % a->H != 0 || a->K % 8 != 0) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV % a->H != 0 || (a->K != 64 && a->K != 128)) return 2;
     const size_t nchunks = static_cast<size_t>(a->B) * a->S * a->H * (a->K / 8);
     const unsigned grid  = static_cast<unsigned>((nchunks + 255) / 256);
-    hipLaunchKernelGGL(gdn_bwd_groupsum_kernel, dim3(grid, 2), dim3(256), 0, static_cast<hipStream_t>(stream), a->dq_in,
-                       a->dk_in, a->dq, a->dk, nchunks, a->H, a->HV, a->K);
+    hipStream_t st       = static_cast<hipStream_t>(stream);
+    if (a->K == 128) {
+        hipLaunchKernelGGL((gdn_bwd_groupsum_kernel<128>), dim3(grid, 2), dim3(256), 0, st, a->dq_in, a->dk_in, a->q,
+                           a->k, a->q_rstd, a->k_rstd, a->dq, a->dk, nchunks, a->H, a->HV);
+    } else {
+        hipLaunchKernelGGL((gdn_bwd_groupsum_kernel<64>), dim3(grid, 2), dim3(256), 0, st, a->dq_in, a->dk_in, a->q,
+                           a->k, a->q_rstd, a->k_rstd, a->dq, a->dk, nchunks, a->H, a->HV);
+    }
+    return hipGetLastError() == hipSuccess ? 0 : 5;
+}
+
+extern "C" int flash_train_gdn_bwd_l2norm_inplace_bf16(const uint16_t* x, const float* rstd, uint16_t* dx,
+                                                       int B, int S, int H, int K, void* stream) {
+    if (!x || !rstd || !dx) return 1;
+    if (B <= 0 || S <= 0 || H <= 0 || (K != 64 && K != 128)) return 2;
+    const size_t ntok   = static_cast<size_t>(B) * S * H;
+    const unsigned grid = static_cast<unsigned>((ntok * (K / 8) + 255) / 256);
+    hipStream_t st      = static_cast<hipStream_t>(stream);
+    if (K == 128) {
+        hipLaunchKernelGGL((gdn_bwd_l2norm_inplace_kernel<128>), dim3(grid), dim3(256), 0, st, x, rstd, dx, ntok);
+    } else {
+        hipLaunchKernelGGL((gdn_bwd_l2norm_inplace_kernel<64>), dim3(grid), dim3(256), 0, st, x, rstd, dx, ntok);
+    }
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }

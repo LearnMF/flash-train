@@ -63,6 +63,7 @@ template<int K, bool DH_VK>
 __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ dout, const uint16_t* __restrict__ dv, const float* __restrict__ g,
+    const float* __restrict__ q_rstd, const float* __restrict__ k_rstd,
     const float* __restrict__ dht, uint16_t* __restrict__ dh, uint16_t* __restrict__ dv2, float* __restrict__ dh0,
     int S, int H, int HV, int V, float scale) {
     constexpr int KT16  = K / 16;
@@ -81,7 +82,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     __shared__ __align__(16) unsigned short sX[kNW * KW * XSTR];  // wave-private: q^T then w^T
     __shared__ __align__(16) unsigned short sDT[kBV * DSTR];
     __shared__ __align__(16) unsigned short sVT[kBV * VTSTR];
-    __shared__ float sG[kC];
+    __shared__ float sG[kC], sKr[kC];
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
@@ -121,6 +122,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     const uint16_t* dvB      = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     uint16_t* dv2B           = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
+    const float* qrB         = q_rstd ? (q_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
+    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
 
     const unsigned offK = static_cast<unsigned>(tw * rowHK + 8 * hq);  // k: GEMM1 A fragments (like w in state_h)
     // q / w: NK8 consecutive lanes take consecutive 16 B of one row (the wave's KW columns); a lane
@@ -138,7 +141,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     u16x8
         pa[KT16 / 2];  // k fragments k[tw][32j + 8hq .. +7] (reduction order permuted consistently with the sDh reads)
     u16x8 pq[NK8], pw[NK8], pd[2], pv[2];
-    float pg        = 0.0f, pg2[2];
+    float pg        = 0.0f, pkr = 1.0f, pg2[2], pqr2[2];
     auto prefetch_a = [&](int n) {  // consumed before the first barrier or right after it
         const int t0       = n * kC;
         const uint16_t* kc = kB + static_cast<std::size_t>(t0) * rowHK;
@@ -152,9 +155,14 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
 #pragma unroll
         for (int r = 0; r < 2; ++r)
             pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
-        if (tid < kC) pg = gB[static_cast<std::size_t>(t0 + tid) * HV];
-        pg2[0] = gB[static_cast<std::size_t>(t0 + dt0) * HV];  // gate of this lane's two do rows
-        pg2[1] = gB[static_cast<std::size_t>(t0 + dt0 + 1) * HV];
+        if (tid < kC) {
+            pg  = gB[static_cast<std::size_t>(t0 + tid) * HV];
+            pkr = krB ? krB[static_cast<std::size_t>(t0 + tid) * H] : 1.0f;
+        }
+        pg2[0]  = gB[static_cast<std::size_t>(t0 + dt0) * HV];  // gate of this lane's two do rows
+        pg2[1]  = gB[static_cast<std::size_t>(t0 + dt0 + 1) * HV];
+        pqr2[0] = qrB ? qrB[static_cast<std::size_t>(t0 + dt0) * H] : 1.0f;
+        pqr2[1] = qrB ? qrB[static_cast<std::size_t>(t0 + dt0 + 1) * H] : 1.0f;
     };
     auto prefetch_w = [&](int n) {
         const uint16_t* wc = wB + static_cast<std::size_t>(n * kC) * rowHVK;
@@ -205,15 +213,18 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
                 u16x4{f2bf(hreg[i][0]), f2bf(hreg[i][1]), f2bf(hreg[i][2]), f2bf(hreg[i][3])};
         }
         {
-            // The gate of q^T do is folded into do (half the elements of q): do'_t = 2^(g_t) do_t.
-            const float s0 = exp2f(pg2[0]), s1 = exp2f(pg2[1]);
+            // The gate of q^T do is folded into do (half the elements of q): do'_t = 2^(g_t) * q_rstd_t * do_t.
+            const float s0 = exp2f(pg2[0]) * pqr2[0], s1 = exp2f(pg2[1]) * pqr2[1];
 #pragma unroll
             for (int qq = 0; qq < 8; ++qq)
                 *reinterpret_cast<unsigned*>(sDT + (dv8 + qq) * DSTR + dt0) =
                     static_cast<unsigned>(f2bf(bf2f(pd[0][qq]) * s0)) |
                     (static_cast<unsigned>(f2bf(bf2f(pd[1][qq]) * s1)) << 16);
         }
-        if (tid < kC) sG[tid] = pg;
+        if (tid < kC) {
+            sG[tid]  = pg;
+            sKr[tid] = pkr;
+        }
         u16x8 ca[KT16 / 2];
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j) ca[j] = pa[j];
@@ -270,9 +281,9 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         write_x(pw, nullptr);
         if (n > 0) prefetch_w(n - 1);
 
-        // ---- GEMM1: dv2[t][v] = dv + 2^(g_last-g_t) sum_kk k[t][kk] dh^T[v][kk] ----
+        // ---- GEMM1: dv2[t][v] = dv + 2^(g_last-g_t) sum_kk (k_rstd_t * k[t][kk]) dh^T[v][kk] ----
         {
-            const float dec = exp2f(g_last - sG[tw]);
+            const float dec = exp2f(g_last - sG[tw]) * sKr[tw];
             uint16_t* oc    = dv2B + static_cast<std::size_t>(t0) * rowHVV + offV;
 #pragma unroll
             for (int P = 0; P < 2; ++P) {
@@ -347,7 +358,7 @@ template<int K, bool DH_VK>
 int launch(const FlashTrainGDNBwdDhuArgs& a, hipStream_t st) {
     dim3 grid(a.V / kBV, a.B * a.HV);
     hipLaunchKernelGGL((gdn_bwd_dhu_kernel<K, DH_VK>), grid, dim3(kThreads), 0, st, a.q, a.k, a.w, a.do_, a.dv_local,
-                       a.gc, a.dht, a.dh, a.dv2, a.dh0, a.S, a.H, a.HV, a.V, a.scale);
+                       a.gc, a.q_rstd, a.k_rstd, a.dht, a.dh, a.dv2, a.dh0, a.S, a.H, a.HV, a.V, a.scale);
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }
 

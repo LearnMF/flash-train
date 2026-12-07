@@ -80,7 +80,9 @@ __global__
     __launch_bounds__(kThreads) void gdn_bwd_dqkwg_kernel(
         const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ vn,
         const uint16_t* __restrict__ dout, const uint16_t* __restrict__ dv2, const uint16_t* __restrict__ h,
-        const uint16_t* __restrict__ dh, const float* __restrict__ gc, uint16_t* __restrict__ dq,
+        const uint16_t* __restrict__ dh, const float* __restrict__ gc,
+        const float* __restrict__ q_rstd, const float* __restrict__ k_rstd,
+        uint16_t* __restrict__ dq,
         uint16_t* __restrict__ dk, uint16_t* __restrict__ dw, float* __restrict__ dg, int S, int H, int HV, int B,
         float scale) {
     constexpr int KS = K / kKH, NP = V / kVB;
@@ -98,7 +100,7 @@ __global__
     constexpr int R    = kC * OS > kC * KTS ? kC * OS : kC * KTS;  // one phase-2 region
     constexpr int BUF  = RING > 3 * R ? RING : 3 * R;
     __shared__ __align__(16) unsigned short sBuf[BUF];
-    __shared__ float sGc[kC];
+    __shared__ float sGc[kC], sQr[kC], sKr[kC];
     __shared__ float sRed[4];
     // phase 2 (aliases the pass tiles): R0 = k^T then dq tile; R1 = ds^T then dk tile; R2 = dw tile then q^T
     unsigned short* const sKT  = sBuf;
@@ -153,7 +155,13 @@ __global__
     };
     load_pass(0);
     const float gcv = tid < kC ? gc[(row0 + tid) * HV + hv] : 0.f;
-    if (tid < kC) sGc[tid] = gcv;
+    const float qrv = (tid < kC && q_rstd) ? q_rstd[(row0 + tid) * H + hk] : 1.f;
+    const float krv = (tid < kC && k_rstd) ? k_rstd[(row0 + tid) * H + hk] : 1.f;
+    if (tid < kC) {
+        sGc[tid] = gcv;
+        sQr[tid] = qrv;
+        sKr[tid] = krv;
+    }
 
     float s1 = 0.f;  // partial sum(h * dh) over the slice
     v4f dsacc[4], dqacc[kKT], dkacc[kKT], dwacc[kKT];
@@ -291,19 +299,23 @@ __global__
         }
     };
     // k^T / q^T [k][t] from the cooperatively loaded rows; permuted = s order of the gated-ds A operand
-    auto stage_t = [&](unsigned short* dstT, const u16x8* x, bool permuted) {
+    auto stage_t = [&](unsigned short* dstT, const u16x8* x, const float* rstd_s, bool permuted) {
 #pragma unroll
         for (int i = 0; i < NQ; ++i) {
             const int e = tid + i * kThreads;
             const int s = e / kCPS, cm = e % kCPS, p = cm >> 2, mm = cm & 3;
             const int col = permuted ? ((s & ~15) | ((s & 3) << 2) | ((s >> 2) & 3)) : s;
+            const float rs = rstd_s ? rstd_s[s] : 1.0f;
 #pragma unroll
-            for (int jj = 0; jj < 8; ++jj) dstT[((2 * p + (jj >> 2)) * 16 + mm + 4 * (jj & 3)) * KTS + col] = x[i][jj];
+            for (int jj = 0; jj < 8; ++jj) {
+                const unsigned short val = rstd_s ? f2bf(bf2f(x[i][jj]) * rs) : x[i][jj];
+                dstT[((2 * p + (jj >> 2)) * 16 + mm + 4 * (jj & 3)) * KTS + col] = val;
+            }
         }
     };
 
     put(sOw, dwacc, -1.0f);
-    stage_t(sKT, xk, true);
+    stage_t(sKT, xk, k_rstd ? sKr : nullptr, true);
     const float gt = sGc[tr], gl = sGc[kC - 1];
     const float et = exp2f(gt) * scale, ek = exp2f(gl - gt);
     v4s af[4];
@@ -324,7 +336,7 @@ __global__
     __syncthreads();  // B2
     get(sOw, dw);
 
-    // dg_last partial: sum(h dh) 2^g_63 + sum(dk_g k), k read back at the accumulator positions
+    // dg_last partial: sum(h dh) 2^g_63 + sum(dk_g k_norm), k_norm read back from sKT
     const int pst = (tr & ~15) | ((tr & 3) << 2) | ((tr >> 2) & 3);
     float dgl     = s1 * exp2f(gl);
 #pragma unroll
@@ -339,7 +351,7 @@ __global__
     dgl = wave_sum(dgl);
     if (lane == 0) sRed[wave] = dgl;
 
-    // ---- dq += ds k   (A = gated ds from registers, B = k^T in the permuted s order) ----
+    // ---- dq += ds k_norm   (A = gated ds from registers, B = k_norm^T in the permuted s order) ----
 #pragma unroll
     for (int ts = 0; ts < 4; ++ts)
         if (ts <= wave)
@@ -349,10 +361,10 @@ __global__
                                  dqacc[tk]);
     __syncthreads();  // B3: dw tile reads are done
 
-    stage_t(sQT, xq, false);
+    stage_t(sQT, xq, q_rstd ? sQr : nullptr, false);
     __syncthreads();  // B4
 
-    // ---- dk += ds^T q ----
+    // ---- dk += ds^T q_norm ----
 #pragma unroll
     for (int tt = 0; tt < 4; ++tt) {
         if (tt >= wave) {
@@ -364,7 +376,7 @@ __global__
         }
     }
 
-    // ---- dg_t = dq_t.q_t - dk_t.k_t ----
+    // ---- dg_t = dq_t.q_norm_t - dk_t.k_norm_t ----
     float dgr = 0.f;
 #pragma unroll
     for (int tk = 0; tk < kKT; ++tk)
@@ -402,7 +414,8 @@ extern "C" int flash_train_gdn_bwd_dqkwg_bf16(const FlashTrainGDNBwdDqkwgArgs* a
 #define L(KK, VV)                                                                                                      \
     if (a->K == KK && a->V == VV) {                                                                                    \
         hipLaunchKernelGGL((gdn_bwd_dqkwg_kernel<KK, VV>), grid, dim3(kThreads), 0, st, a->q, a->k, a->v_new, a->do_,  \
-                           a->dv2, a->h, a->dh, a->gc, a->dq, a->dk, a->dw, a->dg, a->S, a->H, a->HV, a->B, a->scale); \
+                           a->dv2, a->h, a->dh, a->gc, a->q_rstd, a->k_rstd, a->dq, a->dk, a->dw, a->dg, a->S, a->H,   \
+                           a->HV, a->B, a->scale);                                                                     \
         return hipGetLastError() == hipSuccess ? 0 : 5;                                                                \
     }
     L(128, 128)

@@ -57,6 +57,7 @@ template<int K, int BV, int NW>
 __global__ __launch_bounds__(64 *
                              NW) void gdn_state_h_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ w,
                                                          const uint16_t* __restrict__ u, const float* __restrict__ g,
+                                                         const float* __restrict__ k_rstd,
                                                          const float* __restrict__ h0, uint16_t* __restrict__ h,
                                                          uint16_t* __restrict__ v_new, float* __restrict__ ht, int S,
                                                          int H, int HV, int V, int h_vk) {
@@ -83,7 +84,7 @@ __global__ __launch_bounds__(64 *
     __shared__ __align__(16) unsigned short sVT[BV * VTSTR];
     __shared__ __align__(16) unsigned short
         sU[2 * kC * USTR];  // double buffered: the v_new store of chunk n overlaps the staging of n+1
-    __shared__ float sG[kC];
+    __shared__ float sG[kC], sKr[kC];
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
@@ -119,6 +120,7 @@ __global__ __launch_bounds__(64 *
     uint16_t* vnB            = v_new + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const uint16_t* kB       = k + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
+    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
     uint16_t* hB             = h + (static_cast<std::size_t>(b) * NT * HV + hv) * K * V + v0;
     const unsigned offW      = static_cast<unsigned>(tw * rowHVK + 8 * hq);
     // k: each thread owns NK8 consecutive t rows x 8 kk, so the transposed LDS
@@ -150,6 +152,7 @@ __global__ __launch_bounds__(64 *
     u16x8 pk[NK8];
     u16x8 pu[NU8];
     float pg      = 0.0f;
+    float pkr     = 1.0f;
     auto prefetch = [&](int n) {
         const int t0       = n * kC;
         const uint16_t* wc = wB + t0 * rowHVK;
@@ -163,7 +166,10 @@ __global__ __launch_bounds__(64 *
 #pragma unroll
         for (int r = 0; r < NU8; ++r)
             pu[r] = *reinterpret_cast<const u16x8*>(uc + static_cast<unsigned>((ut + r * UTSTEP) * rowHVV) + uv8);
-        if (tid < kC) pg = gB[(t0 + tid) * HV];
+        if (tid < kC) {
+            pg  = gB[(t0 + tid) * HV];
+            pkr = krB ? krB[(t0 + tid) * H] : 1.0f;
+        }
     };
     prefetch(0);
 
@@ -180,7 +186,10 @@ __global__ __launch_bounds__(64 *
         }
 #pragma unroll
         for (int r = 0; r < NU8; ++r) *reinterpret_cast<u16x8*>(sUc + (ut + r * UTSTEP) * USTR + uv8) = pu[r];
-        if (tid < kC) sG[tid] = pg;
+        if (tid < kC) {
+            sG[tid]  = pg;
+            sKr[tid] = pkr;
+        }
         u16x8 ca[KT16 / 2];
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j) ca[j] = pa[j];
@@ -203,7 +212,7 @@ __global__ __launch_bounds__(64 *
 
         // ---- GEMM1: v_new[t][v] = u - sum_kk w[t][kk] h^T[v][kk] ----
         {
-            const float dec = exp2f(g_last - sG[tw]);
+            const float dec = exp2f(g_last - sG[tw]) * sKr[tw];
 #pragma unroll
             for (int j = 0; j < VPW; ++j) {
                 const int tn2            = vg + j * WG;
@@ -302,8 +311,8 @@ template<int K, int BV, int NW>
 int launch(const FlashTrainGDNStateHArgs& a, hipStream_t st) {
     if (a.S % kC != 0 || a.V % BV != 0) return 2;
     dim3 grid(a.V / BV, a.B * a.HV);
-    hipLaunchKernelGGL((gdn_state_h_kernel<K, BV, NW>), grid, dim3(64 * NW), 0, st, a.k, a.w, a.u, a.g, a.h0, a.h,
-                       a.v_new, a.ht, a.S, a.H, a.HV, a.V, a.h_vk);
+    hipLaunchKernelGGL((gdn_state_h_kernel<K, BV, NW>), grid, dim3(64 * NW), 0, st, a.k, a.w, a.u, a.g, a.k_rstd, a.h0,
+                       a.h, a.v_new, a.ht, a.S, a.H, a.HV, a.V, a.h_vk);
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }
 

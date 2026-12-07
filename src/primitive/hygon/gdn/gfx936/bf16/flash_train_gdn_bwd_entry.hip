@@ -123,12 +123,13 @@ bool saved_shape_ok(int B, int S, int H, int HV, int K, int V) {
 }
 
 struct SavedFwdLayout {
-    size_t gc, w, u, vn, h, total;
+    size_t gc, w, u, vn, h, qr, kr, total;
 };
 
 SavedFwdLayout saved_fwd_layout(const FlashTrainGDNSavedForwardArgs& a) {
-    const size_t tok = static_cast<size_t>(a.B) * a.S * a.HV;
-    const size_t nt  = static_cast<size_t>(a.B) * (a.S / 64) * a.HV;
+    const size_t tok   = static_cast<size_t>(a.B) * a.S * a.HV;
+    const size_t tok_h = static_cast<size_t>(a.B) * a.S * a.H;
+    const size_t nt    = static_cast<size_t>(a.B) * (a.S / 64) * a.HV;
     SavedFwdLayout l{};
     size_t off = 0;
     auto put   = [&](size_t& dst, size_t bytes) {
@@ -140,6 +141,8 @@ SavedFwdLayout saved_fwd_layout(const FlashTrainGDNSavedForwardArgs& a) {
     put(l.u, tok * a.V * 2);
     put(l.vn, a.vn_out ? 0 : tok * a.V * 2);
     put(l.h, a.h_out ? 0 : nt * a.K * a.V * 2);
+    put(l.qr, (a.l2norm_qk && !a.q_rstd_out) ? tok_h * 4 : 0);
+    put(l.kr, (a.l2norm_qk && !a.k_rstd_out) ? tok_h * 4 : 0);
     l.total = off;
     return l;
 }
@@ -184,7 +187,6 @@ extern "C" int flash_train_gdn_saved_forward_bf16(const FlashTrainGDNSavedForwar
                                                   size_t workspace_bytes, void* stream) {
     if (!a || !a->q || !a->k || !a->v || !a->g || !a->beta || !a->out) return FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER;
     if (!saved_shape_ok(a->B, a->S, a->H, a->HV, a->K, a->V)) return FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT;
-    if (a->beta_bf16 || a->l2norm_qk) return FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT;
     const SavedFwdLayout l = saved_fwd_layout(*a);
     if (l.total > 0 && !workspace) return FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER;
     if (workspace_bytes < l.total) return FLASH_TRAIN_GDN_CHUNK_INSUFFICIENT_WORKSPACE;
@@ -194,16 +196,25 @@ extern "C" int flash_train_gdn_saved_forward_bf16(const FlashTrainGDNSavedForwar
     uint16_t* u  = reinterpret_cast<uint16_t*>(p + l.u);
     uint16_t* vn = a->vn_out ? a->vn_out : reinterpret_cast<uint16_t*>(p + l.vn);
     uint16_t* h  = a->h_out ? a->h_out : reinterpret_cast<uint16_t*>(p + l.h);
-    const auto* beta_f = static_cast<const float*>(a->beta);
+    float* qr    = a->l2norm_qk ? (a->q_rstd_out ? a->q_rstd_out : reinterpret_cast<float*>(p + l.qr)) : nullptr;
+    float* kr    = a->l2norm_qk ? (a->k_rstd_out ? a->k_rstd_out : reinterpret_cast<float*>(p + l.kr)) : nullptr;
+    const float* beta_f      = a->beta_bf16 ? nullptr : static_cast<const float*>(a->beta);
+    const uint16_t* beta_b16 = a->beta_bf16 ? static_cast<const uint16_t*>(a->beta) : nullptr;
 
-    FlashTrainGDNIntraArgs ia{a->k, a->v, a->g, beta_f, w, u, gc, a->B, a->S, a->H, a->HV, a->K, a->V, a->A_out};
+    if (a->l2norm_qk) {
+        if (flash_train_gdn_qk_l2norm_rstd_bf16(a->q, a->k, qr, kr, a->B, a->S, a->H, a->K, stream) != 0)
+            return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
+    }
+
+    FlashTrainGDNIntraArgs ia{a->k, a->v, a->g, beta_f, w, u, gc, a->B, a->S, a->H, a->HV, a->K, a->V, a->A_out,
+                              beta_b16, kr};
     int rc = flash_train_gdn_intra_bf16(&ia, stream);
     if (rc != 0) return rc == 1 ? FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER : FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
-    FlashTrainGDNStateHArgs ha{a->k, w, u, gc, a->h0, h, vn, a->ht, a->B, a->S, a->H, a->HV, a->K, a->V, 0, 1};
+    FlashTrainGDNStateHArgs ha{a->k, w, u, gc, a->h0, h, vn, a->ht, a->B, a->S, a->H, a->HV, a->K, a->V, 0, 1, kr};
     if (flash_train_gdn_state_h_bf16(&ha, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
-    FlashTrainGDNChunkOArgs oa{a->q, a->k, vn, h, gc, a->out, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale};
+    FlashTrainGDNChunkOArgs oa{a->q, a->k, vn, h, gc, a->out, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, qr, kr};
     if (flash_train_gdn_chunk_o_bf16(&oa, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     return FLASH_TRAIN_GDN_CHUNK_SUCCESS;
@@ -221,7 +232,6 @@ extern "C" int flash_train_gdn_saved_backward_bf16(const FlashTrainGDNSavedBackw
         return FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER;
     }
     if (!saved_shape_ok(a->B, a->S, a->H, a->HV, a->K, a->V)) return FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT;
-    if (a->beta_bf16 || a->q_rstd_in || a->k_rstd_in) return FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT;
     const SavedBwdLayout l = saved_bwd_layout(*a);
     if (l.total > 0 && !workspace) return FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER;
     if (workspace_bytes < l.total) return FLASH_TRAIN_GDN_CHUNK_INSUFFICIENT_WORKSPACE;
@@ -237,30 +247,42 @@ extern "C" int flash_train_gdn_saved_backward_bf16(const FlashTrainGDNSavedBackw
     float* dht_v     = a->dht ? reinterpret_cast<float*>(p + l.dht_v) : nullptr;
     float* dh0_v     = a->dh0 ? reinterpret_cast<float*>(p + l.dh0_v) : nullptr;
     hipStream_t hst  = static_cast<hipStream_t>(stream);
-    const auto* beta_f = static_cast<const float*>(a->beta);
-    auto* dbeta_f      = static_cast<float*>(a->dbeta);
+    const float* beta_f      = a->beta_bf16 ? nullptr : static_cast<const float*>(a->beta);
+    const uint16_t* beta_b16 = a->beta_bf16 ? static_cast<const uint16_t*>(a->beta) : nullptr;
+    float* dbeta_f           = a->beta_bf16 ? nullptr : static_cast<float*>(a->dbeta);
+    uint16_t* dbeta_b16      = a->beta_bf16 ? static_cast<uint16_t*>(a->dbeta) : nullptr;
+    const bool has_l2        = (a->q_rstd_in != nullptr && a->k_rstd_in != nullptr);
 
     if (a->dht && ftrain::transposeGdnState(a->dht, dht_v, a->B, a->HV, a->K, a->V, true, hst) != 0) {
         return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
     }
 
-    FlashTrainGDNBwdDvLocalArgs va{a->q, a->k, a->do_, a->gc_in, dvl, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale};
+    FlashTrainGDNBwdDvLocalArgs va{a->q, a->k, a->do_, a->gc_in, dvl, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale,
+                                   a->q_rstd_in, a->k_rstd_in};
     if (flash_train_gdn_bwd_dv_local_bf16(&va, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     FlashTrainGDNBwdDhuArgs da{a->q, a->k, a->w_in, a->do_, dvl, a->gc_in, dht_v, dh, dv2, dh0_v,
-                               a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, 1};
+                               a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, 1, a->q_rstd_in, a->k_rstd_in};
     if (flash_train_gdn_bwd_dhu_bf16(&da, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     FlashTrainGDNBwdDqkwgArgs qa{a->q, a->k, a->vn_in, a->do_, dv2, a->h_in, dh, a->gc_in, dq_hv, dk_hv, dw, pl,
-                                 a->B, a->S, a->H, a->HV, a->K, a->V, a->scale};
+                                 a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, a->q_rstd_in, a->k_rstd_in};
     if (flash_train_gdn_bwd_dqkwg_bf16(&qa, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
+    if (has_l2 && !gqa) {
+        if (flash_train_gdn_bwd_l2norm_inplace_bf16(a->q, a->q_rstd_in, a->dq, a->B, a->S, a->H, a->K, stream) != 0)
+            return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
+    }
+
     FlashTrainGDNBwdWyArgs wa{a->k, a->v, a->A_in, dw, dv2, dk_hv, beta_f, a->gc_in, pl, dk_hv, a->dv, a->dg, dbeta_f,
-                              a->B, a->S, a->H, a->HV, a->K, a->V};
+                              a->B, a->S, a->H, a->HV, a->K, a->V, beta_b16, dbeta_b16, a->k_rstd_in,
+                              (has_l2 && !gqa) ? 1 : 0};
     if (flash_train_gdn_bwd_wy_bf16(&wa, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     if (gqa) {
-        FlashTrainGDNBwdGroupSumArgs ga{dq_hv, dk_hv, a->dq, a->dk, a->B, a->S, a->H, a->HV, a->K};
+        FlashTrainGDNBwdGroupSumArgs ga{dq_hv, dk_hv, a->dq, a->dk, a->B, a->S, a->H, a->HV, a->K,
+                                        has_l2 ? a->q : nullptr, has_l2 ? a->k : nullptr,
+                                        has_l2 ? a->q_rstd_in : nullptr, has_l2 ? a->k_rstd_in : nullptr};
         if (flash_train_gdn_bwd_groupsum_bf16(&ga, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
     }
 

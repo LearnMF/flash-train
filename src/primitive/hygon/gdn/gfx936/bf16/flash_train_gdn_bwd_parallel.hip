@@ -35,7 +35,8 @@ __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdg
 template<int K, int V>
 __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ dout,
-    const float* __restrict__ gc, uint16_t* __restrict__ dv, int S, int H, int HV, float scale) {
+    const float* __restrict__ gc, const float* __restrict__ q_rstd, const float* __restrict__ k_rstd,
+    uint16_t* __restrict__ dv, int S, int H, int HV, float scale) {
     constexpr int KS  = K + 4;   // sQ row stride (bf16)
     constexpr int VS  = kC + 4;  // sDT row stride (bf16), [v][permuted t]
     constexpr int OS  = V + 8;   // output staging stride (16B rows)
@@ -43,7 +44,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     constexpr int BUF = (QSZ > DSZ ? (QSZ > OSZ ? QSZ : OSZ) : (DSZ > OSZ ? DSZ : OSZ));
     // One region, three lifetimes: q tile -> do^T -> output staging.
     __shared__ __align__(16) unsigned short sBuf[BUF];
-    __shared__ float sGc[kC];
+    __shared__ float sGc[kC], sQr[kC], sKr[kC];
     unsigned short* const sQ  = sBuf;
     unsigned short* const sDT = sBuf;
     unsigned short* const sO  = sBuf;
@@ -90,6 +91,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
         xk[c] = *reinterpret_cast<const u16x8*>(k + (row0 + tr) * qkRow + static_cast<std::size_t>(hk) * K +
                                                 (hq + 4 * c) * 8);
     const float gcv = tid < kC ? gc[(row0 + tid) * HV + hv] : 0.f;
+    const float qrv = (tid < kC && q_rstd) ? q_rstd[(row0 + tid) * H + hk] : 1.f;
+    const float krv = (tid < kC && k_rstd) ? k_rstd[(row0 + tid) * H + hk] : 1.f;
 
     // ---- stage q tile (LDS rows K+4: 8B stores, conflict-free fragment reads) ----
 #pragma unroll
@@ -98,7 +101,11 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
         *reinterpret_cast<u16x4*>(sQ + t * KS + c)     = u16x4{xq[i][0], xq[i][1], xq[i][2], xq[i][3]};
         *reinterpret_cast<u16x4*>(sQ + t * KS + c + 4) = u16x4{xq[i][4], xq[i][5], xq[i][6], xq[i][7]};
     }
-    if (tid < kC) sGc[tid] = gcv;
+    if (tid < kC) {
+        sGc[tid] = gcv;
+        sQr[tid] = qrv;
+        sKr[tid] = krv;
+    }
     __syncthreads();
 
     // ---- P^T[s][t] = k_s . q_t for the t tiles ts >= tm ----
@@ -132,7 +139,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     __syncthreads();
 
     // ---- gate + causal mask in registers: P^T becomes the A operand ----
-    const float gs = sGc[tr];
+    const float gs  = sGc[tr];
+    const float krs = sKr[tr];
     v4s af[4];
 #pragma unroll
     for (int ts = 0; ts < 4; ++ts) {
@@ -141,7 +149,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int t   = ts * 16 + hq + 4 * i;
-                const float x = (t >= tr) ? pacc[ts][i] * exp2f(sGc[t] - gs) * scale : 0.0f;
+                const float x = (t >= tr) ? pacc[ts][i] * exp2f(sGc[t] - gs) * scale * sQr[t] * krs : 0.0f;
                 af[ts][i]     = static_cast<short>(f2bf(x));
             }
         }
@@ -188,7 +196,7 @@ extern "C" int flash_train_gdn_bwd_dv_local_bf16(const FlashTrainGDNBwdDvLocalAr
 #define L(KK, VV)                                                                                                     \
     if (a->K == KK && a->V == VV) {                                                                                   \
         hipLaunchKernelGGL((gdn_bwd_dv_local_kernel<KK, VV>), grid, dim3(kThreads), 0, st, a->q, a->k, a->do_, a->gc, \
-                           a->dv_local, a->S, a->H, a->HV, a->scale);                                                 \
+                           a->q_rstd, a->k_rstd, a->dv_local, a->S, a->H, a->HV, a->scale);                           \
         return hipGetLastError() == hipSuccess ? 0 : 5;                                                               \
     }
     L(128, 128)

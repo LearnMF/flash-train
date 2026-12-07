@@ -24,6 +24,7 @@ typedef struct FlashTrainGDNStateHArgs {
     int B, S, H, HV, K, V;
     int bv;    // tiling selector, see flash_train_gdn_state_h.hip (0 = best)
     int h_vk;  // 0: h [B,NT,HV,K,V] (FLA default); 1: h [B,NT,HV,V,K]
+    const float* k_rstd;  // optional: [B,S,H] fp32 1/sqrt(||k||^2 + 1e-6)
 } FlashTrainGDNStateHArgs;
 
 // Returns 0 on success, 1 null pointer, 2 unsupported shape, 5 HIP error.

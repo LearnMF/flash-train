@@ -25,6 +25,8 @@ typedef struct FlashTrainGDNBwdDvLocalArgs {
     uint16_t* dv_local;   // [B,S,HV,V] bf16 (output)
     int B, S, H, HV, K, V;
     float scale;
+    const float* q_rstd;
+    const float* k_rstd;
 } FlashTrainGDNBwdDvLocalArgs;
 
 int flash_train_gdn_bwd_dv_local_bf16(const FlashTrainGDNBwdDvLocalArgs* args, void* stream);
@@ -52,6 +54,8 @@ typedef struct FlashTrainGDNBwdDhuArgs {
     float scale;
     int dh_vk;  // 1: dh [B,S/64,HV,V,K] (V-first, what B3 reads, as state_h h_vk=1)
                 // 0: dh [B,S/64,HV,K,V] (FLA default layout)
+    const float* q_rstd;
+    const float* k_rstd;
 } FlashTrainGDNBwdDhuArgs;
 
 int flash_train_gdn_bwd_dhu_bf16(const FlashTrainGDNBwdDhuArgs* args, void* stream);
@@ -82,6 +86,8 @@ typedef struct FlashTrainGDNBwdDqkwgArgs {
     float* dg;              // [P][B,S,HV] fp32 (output), P = flash_train_gdn_bwd_dqkwg_dg_planes(K)
     int B, S, H, HV, K, V;
     float scale;
+    const float* q_rstd;
+    const float* k_rstd;
 } FlashTrainGDNBwdDqkwgArgs;
 
 int flash_train_gdn_bwd_dqkwg_bf16(const FlashTrainGDNBwdDqkwgArgs* args, void* stream);
@@ -115,20 +121,31 @@ typedef struct FlashTrainGDNBwdWyArgs {
     float* dg;               // [B,S,HV] fp32 (output, final)
     float* dbeta;            // [B,S,HV] fp32 (output)
     int B, S, H, HV, K, V;
+    const uint16_t* beta_bf16;
+    uint16_t* dbeta_bf16;
+    const float* k_rstd;
+    int fuse_k_l2norm_bwd;
 } FlashTrainGDNBwdWyArgs;
 
 int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* args, void* stream);
 
 // out[b,s,hk,:] = sum_{g<HV/H} in[b,s,hk*(HV/H)+g,:] for dq and dk in one launch (fp32 sum, bf16 out).
+// When q_rstd / k_rstd are non-null, fuses L2-norm backward projection against q / k.
 typedef struct FlashTrainGDNBwdGroupSumArgs {
     const uint16_t* dq_in;  // [B,S,HV,K]
     const uint16_t* dk_in;  // [B,S,HV,K]
     uint16_t* dq;           // [B,S,H,K]
     uint16_t* dk;           // [B,S,H,K]
     int B, S, H, HV, K;
+    const uint16_t* q;
+    const uint16_t* k;
+    const float* q_rstd;
+    const float* k_rstd;
 } FlashTrainGDNBwdGroupSumArgs;
 
 int flash_train_gdn_bwd_groupsum_bf16(const FlashTrainGDNBwdGroupSumArgs* args, void* stream);
+int flash_train_gdn_bwd_l2norm_inplace_bf16(const uint16_t* x, const float* rstd, uint16_t* dx,
+                                            int B, int S, int H, int K, void* stream);
 
 #ifdef __cplusplus
 }
