@@ -99,8 +99,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     const uint16_t* dvB      = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     uint16_t* dv2B           = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
-    const float* qrB         = q_rstd ? (q_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
-    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
+    const std::size_t rkBase = static_cast<std::size_t>(b) * S * H + hk;
 
     const unsigned offK = static_cast<unsigned>(tw * rowHK + 8 * hq);
     const int rt0       = (lane / NK8) * NK8;
@@ -142,20 +141,20 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
             pd32[1] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(rowHVV));
             pg_d0   = gB[(t0 + dt_64) * HV];
             pg_d1   = gB[(t0 + dt_64 + 1) * HV];
-            pqr_d0  = qrB ? qrB[(t0 + dt_64) * H] : 1.0f;
-            pqr_d1  = qrB ? qrB[(t0 + dt_64 + 1) * H] : 1.0f;
+            pqr_d0  = q_rstd ? q_rstd[rkBase + (t0 + dt_64) * H] : 1.0f;
+            pqr_d1  = q_rstd ? q_rstd[rkBase + (t0 + dt_64 + 1) * H] : 1.0f;
         } else if constexpr (BV == 32) {
             pd32[0] = *reinterpret_cast<const u16x8*>(dc + offD);
             pg_d0   = gB[(t0 + dt_sm) * HV];
-            pqr_d0  = qrB ? qrB[(t0 + dt_sm) * H] : 1.0f;
+            pqr_d0  = q_rstd ? q_rstd[rkBase + (t0 + dt_sm) * H] : 1.0f;
         } else {
             pd16   = *reinterpret_cast<const u16x4*>(dc + offD);
             pg_d0  = gB[(t0 + dt_sm) * HV];
-            pqr_d0 = qrB ? qrB[(t0 + dt_sm) * H] : 1.0f;
+            pqr_d0 = q_rstd ? q_rstd[rkBase + (t0 + dt_sm) * H] : 1.0f;
         }
         pg_tw   = gB[(t0 + tw) * HV];
         pg_last = gB[(t0 + kC - 1) * HV];
-        pkr_tw  = krB ? krB[(t0 + tw) * H] : 1.0f;
+        pkr_tw  = k_rstd ? k_rstd[rkBase + (t0 + tw) * H] : 1.0f;
     };
     auto prefetch_w = [&](int n) {
         const uint16_t* wc = wB + static_cast<std::size_t>(n * kC) * rowHVK;
@@ -214,21 +213,13 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         } else if constexpr (BV == 32) {
             const float sc = exp2f(pg_d0) * pqr_d0;
 #pragma unroll
-            for (int qq = 0; qq < 8; ++qq) {
-                const unsigned v0s = f2bf(bf2f(pd32[0][qq]) * sc);
-                const unsigned v1s = __shfl_xor(v0s, 4, 64);
-                if ((dt_sm & 1) == 0)
-                    *reinterpret_cast<unsigned*>(sDT + swz64v(dv_sm + qq, dt_sm)) = v0s | (v1s << 16);
-            }
+            for (int qq = 0; qq < 8; ++qq)
+                sDT[swz64v(dv_sm + qq, dt_sm)] = f2bf(bf2f(pd32[0][qq]) * sc);
         } else {
             const float sc = exp2f(pg_d0) * pqr_d0;
 #pragma unroll
-            for (int qq = 0; qq < 4; ++qq) {
-                const unsigned v0s = f2bf(bf2f(pd16[qq]) * sc);
-                const unsigned v1s = __shfl_xor(v0s, 4, 64);
-                if ((dt_sm & 1) == 0)
-                    *reinterpret_cast<unsigned*>(sDT + swz64v(dv_sm + qq, dt_sm)) = v0s | (v1s << 16);
-            }
+            for (int qq = 0; qq < 4; ++qq)
+                sDT[swz64v(dv_sm + qq, dt_sm)] = f2bf(bf2f(pd16[qq]) * sc);
         }
         u16x8 ca[KT16 / 2];
 #pragma unroll
@@ -318,13 +309,10 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
                     u16x8 o8;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const float x           = bf2f(pv32[P][e]) + dec * (e < 4 ? acc0[e] : acc1[e - 4]);
-                        const unsigned short ob = f2bf(x);
-                        o8[e]                   = ob;
-                        const unsigned nv       = static_cast<unsigned>(ob ^ 0x8000u);
-                        const unsigned nv_hi    = __shfl_xor(nv, 1, 64);
-                        if ((lo & 1) == 0)
-                            *reinterpret_cast<unsigned*>(sVT + swz64v(32 * P + 8 * hq + e, tw)) = nv | (nv_hi << 16);
+                        const float x                        = bf2f(pv32[P][e]) + dec * (e < 4 ? acc0[e] : acc1[e - 4]);
+                        const unsigned short ob              = f2bf(x);
+                        o8[e]                                = ob;
+                        sVT[swz64v(32 * P + 8 * hq + e, tw)] = static_cast<unsigned short>(ob ^ 0x8000u);
                     }
                     *reinterpret_cast<u16x8*>(oc + 32 * P) = o8;
                 }
@@ -345,13 +333,10 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
                 u16x4 o4;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float x           = bf2f(pv16[e]) + dec * acc0[e];
-                    const unsigned short ob = f2bf(x);
-                    o4[e]                   = ob;
-                    const unsigned nv       = static_cast<unsigned>(ob ^ 0x8000u);
-                    const unsigned nv_hi    = __shfl_xor(nv, 1, 64);
-                    if ((lo & 1) == 0)
-                        *reinterpret_cast<unsigned*>(sVT + swz64v(4 * hq + e, tw)) = nv | (nv_hi << 16);
+                    const float x                 = bf2f(pv16[e]) + dec * acc0[e];
+                    const unsigned short ob       = f2bf(x);
+                    o4[e]                         = ob;
+                    sVT[swz64v(4 * hq + e, tw)]   = static_cast<unsigned short>(ob ^ 0x8000u);
                 }
                 *reinterpret_cast<u16x4*>(oc) = o4;
             }
@@ -458,8 +443,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_bv64_kernel(
     const uint16_t* dvB      = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     uint16_t* dv2B           = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
-    const float* qrB         = q_rstd ? (q_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
-    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
+    const std::size_t rkBase = static_cast<std::size_t>(b) * S * H + hk;
 
     const unsigned offK = static_cast<unsigned>(tw * rowHK + 8 * hq);
     const int rt0       = (lane / NK8) * NK8;
@@ -489,11 +473,11 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_bv64_kernel(
         for (int r = 0; r < 2; ++r)
             pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
         pg      = gB[(t0 + gidx) * HV];
-        pkr     = krB ? krB[(t0 + gidx) * H] : 1.0f;
+        pkr     = k_rstd ? k_rstd[rkBase + (t0 + gidx) * H] : 1.0f;
         pg2[0]  = gB[(t0 + dt0) * HV];
         pg2[1]  = gB[(t0 + dt0 + 1) * HV];
-        pqr2[0] = qrB ? qrB[(t0 + dt0) * H] : 1.0f;
-        pqr2[1] = qrB ? qrB[(t0 + dt0 + 1) * H] : 1.0f;
+        pqr2[0] = q_rstd ? q_rstd[rkBase + (t0 + dt0) * H] : 1.0f;
+        pqr2[1] = q_rstd ? q_rstd[rkBase + (t0 + dt0 + 1) * H] : 1.0f;
     };
     auto prefetch_w = [&](int n) {
         const uint16_t* wc = wB + static_cast<std::size_t>(n * kC) * rowHVK;

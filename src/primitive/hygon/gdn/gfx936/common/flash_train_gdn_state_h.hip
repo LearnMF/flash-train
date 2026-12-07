@@ -90,7 +90,7 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_kernel(
     uint16_t* vnB            = v_new + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const uint16_t* kB       = k + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
-    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
+    const std::size_t krBase = static_cast<std::size_t>(b) * S * H + hk;
     uint16_t* hB             = h + (static_cast<std::size_t>(b) * NT * HV + hv) * K * V + v0;
 
     const unsigned offW = static_cast<unsigned>(tw * rowHVK + 8 * hq);
@@ -129,7 +129,7 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_kernel(
         }
         pg_tw   = gB[(t0 + tw) * HV];
         pg_last = gB[(t0 + kC - 1) * HV];
-        pkr_tw  = krB ? krB[(t0 + tw) * H] : 1.0f;
+        pkr_tw  = k_rstd ? k_rstd[krBase + (t0 + tw) * H] : 1.0f;
     };
     prefetch(0);
 
@@ -204,12 +204,9 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_kernel(
                     u16x8 o8;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const float x        = bf2f(cu32[P][e]) - (e < 4 ? acc0[e] : acc1[e - 4]);
-                        o8[e]                = f2bf(x);
-                        const unsigned sv    = f2bf(x * dec);
-                        const unsigned sv_hi = __shfl_xor(sv, 1, 64);
-                        if ((lo & 1) == 0)
-                            *reinterpret_cast<unsigned*>(sVT + swz64v(32 * P + 8 * hq + e, tw)) = sv | (sv_hi << 16);
+                        const float x                               = bf2f(cu32[P][e]) - (e < 4 ? acc0[e] : acc1[e - 4]);
+                        o8[e]                                       = f2bf(x);
+                        sVT[swz64v(32 * P + 8 * hq + e, tw)]        = f2bf(x * dec);
                     }
                     *reinterpret_cast<u16x8*>(vc + 32 * P) = o8;
                 }
@@ -230,12 +227,9 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_kernel(
                 u16x4 o4;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float x        = bf2f(cu16[e]) - acc0[e];
-                    o4[e]                = f2bf(x);
-                    const unsigned sv    = f2bf(x * dec);
-                    const unsigned sv_hi = __shfl_xor(sv, 1, 64);
-                    if ((lo & 1) == 0)
-                        *reinterpret_cast<unsigned*>(sVT + swz64v(4 * hq + e, tw)) = sv | (sv_hi << 16);
+                    const float x                     = bf2f(cu16[e]) - acc0[e];
+                    o4[e]                             = f2bf(x);
+                    sVT[swz64v(4 * hq + e, tw)]       = f2bf(x * dec);
                 }
                 *reinterpret_cast<u16x4*>(vc) = o4;
             }
@@ -356,7 +350,7 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_bv64_kernel(
     uint16_t* vnB            = v_new + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     const uint16_t* kB       = k + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
     const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
-    const float* krB         = k_rstd ? (k_rstd + static_cast<std::size_t>(b) * S * H + hk) : nullptr;
+    const std::size_t krBase = static_cast<std::size_t>(b) * S * H + hk;
     uint16_t* hB             = h + (static_cast<std::size_t>(b) * NT * HV + hv) * K * V + v0;
 
     const unsigned offW = static_cast<unsigned>(tw * rowHVK + 8 * hq);
@@ -393,7 +387,7 @@ __global__ __launch_bounds__(kThreads) void gdn_state_h_bv64_kernel(
         for (int r = 0; r < NU8; ++r)
             pu[r] = *reinterpret_cast<const u16x8*>(uc + static_cast<unsigned>((ut + r * UTSTEP) * rowHVV) + uv8);
         pg  = gB[(t0 + gidx) * HV];
-        pkr = krB ? krB[(t0 + gidx) * H] : 1.0f;
+        pkr = k_rstd ? k_rstd[krBase + (t0 + gidx) * H] : 1.0f;
     };
     prefetch(0);
 
