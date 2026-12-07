@@ -88,6 +88,7 @@ typedef struct FlashTrainGDNBwdDqkwgArgs {
     float scale;
     const float* q_rstd;
     const float* k_rstd;
+    int fuse_q_l2norm_bwd;
 } FlashTrainGDNBwdDqkwgArgs;
 
 int flash_train_gdn_bwd_dqkwg_bf16(const FlashTrainGDNBwdDqkwgArgs* args, void* stream);

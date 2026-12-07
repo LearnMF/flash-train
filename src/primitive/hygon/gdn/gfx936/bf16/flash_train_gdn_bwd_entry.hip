@@ -266,13 +266,9 @@ extern "C" int flash_train_gdn_saved_backward_bf16(const FlashTrainGDNSavedBackw
     if (flash_train_gdn_bwd_dhu_bf16(&da, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     FlashTrainGDNBwdDqkwgArgs qa{a->q, a->k, a->vn_in, a->do_, dv2, a->h_in, dh, a->gc_in, dq_hv, dk_hv, dw, pl,
-                                 a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, a->q_rstd_in, a->k_rstd_in};
+                                 a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, a->q_rstd_in, a->k_rstd_in,
+                                 (has_l2 && !gqa) ? 1 : 0};
     if (flash_train_gdn_bwd_dqkwg_bf16(&qa, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
-
-    if (has_l2 && !gqa) {
-        if (flash_train_gdn_bwd_l2norm_inplace_bf16(a->q, a->q_rstd_in, a->dq, a->B, a->S, a->H, a->K, stream) != 0)
-            return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
-    }
 
     FlashTrainGDNBwdWyArgs wa{a->k, a->v, a->A_in, dw, dv2, dk_hv, beta_f, a->gc_in, pl, dk_hv, a->dv, a->dg, dbeta_f,
                               a->B, a->S, a->H, a->HV, a->K, a->V, beta_b16, dbeta_b16, a->k_rstd_in,
