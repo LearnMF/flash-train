@@ -2202,6 +2202,321 @@ __global__ void a2a_signal_scatter_one_group_wave64_512x_kernel(
     __syncthreads();
 }
 
+
+using u32x4_vec_t = uint32_t __attribute__((ext_vector_type(4)));
+
+template <typename T, int NtMode>
+__device__ __forceinline__ ValuePack8<T> load_pack8_mode(const T *ptr)
+{
+    ValuePack8<T> out;
+    if constexpr (NtMode >= 1)
+    {
+        *reinterpret_cast<u32x4_vec_t *>(&out) =
+            __builtin_nontemporal_load(reinterpret_cast<const u32x4_vec_t *>(ptr));
+    }
+    else
+    {
+        *reinterpret_cast<u32x4_vec_t *>(&out) =
+            *reinterpret_cast<const u32x4_vec_t *>(ptr);
+    }
+    return out;
+}
+
+template <typename T, int NtMode>
+__device__ __forceinline__ void store_pack8_mode(T *ptr, const ValuePack8<T> &val)
+{
+    if constexpr (NtMode >= 2)
+    {
+        __builtin_nontemporal_store(
+            *reinterpret_cast<const u32x4_vec_t *>(&val),
+            reinterpret_cast<u32x4_vec_t *>(ptr));
+    }
+    else
+    {
+        *reinterpret_cast<u32x4_vec_t *>(ptr) =
+            *reinterpret_cast<const u32x4_vec_t *>(&val);
+    }
+}
+
+template <typename T, bool ApplyScale, int NtMode>
+__device__ __forceinline__ FloatPack8 reduce_topk6_hoisted_pack8(
+    const T *__restrict__ row0,
+    int64_t n_dim,
+    const float scales[6])
+{
+    const ValuePack8<T> in0 = load_pack8_mode<T, NtMode>(row0);
+    const ValuePack8<T> in1 = load_pack8_mode<T, NtMode>(row0 + n_dim);
+    const ValuePack8<T> in2 = load_pack8_mode<T, NtMode>(row0 + n_dim * 2);
+    const ValuePack8<T> in3 = load_pack8_mode<T, NtMode>(row0 + n_dim * 3);
+    const ValuePack8<T> in4 = load_pack8_mode<T, NtMode>(row0 + n_dim * 4);
+    const ValuePack8<T> in5 = load_pack8_mode<T, NtMode>(row0 + n_dim * 5);
+
+    FloatPack8 output;
+    if constexpr (ApplyScale)
+    {
+        const float s0 = scales[0], s1 = scales[1], s2 = scales[2];
+        const float s3 = scales[3], s4 = scales[4], s5 = scales[5];
+#pragma unroll
+        for (int lane = 0; lane < 8; ++lane)
+        {
+            float acc = load_as_float<T>(in0.values[lane]) * s0;
+            acc += load_as_float<T>(in1.values[lane]) * s1;
+            acc += load_as_float<T>(in2.values[lane]) * s2;
+            acc += load_as_float<T>(in3.values[lane]) * s3;
+            acc += load_as_float<T>(in4.values[lane]) * s4;
+            acc += load_as_float<T>(in5.values[lane]) * s5;
+            output.values[lane] = acc;
+        }
+    }
+    else
+    {
+#pragma unroll
+        for (int lane = 0; lane < 8; ++lane)
+        {
+            float acc = load_as_float<T>(in0.values[lane]);
+            acc += load_as_float<T>(in1.values[lane]);
+            acc += load_as_float<T>(in2.values[lane]);
+            acc += load_as_float<T>(in3.values[lane]);
+            acc += load_as_float<T>(in4.values[lane]);
+            acc += load_as_float<T>(in5.values[lane]);
+            output.values[lane] = acc;
+        }
+    }
+    return output;
+}
+
+// Peer-rotated 1-to-1 bijection + hoisted expert weights + optional NT loads/stores.
+template <typename T, bool ApplyScale, bool UseTopkStage, int NtMode>
+__global__ void a2a_signal_scatter_one_group_wave64_512x_opt_kernel(
+    const T *__restrict__ gemm_output,
+    const T *__restrict__ expert_weight,
+    const float *__restrict__ topk_stage,
+    void **reduce_buffer_ptrs,
+    void **signal_buffer_ptrs,
+    int ntokens,
+    int n_dim,
+    int rank,
+    int group,
+    int chunk_size_n,
+    int this_chunk_size_n,
+    int signal_stride,
+    int epoch)
+{
+    constexpr int kWorldSize = 8;
+    constexpr int kWaveSize = 64;
+    constexpr int kWavesPerBlock = kReduceThreads / kWaveSize;
+    constexpr int kSubtileSizeN = kWaveSize * 8;
+
+    const int ntokens_per_rank = ntokens / kWorldSize;
+    const int lane = threadIdx.x & (kWaveSize - 1);
+    const int wave = threadIdx.x / kWaveSize;
+    const int token_stride = gridDim.x * kWavesPerBlock;
+    const int chunk_offset_n = group * chunk_size_n;
+    const int num_subtiles = this_chunk_size_n / kSubtileSizeN;
+    const int dst_row_base = rank * ntokens_per_rank;
+    const int64_t n_dim64 = static_cast<int64_t>(n_dim);
+    const int lane_col = chunk_offset_n + lane * 8;
+
+    for (int idx = blockIdx.x * kWavesPerBlock + wave;
+         idx < ntokens;
+         idx += token_stride)
+    {
+        const int p_step = idx / ntokens_per_rank;
+        const int local_token = idx - p_step * ntokens_per_rank;
+        // Remote peers first in 1-to-1 bijection across all 8 ranks; local peer last.
+        const int peer = (p_step + rank + 1) & (kWorldSize - 1);
+        const int src_token = peer * ntokens_per_rank + local_token;
+        T *const peer_buffer = static_cast<T *>(reduce_buffer_ptrs[peer]);
+        T *const dst_base = peer_buffer +
+            static_cast<int64_t>(dst_row_base + local_token) * n_dim64 + lane_col;
+
+        if constexpr (UseTopkStage)
+        {
+            const float *src_base =
+                topk_stage + static_cast<int64_t>(src_token) * n_dim64 + lane_col;
+            for (int subtile = 0; subtile < num_subtiles; ++subtile)
+            {
+                const int off = subtile * kSubtileSizeN;
+                const float4 first = *reinterpret_cast<const float4 *>(src_base + off);
+                const float4 second = *reinterpret_cast<const float4 *>(src_base + off + 4);
+                FloatPack8 values{{first.x, first.y, first.z, first.w,
+                                   second.x, second.y, second.z, second.w}};
+                store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(values));
+            }
+        }
+        else
+        {
+            float scales[6];
+            if constexpr (ApplyScale)
+            {
+                const int w_base = src_token * 6;
+#pragma unroll
+                for (int tk = 0; tk < 6; ++tk)
+                {
+                    scales[tk] = load_as_float<T>(expert_weight[w_base + tk]);
+                }
+            }
+            const T *src_row0 =
+                gemm_output + static_cast<int64_t>(src_token * 6) * n_dim64 + lane_col;
+            for (int subtile = 0; subtile < num_subtiles; ++subtile)
+            {
+                const int off = subtile * kSubtileSizeN;
+                const FloatPack8 acc = reduce_topk6_hoisted_pack8<T, ApplyScale, NtMode>(
+                    src_row0 + off, n_dim64, scales);
+                store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(acc));
+            }
+        }
+    }
+
+    int *const local_signals = static_cast<int *>(signal_buffer_ptrs[rank]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        const int old = atomicAdd_system(local_signals + group, 1);
+        if (old + 1 == static_cast<int>(gridDim.x))
+        {
+            atomicExch_system(local_signals + signal_stride + group, epoch);
+        }
+    }
+    __syncthreads();
+}
+
+// Ragged peer-rotated 1-to-1 bijection + zero prefix search + hoisted expert weights + optional NT.
+template <typename T, bool ApplyScale, bool UseTopkStage, int DirectTopK, int WorldSize, int NtMode>
+__global__ void a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel(
+    const T *__restrict__ gemm_output,
+    const T *__restrict__ expert_weight,
+    const float *__restrict__ topk_stage,
+    void **reduce_buffer_ptrs,
+    void **signal_buffer_ptrs,
+    const int *__restrict__ rank_m_offsets,
+    int ntokens,
+    int n_dim,
+    int rank,
+    int topk,
+    int group,
+    int chunk_size_n,
+    int this_chunk_size_n,
+    int signal_stride,
+    int epoch)
+{
+    static_assert(WorldSize >= 1 && WorldSize <= 8,
+                  "ragged wave64/512x opt supports up to TP8");
+    constexpr int kWaveSize = 64;
+    constexpr int kWavesPerBlock = kReduceThreads / kWaveSize;
+    constexpr int kSubtileSizeN = kWaveSize * 8;
+
+    const int lane = threadIdx.x & (kWaveSize - 1);
+    const int wave = threadIdx.x / kWaveSize;
+    const int token_start = blockIdx.x * kWavesPerBlock + wave;
+    const int token_stride = gridDim.x * kWavesPerBlock;
+    const int chunk_offset_n = group * chunk_size_n;
+    const int num_subtiles = this_chunk_size_n / kSubtileSizeN;
+    const int64_t n_dim64 = static_cast<int64_t>(n_dim);
+    const int lane_col = chunk_offset_n + lane * 8;
+    (void)ntokens;
+
+    for (int p_step = 0; p_step < WorldSize; ++p_step)
+    {
+        const int peer = (p_step + rank + 1) % WorldSize;
+        const int peer_start = rank_m_offsets[peer];
+        const int peer_rows = rank_m_offsets[peer + 1] - peer_start;
+        if (peer_rows <= 0)
+        {
+            continue;
+        }
+        T *const peer_buffer = static_cast<T *>(reduce_buffer_ptrs[peer]);
+        const int64_t dst_row_base = static_cast<int64_t>(rank) * peer_rows;
+
+        for (int local_token = token_start;
+             local_token < peer_rows;
+             local_token += token_stride)
+        {
+            const int src_token = peer_start + local_token;
+            T *const dst_base = peer_buffer +
+                (dst_row_base + local_token) * n_dim64 + lane_col;
+
+            if constexpr (UseTopkStage)
+            {
+                const float *src_base =
+                    topk_stage + static_cast<int64_t>(src_token) * n_dim64 + lane_col;
+                for (int subtile = 0; subtile < num_subtiles; ++subtile)
+                {
+                    const int off = subtile * kSubtileSizeN;
+                    const float4 first = *reinterpret_cast<const float4 *>(src_base + off);
+                    const float4 second = *reinterpret_cast<const float4 *>(src_base + off + 4);
+                    FloatPack8 values{{first.x, first.y, first.z, first.w,
+                                       second.x, second.y, second.z, second.w}};
+                    store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(values));
+                }
+            }
+            else if constexpr (DirectTopK == 6)
+            {
+                float scales[6];
+                if constexpr (ApplyScale)
+                {
+                    const int w_base = src_token * 6;
+#pragma unroll
+                    for (int tk = 0; tk < 6; ++tk)
+                    {
+                        scales[tk] = load_as_float<T>(expert_weight[w_base + tk]);
+                    }
+                }
+                const T *src_row0 =
+                    gemm_output + static_cast<int64_t>(src_token * 6) * n_dim64 + lane_col;
+                for (int subtile = 0; subtile < num_subtiles; ++subtile)
+                {
+                    const int off = subtile * kSubtileSizeN;
+                    const FloatPack8 acc = reduce_topk6_hoisted_pack8<T, ApplyScale, NtMode>(
+                        src_row0 + off, n_dim64, scales);
+                    store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(acc));
+                }
+            }
+            else
+            {
+                for (int subtile = 0; subtile < num_subtiles; ++subtile)
+                {
+                    const int n = lane_col + subtile * kSubtileSizeN;
+                    store_pack8_mode<T, NtMode>(
+                        dst_base + subtile * kSubtileSizeN,
+                        cast_pack8<T>(reduce_topk_pack8<T, ApplyScale>(
+                            gemm_output, expert_weight, src_token, n, n_dim, topk)));
+                }
+            }
+        }
+    }
+
+    int *const local_signals = static_cast<int *>(signal_buffer_ptrs[rank]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        const int old = atomicAdd_system(local_signals + group, 1);
+        if (old + 1 == static_cast<int>(gridDim.x))
+        {
+            atomicExch_system(local_signals + signal_stride + group, epoch);
+        }
+    }
+    __syncthreads();
+}
+
+int get_env_int_rs_hip(const char *name, int default_val)
+{
+    const char *v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0')
+        return default_val;
+    return std::atoi(v);
+}
+
+bool get_env_bool_rs_hip(const char *name, bool default_val)
+{
+    const char *v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0')
+        return default_val;
+    return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
 // For a 256-column group, each half-wave owns one token and every lane still
 // moves one aligned pack8.  Keeping this as a separate kernel preserves the
 // performance-sensitive 512-column kernel's original code generation.
@@ -2717,19 +3032,20 @@ __global__ void sum_a2a_source_wave64_512x_kernel(void **reduce_buffer_ptrs,
          token < ntokens_per_rank;
          token += token_stride)
     {
+        const int64_t rank_stride =
+            static_cast<int64_t>(ntokens_per_rank) * n_dim;
+        const int64_t row_base = static_cast<int64_t>(token) * n_dim + lane * 8;
         for (int subtile = 0; subtile < num_subtiles; ++subtile)
         {
-            const int n = subtile * kSubtileSizeN + lane * 8;
+            const int64_t elem_off = row_base + subtile * kSubtileSizeN;
             FloatPack8 values{{0.0f, 0.0f, 0.0f, 0.0f,
                                0.0f, 0.0f, 0.0f, 0.0f}};
 #pragma unroll
             for (int source_rank = 0; source_rank < kWorldSize;
                  ++source_rank)
             {
-                const int row = source_rank * ntokens_per_rank + token;
-                const ValuePack8<T> packed =
-                    *reinterpret_cast<const ValuePack8<T> *>(
-                        local_buffer + static_cast<int64_t>(row) * n_dim + n);
+                const ValuePack8<T> packed = load_pack8_mode<T, 0>(
+                    local_buffer + source_rank * rank_stride + elem_off);
 #pragma unroll
                 for (int value = 0; value < 8; ++value)
                 {
@@ -2737,9 +3053,7 @@ __global__ void sum_a2a_source_wave64_512x_kernel(void **reduce_buffer_ptrs,
                         load_as_float<T>(packed.values[value]);
                 }
             }
-            *reinterpret_cast<ValuePack8<T> *>(
-                output + static_cast<int64_t>(token) * n_dim + n) =
-                cast_pack8<T>(values);
+            store_pack8_mode<T, 0>(output + elem_off, cast_pack8<T>(values));
         }
     }
 }
@@ -3666,6 +3980,38 @@ void launch_a2a_signal_pipeline_stream_wait_impl(
     }
 }
 
+
+template <typename T>
+void launch_deferred_full_sum_a2a(
+    void **reduce_buffer_ptrs,
+    void *output,
+    int local_rows,
+    int n_dim,
+    int rank,
+    int world_size,
+    hipStream_t sum_stream)
+{
+    const int64_t total = static_cast<int64_t>(local_rows) * n_dim;
+    const int requested_blocks = get_env_int_rs_hip("FTRAIN_MOE_RS_A2A_FULL_SUM_BLOCKS", 320);
+    const int sum_blocks = max(1, min(capped_work_blocks(total), requested_blocks));
+    if (world_size >= 2 && world_size <= 8 && n_dim % 512 == 0)
+    {
+        switch (world_size)
+        {
+        case 2: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 2>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 3: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 3>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 4: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 4>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 5: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 5>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 6: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 6>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 7: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 7>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        case 8: hipLaunchKernelGGL((sum_a2a_source_wave64_512x_kernel<T, 8>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream, reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank); return;
+        default: break;
+        }
+    }
+    hipLaunchKernelGGL((sum_a2a_source_kernel<T>), dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                       reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim, rank, world_size, 0, n_dim);
+}
+
 template <typename T, bool ApplyScale, bool UseTopkStage>
 void launch_a2a_signal_pipeline_hardware_wait_impl(
     const void *gemm_output,
@@ -3698,231 +4044,216 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
     const bool use_wave64_scatter =
         wave64_512_scatter && world_size == 8 && topk == 6;
     const bool use_wave64_sum = wave64_512_sum && world_size == 8;
-    const int scatter_budget =
-        max(1, min(kReduceBlocks, scatter_block_budget));
+    const int scatter_opt = get_env_int_rs_hip("FTRAIN_MOE_RS_A2A_SCATTER_OPT", 3);
+    const bool fast_tail_scatter =
+        get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_FAST_TAIL_SCATTER", true);
+    const bool deferred_full_sum =
+        fast_tail_scatter ||
+        get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_DEFERRED_FULL_SUM", true);
+    const int tail_scatter_blocks =
+        get_env_int_rs_hip("FTRAIN_MOE_RS_A2A_TAIL_SCATTER_BLOCKS", 160);
+    const int scatter_budget = max(1, min(64, scatter_block_budget));
     const int sum_budget = max(1, min(kReduceBlocks, sum_block_budget));
-    const int early_scatter_budget =
-        max(1, min(kReduceBlocks, early_scatter_block_budget));
-    const int early_sum_budget =
-        max(1, min(kReduceBlocks, early_sum_block_budget));
-    const int full_budget_group = max(0, min(num_groups,
-                                             full_budget_start_group));
+    const int early_scatter_budget = max(1, min(64, early_scatter_block_budget));
+    const int early_sum_budget = max(1, min(kReduceBlocks, early_sum_block_budget));
+    const int full_budget_group = max(0, min(num_groups, full_budget_start_group));
+
+    auto launch_one_scatter = [&](int group, int this_chunk_size_n, int blocks, hipStream_t stream) {
+        const bool use_wave64_512x_scatter =
+            use_wave64_scatter && this_chunk_size_n >= 512 &&
+            this_chunk_size_n % 512 == 0;
+        if (scatter_opt > 0 && use_wave64_512x_scatter)
+        {
+            if (scatter_opt == 1)
+            {
+                hipLaunchKernelGGL(
+                    (a2a_signal_scatter_one_group_wave64_512x_opt_kernel<T, ApplyScale, UseTopkStage, 0>),
+                    dim3(blocks), dim3(kReduceThreads), 0, stream,
+                    static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                    static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+            }
+            else if (scatter_opt == 2)
+            {
+                hipLaunchKernelGGL(
+                    (a2a_signal_scatter_one_group_wave64_512x_opt_kernel<T, ApplyScale, UseTopkStage, 1>),
+                    dim3(blocks), dim3(kReduceThreads), 0, stream,
+                    static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                    static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+            }
+            else
+            {
+                hipLaunchKernelGGL(
+                    (a2a_signal_scatter_one_group_wave64_512x_opt_kernel<T, ApplyScale, UseTopkStage, 2>),
+                    dim3(blocks), dim3(kReduceThreads), 0, stream,
+                    static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                    static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+            }
+        }
+        else if (use_wave64_scatter && chunk_size_n == 512 && this_chunk_size_n == 512)
+        {
+            hipLaunchKernelGGL(
+                (a2a_signal_scatter_one_group_wave64_512_kernel<T, ApplyScale, UseTopkStage>),
+                dim3(blocks), dim3(kReduceThreads), 0, stream,
+                static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                ntokens, n_dim, rank, group, signal_stride, epoch);
+        }
+        else if (use_wave64_scatter && chunk_size_n == 256 && this_chunk_size_n == 256)
+        {
+            hipLaunchKernelGGL(
+                (a2a_signal_scatter_one_group_wave64_256_kernel<T, ApplyScale, UseTopkStage>),
+                dim3(blocks), dim3(kReduceThreads), 0, stream,
+                static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                ntokens, n_dim, rank, group, signal_stride, epoch);
+        }
+        else if (use_wave64_scatter && chunk_size_n > 512 && this_chunk_size_n % 512 == 0)
+        {
+            hipLaunchKernelGGL(
+                (a2a_signal_scatter_one_group_wave64_512x_kernel<T, ApplyScale, UseTopkStage>),
+                dim3(blocks), dim3(kReduceThreads), 0, stream,
+                static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+        }
+        else
+        {
+            hipLaunchKernelGGL(
+                (a2a_signal_scatter_one_group_kernel<T, ApplyScale, UseTopkStage>),
+                dim3(blocks), dim3(kReduceThreads), 0, stream,
+                static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                ntokens, n_dim, rank, world_size, topk, group, chunk_size_n, signal_stride, epoch);
+        }
+    };
+
+    int last_active_group = -1;
+    int prev_active_group = -1;
     for (int group = 0; group < num_groups; ++group)
     {
         const int chunk_offset_n = group * chunk_size_n;
-        const int this_chunk_size_n =
-            min(chunk_size_n, n_dim - chunk_offset_n);
+        const int this_chunk_size_n = min(chunk_size_n, n_dim - chunk_offset_n);
         if (this_chunk_size_n <= 0)
-        {
             continue;
-        }
+        prev_active_group = last_active_group;
+        last_active_group = group;
+    }
 
-        const int64_t scatter_total =
-            static_cast<int64_t>(ntokens) * this_chunk_size_n;
-        const int64_t sum_total =
-            static_cast<int64_t>(ntokens / world_size) * this_chunk_size_n;
+    for (int group = 0; group < num_groups; ++group)
+    {
+        const int chunk_offset_n = group * chunk_size_n;
+        const int this_chunk_size_n = min(chunk_size_n, n_dim - chunk_offset_n);
+        if (this_chunk_size_n <= 0)
+            continue;
+
+        const int64_t scatter_total = static_cast<int64_t>(ntokens) * this_chunk_size_n;
+        const int64_t sum_total = static_cast<int64_t>(ntokens / world_size) * this_chunk_size_n;
         const int group_scatter_budget =
             group < full_budget_group ? early_scatter_budget : scatter_budget;
         const int group_sum_budget =
             group < full_budget_group ? early_sum_budget : sum_budget;
         const int scatter_blocks =
-            max(1, min(group_scatter_budget, capped_blocks(scatter_total)));
+            max(1, min(group_scatter_budget, capped_work_blocks(scatter_total)));
         const int sum_blocks =
             max(1, min(group_sum_budget, capped_blocks(sum_total)));
-        // Unlike wait_for_done_flag(), this scheduler wait does not occupy a
-        // resident CTA while the AG rank-tile object is still computing.
-        CUDA_CHECK(hipStreamWaitValue32(
-            scatter_stream,
-            const_cast<int *>(gemm_done_flags + group),
-            1u,
-            hipStreamWaitValueGte,
-            0xffffffffu));
-        const bool use_wave64_512x_scatter =
-            use_wave64_scatter && chunk_size_n > 512 &&
-            this_chunk_size_n % 512 == 0;
-        const bool use_wave64_512x_sum =
-            use_wave64_sum && chunk_size_n > 512 &&
-            this_chunk_size_n % 512 == 0;
-        if (use_wave64_scatter && chunk_size_n == 512 &&
-            this_chunk_size_n == 512)
+
+        if (fast_tail_scatter && group == last_active_group)
         {
-            hipLaunchKernelGGL(
-                (a2a_signal_scatter_one_group_wave64_512_kernel<
-                    T,
-                    ApplyScale,
-                    UseTopkStage>),
-                dim3(scatter_blocks),
-                dim3(kReduceThreads),
-                0,
-                scatter_stream,
-                static_cast<const T *>(gemm_output),
-                static_cast<const T *>(expert_weight),
-                static_cast<const float *>(topk_stage),
-                reduce_buffer_ptrs,
-                signal_buffer_ptrs,
-                ntokens,
-                n_dim,
-                rank,
-                group,
-                signal_stride,
-                epoch);
-        }
-        else if (use_wave64_scatter && chunk_size_n == 256 &&
-                 this_chunk_size_n == 256)
-        {
-            hipLaunchKernelGGL(
-                (a2a_signal_scatter_one_group_wave64_256_kernel<
-                    T,
-                    ApplyScale,
-                    UseTopkStage>),
-                dim3(scatter_blocks),
-                dim3(kReduceThreads),
-                0,
-                scatter_stream,
-                static_cast<const T *>(gemm_output),
-                static_cast<const T *>(expert_weight),
-                static_cast<const float *>(topk_stage),
-                reduce_buffer_ptrs,
-                signal_buffer_ptrs,
-                ntokens,
-                n_dim,
-                rank,
-                group,
-                signal_stride,
-                epoch);
-        }
-        else if (use_wave64_512x_scatter)
-        {
-            hipLaunchKernelGGL(
-                (a2a_signal_scatter_one_group_wave64_512x_kernel<
-                    T,
-                    ApplyScale,
-                    UseTopkStage>),
-                dim3(scatter_blocks),
-                dim3(kReduceThreads),
-                0,
-                scatter_stream,
-                static_cast<const T *>(gemm_output),
-                static_cast<const T *>(expert_weight),
-                static_cast<const float *>(topk_stage),
-                reduce_buffer_ptrs,
-                signal_buffer_ptrs,
-                ntokens,
-                n_dim,
-                rank,
-                group,
-                chunk_size_n,
-                this_chunk_size_n,
-                signal_stride,
-                epoch);
+            // sum_stream already waited on gemm_done_event_ and is unmasked (all 80 CUs).
+            const int tail_blocks = max(1, min(tail_scatter_blocks, capped_work_blocks(scatter_total)));
+            launch_one_scatter(group, this_chunk_size_n, tail_blocks, sum_stream);
         }
         else
         {
-            hipLaunchKernelGGL(
-                (a2a_signal_scatter_one_group_kernel<T,
-                                                     ApplyScale,
-                                                     UseTopkStage>),
-                dim3(scatter_blocks),
-                dim3(kReduceThreads),
-                0,
+            CUDA_CHECK(hipStreamWaitValue32(
                 scatter_stream,
-                static_cast<const T *>(gemm_output),
-                static_cast<const T *>(expert_weight),
-                static_cast<const float *>(topk_stage),
-                reduce_buffer_ptrs,
-                signal_buffer_ptrs,
-                ntokens,
-                n_dim,
-                rank,
-                world_size,
-                topk,
-                group,
-                chunk_size_n,
-                signal_stride,
-                epoch);
+                const_cast<int *>(gemm_done_flags + group),
+                1u,
+                hipStreamWaitValueGte,
+                0xffffffffu));
+            launch_one_scatter(group, this_chunk_size_n, scatter_blocks, scatter_stream);
         }
 
-        // The sum is also submitted without a resident polling CTA.  The
-        // eight source-rank waits are ordered before this group's ordinary
-        // sum launch and can therefore overlap the next AG/scatter group.
+        if (!deferred_full_sum)
+        {
+            const bool use_wave64_512x_sum =
+                use_wave64_sum && chunk_size_n > 512 && this_chunk_size_n % 512 == 0;
+            for (int source_rank = 0; source_rank < world_size; ++source_rank)
+            {
+                void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
+                CUDA_CHECK(hipStreamWaitValue32(
+                    sum_stream,
+                    static_cast<char *>(signal) +
+                        static_cast<size_t>(signal_stride + group) * sizeof(int),
+                    static_cast<uint32_t>(epoch),
+                    hipStreamWaitValueGte,
+                    0xffffffffu));
+            }
+            if (use_wave64_sum && chunk_size_n == 512 && this_chunk_size_n == 512)
+            {
+                hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_512_kernel<T>),
+                                   dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                                   reduce_buffer_ptrs, static_cast<T *>(output),
+                                   ntokens / world_size, n_dim, rank, group);
+            }
+            else if (use_wave64_sum && chunk_size_n == 256 && this_chunk_size_n == 256)
+            {
+                hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_256_kernel<T>),
+                                   dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                                   reduce_buffer_ptrs, static_cast<T *>(output),
+                                   ntokens / world_size, n_dim, rank, group);
+            }
+            else if (use_wave64_512x_sum)
+            {
+                hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_512x_kernel<T>),
+                                   dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                                   reduce_buffer_ptrs, static_cast<T *>(output),
+                                   ntokens / world_size, n_dim, rank, group,
+                                   chunk_size_n, this_chunk_size_n);
+            }
+            else
+            {
+                hipLaunchKernelGGL((a2a_signal_sum_rank_kernel<T, false>),
+                                   dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                                   reduce_buffer_ptrs, signal_buffer_ptrs, static_cast<T *>(output),
+                                   ntokens / world_size, n_dim, rank, world_size,
+                                   chunk_size_n, group, group + 1, signal_stride, epoch);
+            }
+        }
+    }
+
+    if (deferred_full_sum && last_active_group >= 0)
+    {
+        if (fast_tail_scatter && prev_active_group >= 0)
+        {
+            for (int source_rank = 0; source_rank < world_size; ++source_rank)
+            {
+                void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
+                CUDA_CHECK(hipStreamWaitValue32(
+                    sum_stream,
+                    static_cast<char *>(signal) +
+                        static_cast<size_t>(signal_stride + prev_active_group) * sizeof(int),
+                    static_cast<uint32_t>(epoch),
+                    hipStreamWaitValueGte,
+                    0xffffffffu));
+            }
+        }
         for (int source_rank = 0; source_rank < world_size; ++source_rank)
         {
-            void *signal = const_cast<void *>(
-                signal_buffer_ptrs_host[source_rank]);
+            void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
             CUDA_CHECK(hipStreamWaitValue32(
                 sum_stream,
                 static_cast<char *>(signal) +
-                    static_cast<size_t>(signal_stride + group) * sizeof(int),
+                    static_cast<size_t>(signal_stride + last_active_group) * sizeof(int),
                 static_cast<uint32_t>(epoch),
                 hipStreamWaitValueGte,
                 0xffffffffu));
         }
-        if (use_wave64_sum && chunk_size_n == 512 &&
-            this_chunk_size_n == 512)
-        {
-            hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_512_kernel<T>),
-                               dim3(sum_blocks),
-                               dim3(kReduceThreads),
-                               0,
-                               sum_stream,
-                               reduce_buffer_ptrs,
-                               static_cast<T *>(output),
-                               ntokens / world_size,
-                               n_dim,
-                               rank,
-                               group);
-        }
-        else if (use_wave64_sum && chunk_size_n == 256 &&
-                 this_chunk_size_n == 256)
-        {
-            hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_256_kernel<T>),
-                               dim3(sum_blocks),
-                               dim3(kReduceThreads),
-                               0,
-                               sum_stream,
-                               reduce_buffer_ptrs,
-                               static_cast<T *>(output),
-                               ntokens / world_size,
-                               n_dim,
-                               rank,
-                               group);
-        }
-        else if (use_wave64_512x_sum)
-        {
-            hipLaunchKernelGGL((a2a_signal_sum_rank_wave64_512x_kernel<T>),
-                               dim3(sum_blocks),
-                               dim3(kReduceThreads),
-                               0,
-                               sum_stream,
-                               reduce_buffer_ptrs,
-                               static_cast<T *>(output),
-                               ntokens / world_size,
-                               n_dim,
-                               rank,
-                               group,
-                               chunk_size_n,
-                               this_chunk_size_n);
-        }
-        else
-        {
-            hipLaunchKernelGGL((a2a_signal_sum_rank_kernel<T, false>),
-                               dim3(sum_blocks),
-                               dim3(kReduceThreads),
-                               0,
-                               sum_stream,
-                               reduce_buffer_ptrs,
-                               signal_buffer_ptrs,
-                               static_cast<T *>(output),
-                               ntokens / world_size,
-                               n_dim,
-                               rank,
-                               world_size,
-                               chunk_size_n,
-                               group,
-                               group + 1,
-                               signal_stride,
-                               epoch);
-        }
+        launch_deferred_full_sum_a2a<T>(
+            reduce_buffer_ptrs, output, ntokens / world_size, n_dim, rank, world_size, sum_stream);
     }
 }
 
@@ -4663,6 +4994,50 @@ void moe_reduce_rs_a2a_signal_pipeline_impl(
 }
 
 
+template <typename T, bool ApplyScale, bool UseTopkStage, int WorldSize, int NtMode>
+void launch_a2a_signal_scatter_ragged_wave64_512x_opt(
+    const void *gemm_output,
+    const void *expert_weight,
+    const void *topk_stage,
+    void **reduce_buffer_ptrs,
+    void **signal_buffer_ptrs,
+    const int *rank_m_offsets,
+    int ntokens,
+    int n_dim,
+    int rank,
+    int topk,
+    int group,
+    int chunk_size_n,
+    int this_chunk_size_n,
+    int signal_stride,
+    int epoch,
+    int scatter_blocks,
+    hipStream_t stream)
+{
+    if (topk == 6)
+    {
+        hipLaunchKernelGGL(
+            (a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel<
+                T, ApplyScale, UseTopkStage, 6, WorldSize, NtMode>),
+            dim3(scatter_blocks), dim3(kReduceThreads), 0, stream,
+            static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+            static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+            rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
+            this_chunk_size_n, signal_stride, epoch);
+    }
+    else
+    {
+        hipLaunchKernelGGL(
+            (a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel<
+                T, ApplyScale, UseTopkStage, 0, WorldSize, NtMode>),
+            dim3(scatter_blocks), dim3(kReduceThreads), 0, stream,
+            static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+            static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+            rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
+            this_chunk_size_n, signal_stride, epoch);
+    }
+}
+
 template <typename T, bool ApplyScale, bool UseTopkStage, int WorldSize>
 void launch_a2a_signal_scatter_ragged_wave64_512x(
     const void *gemm_output,
@@ -4865,9 +5240,16 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
     hipStream_t scatter_stream,
     hipStream_t sum_stream)
 {
-    const int scatter_budget =
-        max(1, min(kReduceBlocks, scatter_block_budget));
+    const int scatter_budget = max(1, min(64, scatter_block_budget));
     const int sum_budget = max(1, min(kReduceBlocks, sum_block_budget));
+    const int scatter_opt = get_env_int_rs_hip("FTRAIN_MOE_RS_A2A_SCATTER_OPT", 3);
+    const bool fast_tail_scatter =
+        get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_FAST_TAIL_SCATTER", true);
+    const bool deferred_full_sum =
+        fast_tail_scatter ||
+        get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_DEFERRED_FULL_SUM", true);
+    const int tail_scatter_blocks =
+        get_env_int_rs_hip("FTRAIN_MOE_RS_A2A_TAIL_SCATTER_BLOCKS", 160);
     const char *ragged_wave64_value =
         std::getenv("FTRAIN_MOE_RS_A2A_RAGGED_WAVE64_512X");
     const bool ragged_wave64_enabled =
@@ -5007,108 +5389,161 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
         }
     };
 
+    auto launch_ragged_scatter_stream = [&](int world, int group, int this_chunk_size_n, int blocks, hipStream_t stream) {
+        if (scatter_opt > 0 && world == 8)
+        {
+            if (scatter_opt == 1)
+                launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 0>(
+                    gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
+                    rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+            else if (scatter_opt == 2)
+                launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 1>(
+                    gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
+                    rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+            else
+                launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 2>(
+                    gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
+                    rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+            return;
+        }
+        if (stream == scatter_stream)
+        {
+            launch_ragged_scatter(world, group, this_chunk_size_n, blocks, 1);
+            return;
+        }
+        switch (world)
+        {
+        case 2: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 2>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 3: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 3>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 4: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 4>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 5: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 5>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 6: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 6>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 7: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 7>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        case 8: launch_a2a_signal_scatter_ragged_wave64_512x<T, ApplyScale, UseTopkStage, 8>(gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs, rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch, blocks, stream); break;
+        default: break;
+        }
+    };
+
+    int last_active_group = -1;
+    int prev_active_group = -1;
     for (int group = 0; group < num_groups; ++group)
     {
         const int chunk_offset_n = group * chunk_size_n;
-        const int this_chunk_size_n =
-            min(chunk_size_n, n_dim - chunk_offset_n);
+        const int this_chunk_size_n = min(chunk_size_n, n_dim - chunk_offset_n);
         if (this_chunk_size_n <= 0)
-        {
             continue;
-        }
+        prev_active_group = last_active_group;
+        last_active_group = group;
+    }
 
-        const int64_t scatter_total =
-            static_cast<int64_t>(ntokens) * this_chunk_size_n;
-        const int64_t sum_total =
-            static_cast<int64_t>(local_rows) * this_chunk_size_n;
+    for (int group = 0; group < num_groups; ++group)
+    {
+        const int chunk_offset_n = group * chunk_size_n;
+        const int this_chunk_size_n = min(chunk_size_n, n_dim - chunk_offset_n);
+        if (this_chunk_size_n <= 0)
+            continue;
+
+        const int64_t scatter_total = static_cast<int64_t>(ntokens) * this_chunk_size_n;
+        const int64_t sum_total = static_cast<int64_t>(local_rows) * this_chunk_size_n;
         const int scatter_blocks =
-            max(1, min(scatter_budget, capped_blocks(scatter_total)));
+            max(1, min(scatter_budget, capped_work_blocks(scatter_total)));
         const int sum_blocks =
             max(1, min(sum_budget, capped_blocks(sum_total)));
         const bool use_ragged_wave64_512x =
             ragged_wave64_contract && this_chunk_size_n >= 512 &&
             this_chunk_size_n % 512 == 0;
 
-        CUDA_CHECK(hipStreamWaitValue32(
-            scatter_stream,
-            const_cast<int *>(gemm_done_flags + group),
-            1u,
-            hipStreamWaitValueGte,
-            0xffffffffu));
-        if (use_ragged_wave64_512x)
+        const bool use_tail = fast_tail_scatter && group == last_active_group;
+        hipStream_t s_stream = use_tail ? sum_stream : scatter_stream;
+        const int s_blocks = use_tail
+            ? max(1, min(tail_scatter_blocks, capped_work_blocks(scatter_total)))
+            : scatter_blocks;
+        if (!use_tail)
         {
-            launch_ragged_scatter(world_size,
-                                  group,
-                                  this_chunk_size_n,
-                                  scatter_blocks,
-                                  sum_blocks);
-        }
-        else
-        {
-            hipLaunchKernelGGL(
-                (a2a_signal_scatter_one_group_ragged_kernel<
-                    T,
-                    ApplyScale,
-                    UseTopkStage>),
-                dim3(scatter_blocks),
-                dim3(kReduceThreads),
-                0,
-                scatter_stream,
-                static_cast<const T *>(gemm_output),
-                static_cast<const T *>(expert_weight),
-                static_cast<const float *>(topk_stage),
-                reduce_buffer_ptrs,
-                signal_buffer_ptrs,
-                rank_m_offsets,
-                ntokens,
-                n_dim,
-                rank,
-                world_size,
-                topk,
-                group,
-                chunk_size_n,
-                signal_stride,
-                epoch);
-        }
-        CUDA_CHECK(hipGetLastError());
-
-        for (int source_rank = 0; source_rank < world_size; ++source_rank)
-        {
-            void *signal = const_cast<void *>(
-                signal_buffer_ptrs_host[source_rank]);
             CUDA_CHECK(hipStreamWaitValue32(
-                sum_stream,
-                static_cast<char *>(signal) +
-                    static_cast<size_t>(signal_stride + group) * sizeof(int),
-                static_cast<uint32_t>(epoch),
+                scatter_stream,
+                const_cast<int *>(gemm_done_flags + group),
+                1u,
                 hipStreamWaitValueGte,
                 0xffffffffu));
         }
         if (use_ragged_wave64_512x)
         {
-            launch_ragged_sum(world_size,
-                              group,
-                              this_chunk_size_n,
-                              scatter_blocks,
-                              sum_blocks);
+            launch_ragged_scatter_stream(world_size, group, this_chunk_size_n, s_blocks, s_stream);
         }
         else
         {
             hipLaunchKernelGGL(
-                (a2a_signal_sum_rank_ragged_one_group_kernel<T>),
-                dim3(sum_blocks),
-                dim3(kReduceThreads),
-                0,
-                sum_stream,
-                reduce_buffer_ptrs,
-                static_cast<T *>(output),
-                local_rows,
-                n_dim,
-                rank,
-                world_size,
-                group,
-                chunk_size_n);
+                (a2a_signal_scatter_one_group_ragged_kernel<T, ApplyScale, UseTopkStage>),
+                dim3(s_blocks), dim3(kReduceThreads), 0, s_stream,
+                static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
+                static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
+                rank_m_offsets, ntokens, n_dim, rank, world_size, topk, group,
+                chunk_size_n, signal_stride, epoch);
         }
+        CUDA_CHECK(hipGetLastError());
+
+        if (!deferred_full_sum)
+        {
+            for (int source_rank = 0; source_rank < world_size; ++source_rank)
+            {
+                void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
+                CUDA_CHECK(hipStreamWaitValue32(
+                    sum_stream,
+                    static_cast<char *>(signal) +
+                        static_cast<size_t>(signal_stride + group) * sizeof(int),
+                    static_cast<uint32_t>(epoch),
+                    hipStreamWaitValueGte,
+                    0xffffffffu));
+            }
+            if (use_ragged_wave64_512x)
+            {
+                launch_ragged_sum(world_size, group, this_chunk_size_n, scatter_blocks, sum_blocks);
+            }
+            else
+            {
+                hipLaunchKernelGGL(
+                    (a2a_signal_sum_rank_ragged_one_group_kernel<T>),
+                    dim3(sum_blocks), dim3(kReduceThreads), 0, sum_stream,
+                    reduce_buffer_ptrs, static_cast<T *>(output), local_rows, n_dim,
+                    rank, world_size, group, chunk_size_n);
+            }
+            CUDA_CHECK(hipGetLastError());
+        }
+    }
+
+    if (deferred_full_sum && last_active_group >= 0)
+    {
+        if (fast_tail_scatter && prev_active_group >= 0)
+        {
+            for (int source_rank = 0; source_rank < world_size; ++source_rank)
+            {
+                void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
+                CUDA_CHECK(hipStreamWaitValue32(
+                    sum_stream,
+                    static_cast<char *>(signal) +
+                        static_cast<size_t>(signal_stride + prev_active_group) * sizeof(int),
+                    static_cast<uint32_t>(epoch),
+                    hipStreamWaitValueGte,
+                    0xffffffffu));
+            }
+        }
+        for (int source_rank = 0; source_rank < world_size; ++source_rank)
+        {
+            void *signal = const_cast<void *>(signal_buffer_ptrs_host[source_rank]);
+            CUDA_CHECK(hipStreamWaitValue32(
+                sum_stream,
+                static_cast<char *>(signal) +
+                    static_cast<size_t>(signal_stride + last_active_group) * sizeof(int),
+                static_cast<uint32_t>(epoch),
+                hipStreamWaitValueGte,
+                0xffffffffu));
+        }
+        launch_deferred_full_sum_a2a<T>(
+            reduce_buffer_ptrs, output, local_rows, n_dim, rank, world_size, sum_stream);
         CUDA_CHECK(hipGetLastError());
     }
 }

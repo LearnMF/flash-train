@@ -193,7 +193,8 @@ ChunkConfig make_chunk_config(int n_dim,
                               bool use_rank_tile,
                               ScalarType dtype,
                               int k_dim,
-                              bool route_owned)
+                              bool route_owned,
+                              bool is_rs_nt = false)
 {
     FTRAIN_CHECK(n_dim > 0);
 
@@ -222,11 +223,10 @@ ChunkConfig make_chunk_config(int n_dim,
             k_dim % 32 == 0 && get_rank_tile_block_m(dtype) == 128;
         if (auto_shape_supported)
         {
-            const int default_a2a_target = n_dim == 4096
-                ? 1024
-                : n_dim == 8192
-                ? 512
-                : n_dim > 8192 ? 1024 : 256;
+            const int default_a2a_target =
+                (n_dim == 16384 || (n_dim >= 32768 && is_rs_nt))
+                    ? 2048
+                    : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
             const int default_target = default_a2a_target;
             int target = get_int_from_env(
                 "FTRAIN_MOE_RS_HCU_AUTO_N_CHUNK_TARGET", default_target);
@@ -307,7 +307,8 @@ public:
           source_sorted_capacity_(max_ntokens * topk + num_experts * 256),
           a2a_chunks_(make_chunk_config(
               n_dim, n_chunks, true, input_dtype, k_dim,
-              moe_route_owns_a2a(route_kind_))),
+              moe_route_owns_a2a(route_kind_),
+              gemm_variant_ == "rs_nt")),
           reduce_buffer_n_(a2a_chunks_.chunk_size_n),
           max_num_groups_(a2a_chunks_.num_groups),
           a2a_split_pipeline_enabled_(
@@ -322,19 +323,13 @@ public:
           // remains an explicit override for experiments.
           a2a_hardware_wait_enabled_(
               nnodes_ == 1 && world_size_ >= 2 &&
-              (moe_route_owns_a2a(route_kind_)
-                   ? (n_dim_ <= 8192 ||
-                      (n_dim_ <= 16384 &&
-                       max_ntokens_ >= 16384 &&
+              get_bool_from_env(
+                  "FTRAIN_MOE_RS_A2A_HARDWARE_WAIT",
+                  n_dim_ <= 8192 ||
+                      (n_dim_ <= 32768 &&
+                       max_ntokens_ >= 8192 &&
                        a2a_chunks_.chunk_size_n >= 1024 &&
-                       a2a_chunks_.num_groups <= 16))
-                   : get_bool_from_env(
-                       "FTRAIN_MOE_RS_A2A_HARDWARE_WAIT",
-                       n_dim_ <= 8192 ||
-                           (n_dim_ <= 16384 &&
-                            max_ntokens_ >= 16384 &&
-                            a2a_chunks_.chunk_size_n >= 1024 &&
-                            a2a_chunks_.num_groups <= 16)))),
+                       a2a_chunks_.num_groups <= 32))),
           a2a_signal_pipeline_enabled_(
               nnodes_ == 1 && world_size_ >= 2 &&
               (moe_route_owns_a2a(route_kind_) ||
@@ -362,13 +357,17 @@ public:
                            "FTRAIN_MOE_RS_A2A_SIGNAL_BLOCK_BUDGET", 16)))),
           a2a_signal_producer_block_budget_(std::max(
               1,
-              std::min(kA2AResidentBlocks,
+              std::min(64,
                        get_int_from_env(
                            "FTRAIN_MOE_RS_A2A_PRODUCER_BLOCK_BUDGET",
-                           a2a_wave64_512_scatter_enabled_ &&
-                                   world_size_ == 8 && topk_ == 6 &&
-                                   a2a_chunks_.chunk_size_n == 512 &&
-                                   n_dim_ % 512 == 0
+                           (n_dim_ >= 32768 ||
+                            (gemm_variant_ == "rs_nt" && n_dim_ >= 7168 &&
+                             max_ntokens_ >= 16384) ||
+                            (a2a_wave64_512_scatter_enabled_ &&
+                             world_size_ == 8 && topk_ == 6 &&
+                             (a2a_chunks_.chunk_size_n == 512 ||
+                              n_dim_ == 8192) &&
+                             n_dim_ % 512 == 0))
                                ? 32
                                : 24)))),
           a2a_signal_consumer_block_budget_(std::max(
@@ -411,10 +410,14 @@ public:
                       (a2a_chunks_.num_groups * 3) / 4)))),
           a2a_cu_partition_enabled_(
               a2a_hardware_wait_enabled_ &&
-              get_bool_from_env("FTRAIN_MOE_RS_A2A_CU_PARTITION", false)),
+              get_bool_from_env(
+                  "FTRAIN_MOE_RS_A2A_CU_PARTITION",
+                  n_dim_ >= 32768 ||
+                      (gemm_variant_ == "rs_nt" && n_dim_ >= 7168 &&
+                       max_ntokens_ >= 16384))),
           a2a_comm_cu_count_(std::max(
               1,
-              get_int_from_env("FTRAIN_MOE_RS_A2A_COMM_CU_COUNT", 16))),
+              get_int_from_env("FTRAIN_MOE_RS_A2A_COMM_CU_COUNT", 4))),
           a2a_group_pipeline_enabled_(
               get_bool_from_env(
                   "FTRAIN_MOE_RS_A2A_GROUP_PIPELINE",
@@ -760,16 +763,66 @@ public:
                 ceil_div(properties.multiProcessorCount, 32);
             std::vector<uint32_t> comm_mask(mask_words, 0u);
             std::vector<uint32_t> gemm_mask(mask_words, 0u);
-            for (int cu = 0; cu < properties.multiProcessorCount; ++cu)
+            const bool striped_cu = get_bool_from_env(
+                "FTRAIN_MOE_RS_A2A_CU_STRIPED", false);
+            const bool unmask_reduce = get_bool_from_env(
+                "FTRAIN_MOE_RS_A2A_UNMASK_REDUCE", true);
+            const int mp = properties.multiProcessorCount;
+            std::vector<uint8_t> is_comm_cu(mp, 0);
+            if (striped_cu && mp % 4 == 0)
+            {
+                const int per_se = mp / 4;
+                for (int i = 0; i < a2a_comm_cu_count_; ++i)
+                {
+                    const int se = i & 3;
+                    const int idx = i >> 2;
+                    const int cu = se * per_se + idx;
+                    if (cu < mp)
+                    {
+                        is_comm_cu[cu] = 1;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < a2a_comm_cu_count_; ++i)
+                {
+                    is_comm_cu[i] = 1;
+                }
+            }
+            for (int cu = 0; cu < mp; ++cu)
             {
                 std::vector<uint32_t> &mask =
-                    cu < a2a_comm_cu_count_ ? comm_mask : gemm_mask;
+                    is_comm_cu[cu] ? comm_mask : gemm_mask;
                 mask[cu / 32] |= uint32_t{1} << (cu % 32);
             }
             CUDA_CHECK(hipExtStreamCreateWithCUMask(
                 &gemm_stream_, mask_words, gemm_mask.data()));
-            CUDA_CHECK(hipExtStreamCreateWithCUMask(
-                &reduce_stream_, mask_words, comm_mask.data()));
+            if (unmask_reduce)
+            {
+                if (get_bool_from_env(
+                        "FTRAIN_MOE_RS_REDUCE_STREAM_HIGH_PRIORITY", true))
+                {
+                    int least_priority = 0;
+                    int greatest_priority = 0;
+                    CUDA_CHECK(hipDeviceGetStreamPriorityRange(
+                        &least_priority, &greatest_priority));
+                    CUDA_CHECK(hipStreamCreateWithPriority(
+                        &reduce_stream_,
+                        hipStreamNonBlocking,
+                        greatest_priority));
+                }
+                else
+                {
+                    CUDA_CHECK(hipStreamCreateWithFlags(
+                        &reduce_stream_, hipStreamNonBlocking));
+                }
+            }
+            else
+            {
+                CUDA_CHECK(hipExtStreamCreateWithCUMask(
+                    &reduce_stream_, mask_words, comm_mask.data()));
+            }
             if (a2a_signal_pipeline_enabled_ ||
                 a2a_admitted_scatter_enabled_ ||
                 a2a_adaptive_admission_enabled_ ||
@@ -1375,11 +1428,7 @@ private:
         CUDA_CHECK(hipStreamWaitEvent(a2a_scatter_stream_,
                                       flags_reset_event_,
                                       0));
-        CUDA_CHECK(hipMemsetAsync(
-            a2a_signal_buffers_[rank_].data_ptr<int>(),
-            0,
-            static_cast<size_t>(a2a_signal_stride_) * sizeof(int),
-            a2a_scatter_stream_));
+        // Signal counters already reset on gemm_stream_ before flags_reset_event_.
 
         const void *reduce_scale =
             !topk_stage && scale_in_reduce ? expert_weight.data_ptr() : nullptr;
@@ -1506,11 +1555,7 @@ private:
             CUDA_CHECK(hipStreamWaitEvent(a2a_scatter_stream_,
                                           flags_reset_event_,
                                           0));
-            CUDA_CHECK(hipMemsetAsync(
-                a2a_signal_buffers_[rank_].data_ptr<int>(),
-                0,
-                static_cast<size_t>(a2a_signal_stride_) * sizeof(int),
-                a2a_scatter_stream_));
+            // Signal counters already reset on gemm_stream_ before flags_reset_event_.
 
             const void *reduce_scale =
                 !topk_stage && scale_in_reduce
@@ -2225,6 +2270,14 @@ private:
                                           static_cast<size_t>(ntokens) * n_dim_,
                                       gemm_stream_));
         }
+        if (active_a2a_signal_pipeline && !a2a_signal_buffers_.empty())
+        {
+            CUDA_CHECK(hipMemsetAsync(
+                a2a_signal_buffers_[rank_].data_ptr<int>(),
+                0,
+                static_cast<size_t>(a2a_signal_stride_) * sizeof(int),
+                gemm_stream_));
+        }
         CUDA_CHECK(hipEventRecord(flags_reset_event_, gemm_stream_));
         CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, flags_reset_event_, 0));
 
@@ -2296,7 +2349,11 @@ private:
         // must serialize after the scale pass.  Scale-in-reduce and topk-stage
         // keep their N-chunk overlap.
         const bool needs_post_gemm_scale = !topk_stage && !scale_in_reduce;
-        if (needs_post_gemm_scale ||
+        const bool deferred_full_sum =
+            active_a2a_signal_pipeline && a2a_hardware_wait_enabled_ &&
+            (get_bool_from_env("FTRAIN_MOE_RS_A2A_DEFERRED_FULL_SUM", true) ||
+             get_bool_from_env("FTRAIN_MOE_RS_A2A_FAST_TAIL_SCATTER", true));
+        if (needs_post_gemm_scale || deferred_full_sum ||
             get_bool_from_env("FTRAIN_MOE_RS_SYNC_BEFORE_REDUCE", false))
         {
             CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, gemm_done_event_, 0));

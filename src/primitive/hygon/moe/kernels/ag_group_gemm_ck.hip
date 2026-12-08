@@ -571,12 +571,58 @@ __global__ void build_expert_rank_offsets_kernel(
     int world_size,
     int block_m)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0)
+    const int tid = threadIdx.x;
+    const int rank_stride = world_size + 1;
+    if (num_experts <= 256 && blockDim.x >= 256 && blockIdx.x == 0)
+    {
+        __shared__ int s_padded[256];
+        __shared__ int s_offsets[256];
+        int expert_count = 0;
+        if (tid < num_experts)
+        {
+            for (int rank = 0; rank < world_size; ++rank)
+            {
+                rank_cursors[tid * rank_stride + rank] = expert_count;
+                expert_count += expert_rank_counts[tid * world_size + rank];
+            }
+            rank_cursors[tid * rank_stride + world_size] = expert_count;
+            s_padded[tid] = ((expert_count + block_m - 1) / block_m) * block_m;
+        }
+        else if (tid < 256)
+        {
+            s_padded[tid] = 0;
+        }
+        __syncthreads();
+        if (tid == 0)
+        {
+            int offset = 0;
+            for (int e = 0; e < num_experts; ++e)
+            {
+                s_offsets[e] = offset;
+                offset += s_padded[e];
+            }
+            global_expert_offsets[num_experts] = offset;
+            expert_rank_offsets[num_experts * world_size] = offset;
+            *ntiles = 0;
+        }
+        __syncthreads();
+        if (tid < num_experts)
+        {
+            const int base = s_offsets[tid];
+            global_expert_offsets[tid] = base;
+            for (int rank = 0; rank < world_size; ++rank)
+            {
+                expert_rank_offsets[tid * world_size + rank] =
+                    base + rank_cursors[tid * rank_stride + rank];
+            }
+        }
+        return;
+    }
+    if (tid != 0 || blockIdx.x != 0)
     {
         return;
     }
     int offset = 0;
-    const int rank_stride = world_size + 1;
     for (int expert = 0; expert < num_experts; ++expert)
     {
         global_expert_offsets[expert] = offset;
@@ -776,7 +822,83 @@ __device__ inline int ag_moe_tile_stage(int segment_end,
     return (segment_end - current_rank + world_size) % world_size;
 }
 
-__global__ void build_expert_rank_tile_descriptors_kernel(
+__device__ inline int count_expert_tiles_live(
+    const int *rank_cursors,
+    int expert,
+    int world_size,
+    int current_rank,
+    bool strict_rank_tile,
+    bool split_local_rank,
+    bool isolate_local_owner,
+    int block_m)
+{
+    const int rank_stride = world_size + 1;
+    const int expert_rows = rank_cursors[expert * rank_stride + world_size];
+    const int local_begin = rank_cursors[expert * rank_stride + current_rank];
+    const int local_end = rank_cursors[expert * rank_stride + current_rank + 1];
+    int total = 0;
+    if (!strict_rank_tile && isolate_local_owner && local_end > local_begin)
+    {
+        for (int piece = 0; piece < 3; ++piece)
+        {
+            const int piece_begin = piece == 0 ? local_begin : piece == 1 ? 0 : local_end;
+            const int piece_end = piece == 0 ? local_end : piece == 1 ? local_begin : expert_rows;
+            if (piece_end > piece_begin)
+                total += (piece_end - piece_begin + block_m - 1) / block_m;
+        }
+        return total;
+    }
+    if (!strict_rank_tile)
+    {
+        for (int rel_start = 0; rel_start < expert_rows; rel_start += block_m)
+        {
+            const int remaining = expert_rows - rel_start;
+            const int rows = remaining < block_m ? remaining : block_m;
+            const int tile_end = rel_start + rows;
+            const int tile_rank_start = find_rank_segment_in_expert(
+                rank_cursors, expert, world_size, rel_start);
+            const int tile_rank_end = find_rank_segment_in_expert(
+                rank_cursors, expert, world_size, tile_end - 1);
+            const bool split_tile =
+                split_local_rank && tile_rank_start <= current_rank &&
+                current_rank <= tile_rank_end &&
+                tile_rank_start != tile_rank_end;
+            if (split_tile)
+            {
+                int cursor = rel_start;
+                while (cursor < tile_end)
+                {
+                    const int owner_rank = find_rank_segment_in_expert(
+                        rank_cursors, expert, world_size, cursor);
+                    const int rank_end_offset =
+                        rank_cursors[expert * rank_stride + owner_rank + 1];
+                    const int segment_end =
+                        rank_end_offset > cursor && rank_end_offset < tile_end
+                            ? rank_end_offset
+                            : tile_end;
+                    ++total;
+                    cursor = segment_end;
+                }
+            }
+            else
+            {
+                ++total;
+            }
+        }
+        return total;
+    }
+    for (int owner_rank = 0; owner_rank < MAX_LOCAL_WORLD_SIZE; ++owner_rank)
+    {
+        if (owner_rank >= world_size) break;
+        const int rank_rows = rank_cursors[expert * rank_stride + owner_rank + 1] -
+                              rank_cursors[expert * rank_stride + owner_rank];
+        if (rank_rows > 0)
+            total += (rank_rows + block_m - 1) / block_m;
+    }
+    return total;
+}
+
+__device__ inline int emit_expert_tiles_live(
     const int *rank_cursors,
     const int *global_expert_offsets,
     int *rank_tile_info,
@@ -784,8 +906,8 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
     int *tile_starts,
     int *tile_rank_starts,
     int *tile_rank_ends,
-    int *ntiles,
-    int num_experts,
+    int expert,
+    int tile,
     int world_size,
     int current_rank,
     bool strict_rank_tile,
@@ -794,14 +916,8 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
     bool stage_signal_layout,
     int block_m)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0)
-    {
-        return;
-    }
-    int tile = 0;
     const int rank_stride = world_size + 1;
-    for (int expert = 0; expert < num_experts; ++expert)
-    {
+
         int stage_counts[MAX_LOCAL_WORLD_SIZE];
         int stage_offsets[MAX_LOCAL_WORLD_SIZE];
         for (int stage = 0; stage < MAX_LOCAL_WORLD_SIZE; ++stage)
@@ -847,7 +963,7 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
                     ++tile;
                 }
             }
-            continue;
+            return tile;
         }
 
         if (!strict_rank_tile)
@@ -987,7 +1103,7 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
                 }
             }
             tile = stage_running;
-            continue;
+            return tile;
         }
 
         for (int owner_rank = 0; owner_rank < MAX_LOCAL_WORLD_SIZE; ++owner_rank)
@@ -1003,7 +1119,7 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
             const int rank_rows = rank_end - rank_start;
             if (rank_rows <= 0)
             {
-                continue;
+                return tile;
             }
             const int stage = stage_signal_layout
                 ? owner_rank
@@ -1032,7 +1148,7 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
             const int rank_rows = rank_end - rank_start;
             if (rank_rows <= 0)
             {
-                continue;
+                return tile;
             }
             const int stage = stage_signal_layout
                 ? owner_rank
@@ -1060,6 +1176,74 @@ __global__ void build_expert_rank_tile_descriptors_kernel(
             }
         }
         tile = stage_running;
+    return tile;
+}
+
+__global__ void build_expert_rank_tile_descriptors_kernel(
+    const int *rank_cursors,
+    const int *global_expert_offsets,
+    int *rank_tile_info,
+    int *tile_experts,
+    int *tile_starts,
+    int *tile_rank_starts,
+    int *tile_rank_ends,
+    int *ntiles,
+    int num_experts,
+    int world_size,
+    int current_rank,
+    bool strict_rank_tile,
+    bool split_local_rank,
+    bool isolate_local_owner,
+    bool stage_signal_layout,
+    int block_m)
+{
+    if (blockIdx.x != 0)
+        return;
+    if (num_experts <= 256 && blockDim.x >= 256)
+    {
+        __shared__ int s_counts[256];
+        __shared__ int s_offsets[256];
+        const int tid = threadIdx.x;
+        if (tid < num_experts)
+        {
+            s_counts[tid] = count_expert_tiles_live(
+                rank_cursors, tid, world_size, current_rank,
+                strict_rank_tile, split_local_rank, isolate_local_owner, block_m);
+        }
+        __syncthreads();
+        if (tid == 0)
+        {
+            int running = 0;
+            for (int e = 0; e < num_experts; ++e)
+            {
+                s_offsets[e] = running;
+                running += s_counts[e];
+            }
+            *ntiles = running;
+        }
+        __syncthreads();
+        if (tid < num_experts)
+        {
+            emit_expert_tiles_live(
+                rank_cursors, global_expert_offsets, rank_tile_info,
+                tile_experts, tile_starts, tile_rank_starts, tile_rank_ends,
+                tid, s_offsets[tid], world_size, current_rank,
+                strict_rank_tile, split_local_rank, isolate_local_owner,
+                stage_signal_layout, block_m);
+        }
+        return;
+    }
+    if (threadIdx.x != 0)
+        return;
+    int tile = 0;
+    for (int expert = 0; expert < num_experts; ++expert)
+    {
+        tile = emit_expert_tiles_live(
+            rank_cursors, global_expert_offsets, rank_tile_info,
+            tile_experts, tile_starts, tile_rank_starts, tile_rank_ends,
+            expert, tile, world_size, current_rank,
+            strict_rank_tile, split_local_rank, isolate_local_owner,
+            stage_signal_layout, block_m);
     }
     *ntiles = tile;
 }
@@ -4099,7 +4283,7 @@ void ag_group_gemm_prepare_metadata_impl(const void *topk_ids,
 
     hipLaunchKernelGGL(build_expert_rank_offsets_kernel,
                        dim3(1),
-                       dim3(1),
+                       dim3(256),
                        0,
                        stream,
                        expert_rank_counts,
@@ -4309,7 +4493,7 @@ void ag_group_gemm_prepare_metadata_impl(const void *topk_ids,
 
     hipLaunchKernelGGL(build_expert_rank_tile_descriptors_kernel,
                        dim3(1),
-                       dim3(1),
+                       dim3(256),
                        0,
                        stream,
                        rank_cursors,
