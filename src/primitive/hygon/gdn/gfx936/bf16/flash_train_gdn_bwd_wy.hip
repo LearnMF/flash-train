@@ -118,7 +118,7 @@ __global__ void __launch_bounds__(256)
     __shared__ __align__(16) float sGc[64];
     __shared__ __align__(16) float sBeta[64];
     __shared__ __align__(16) float sBE[64];
-    __shared__ __align__(16) float sBEK[64];
+    __shared__ __align__(16) float sEKr[64];
     __shared__ __align__(16) float sKr[64];
     __shared__ float sCol[256];
     __shared__ float sDg[64];
@@ -163,101 +163,140 @@ __global__ void __launch_bounds__(256)
         }
     };
 
-    // ---- prologue loads: A, per-token scalars, first slice ----
+    // ---- prologue loads: A, wave-split per-token scalars, first slice ----
     uint4 aq[2];
 #pragma unroll
     for (int c = 0; c < 2; ++c) aq[c] = *reinterpret_cast<const uint4*>(dga_b(AB, offHV64_b + static_cast<uint32_t>(c * 64)));
     Sl cur, nxt;
     load_slice(0, cur);
-    float plane = 0.0f;
-    if (tid < 64) {
-        const size_t tt = tokbase + tid;
-        const float gcv = ggc[tt * HV + hv];
-        const float bv  = gbeta_bf16 ? bf2f(gbeta_bf16[tt * HV + hv]) : gbeta[tt * HV + hv];
-        const float krv = gk_rstd ? gk_rstd[tt * H + hk] : 1.0f;
-        const float be  = bv * exp2f(gcv);
-        sGc[tid]   = gcv;
-        sBeta[tid] = bv;
-        sKr[tid]   = krv;
-        sBE[tid]   = be;
-        sBEK[tid]  = be * krv;
+    const size_t tt_l = tokbase + lane;
+    float sc_val = 0.0f;
+    if (wave == 0) {
+        sc_val = ggc[tt_l * HV + hv];
+    } else if (wave == 1) {
+        sc_val = gbeta_bf16 ? bf2f(gbeta_bf16[tt_l * HV + hv]) : gbeta[tt_l * HV + hv];
+    } else if (wave == 2) {
+        sc_val = gk_rstd ? gk_rstd[tt_l * H + hk] : 1.0f;
+    } else {
         if (nplanes == 1)
-            plane = gplanes[tt * HV + hv];
+            sc_val = gplanes[tt_l * HV + hv];
         else
-            for (int p = 0; p < nplanes; ++p) plane += gplanes[static_cast<size_t>(p) * B * S * HV + tt * HV + hv];
+            for (int p = 0; p < nplanes; ++p) sc_val += gplanes[static_cast<size_t>(p) * B * S * HV + tt_l * HV + hv];
     }
 #pragma unroll
     for (int c = 0; c < 2; ++c) put_T(sR1, 8 * (hq + 4 * c), r, aq[c]);
     put_A_perm(sAp, r, hq, aq);
-    if (tid < 64) sDg[tid] = plane;
-    lds_barrier();  // sR1 (A^T), sAp (A_perm), and scalars ready; cur slice loads still overlap!
+    if (wave == 0) sGc[lane] = sc_val;
+    else if (wave == 1) sBeta[lane] = sc_val;
+    else if (wave == 2) sKr[lane] = sc_val;
+    else sDg[lane] = sc_val;
+    lds_barrier();  // sR1 (A^T), sAp (A_perm), and raw scalars ready; cur slice loads still overlap!
 
     v4s afr[4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) afr[ks] = *reinterpret_cast<const v4s*>(sR1 + r * ST + 16 * ks + 4 * hq);
+    if (wave == 0) {
+        const float e2 = exp2f(sGc[lane]);
+        sBE[lane]      = sBeta[lane] * e2;
+        sEKr[lane]     = e2 * sKr[lane];
+    }
     const float betar = sBeta[r];
-    const float bbe   = sBE[r];
     const float krr   = sKr[r];
-    lds_barrier();  // sR1 done with A^T -> free for slice loop; cur slice loads still overlap!
+    lds_barrier();  // sR1 done with A^T -> free for slice loop; sBE/sEKr ready; cur slice loads still overlap!
+    const float bbe   = sBE[r];
 
-    v4f dAk[4], dAv[4], Gm[4];
+    v4f dA[4], Gm[4];  // merged dAk + dAv into one dA[4] (-16 VGPRs -> headroom for ping-pong LDS prefetch!)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        dAk[i] = v4f{0, 0, 0, 0};
-        dAv[i] = v4f{0, 0, 0, 0};
-        Gm[i]  = v4f{0, 0, 0, 0};
+        dA[i] = v4f{0, 0, 0, 0};
+        Gm[i] = v4f{0, 0, 0, 0};
     }
     float dkacc[NKS][2][8];  // dk(dqkwg) is added later; this holds beta e Dk
     uint4 kreg[NKS][2];      // raw k, kept for the dk chain product
+    uint4 dki[NKS][2];       // dk(dqkwg) rows: issued on last slice while s=NS-1 runs!
     float sK = 0.0f, sV = 0.0f;
 
 #pragma unroll
     for (int s = 0; s < NS; ++s) {
+        // Issue next slice loads (or dki on last slice) BEFORE put8/put_T stalls on cur!
+        if (s + 1 < NS) {
+            load_slice(s + 1, nxt);
+        } else {
+#pragma unroll
+            for (int ks_i = 0; ks_i < NKS; ++ks_i)
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+                    dki[ks_i][m] =
+                        *reinterpret_cast<const uint4*>(dga_b(dkB, offHVK_b + static_cast<uint32_t>(ks_i * 128 + m * 64)));
+        }
         // stage the current slice
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             put8(sR1 + r * ST + 8 * (hq + 4 * c), cur.a[c]);
             put_T(sR2, 8 * (hq + 4 * c), r, cur.b[c]);
         }
-        if (s + 1 < NS) load_slice(s + 1, nxt);
-        lds_barrier();  // overlap load_slice(s+1, nxt) with slice s mmacs (no vmcnt(0)!)
-        // dA += (dw|dv2) (k|v)^T, Gram += k k^T (batch-4 LDS preload to pipeline ds_read_b64 with mmac!)
+        lds_barrier();  // overlap nxt/dki global loads with slice s mmacs (no vmcnt(0)!)
+        // dA += (dw|dv2) (k|v)^T, Gram += k k^T (cross-iteration ping-pong ds_read_b64 prefetch!)
         const v4s af0 = frag(cur.a[0], 0), af1 = frag(cur.a[0], 1), af2 = frag(cur.a[1], 0), af3 = frag(cur.a[1], 1);
         const v4s bf0 = frag(cur.b[0], 0), bf1 = frag(cur.b[0], 1), bf2 = frag(cur.b[1], 0), bf3 = frag(cur.b[1], 1);
+        auto ld_r1 = [&](int it, v4s out[4]) {
+            const uint16_t* rp = sR1 + (16 * it + lo) * ST + 8 * hq;
+            out[0] = *reinterpret_cast<const v4s*>(rp);
+            out[1] = *reinterpret_cast<const v4s*>(rp + 4);
+            out[2] = *reinterpret_cast<const v4s*>(rp + 32);
+            out[3] = *reinterpret_cast<const v4s*>(rp + 36);
+        };
+        v4s r1_cur[4], r1_nxt[4];
+        ld_r1(0, r1_cur);
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
-            const uint16_t* rp = sR1 + (16 * it + lo) * ST + 8 * hq;
-            const v4s b0       = *reinterpret_cast<const v4s*>(rp);
-            const v4s b1       = *reinterpret_cast<const v4s*>(rp + 4);
-            const v4s b2       = *reinterpret_cast<const v4s*>(rp + 32);
-            const v4s b3       = *reinterpret_cast<const v4s*>(rp + 36);
+            if (it + 1 < 4) ld_r1(it + 1, r1_nxt);
             if (s < NKS) {
-                dAk[it] = mma(bf0, b0, dAk[it]);
-                Gm[it]  = mma(af0, b0, Gm[it]);
-                dAk[it] = mma(bf1, b1, dAk[it]);
-                Gm[it]  = mma(af1, b1, Gm[it]);
-                dAk[it] = mma(bf2, b2, dAk[it]);
-                Gm[it]  = mma(af2, b2, Gm[it]);
-                dAk[it] = mma(bf3, b3, dAk[it]);
-                Gm[it]  = mma(af3, b3, Gm[it]);
+                dA[it] = mma(bf0, r1_cur[0], dA[it]);
+                Gm[it] = mma(af0, r1_cur[0], Gm[it]);
+                dA[it] = mma(bf1, r1_cur[1], dA[it]);
+                Gm[it] = mma(af1, r1_cur[1], Gm[it]);
+                dA[it] = mma(bf2, r1_cur[2], dA[it]);
+                Gm[it] = mma(af2, r1_cur[2], Gm[it]);
+                dA[it] = mma(bf3, r1_cur[3], dA[it]);
+                Gm[it] = mma(af3, r1_cur[3], Gm[it]);
             } else {
-                dAv[it] = mma(bf0, b0, dAv[it]);
-                dAv[it] = mma(bf1, b1, dAv[it]);
-                dAv[it] = mma(bf2, b2, dAv[it]);
-                dAv[it] = mma(bf3, b3, dAv[it]);
+                dA[it] = mma(bf0, r1_cur[0], dA[it]);
+                dA[it] = mma(bf1, r1_cur[1], dA[it]);
+                dA[it] = mma(bf2, r1_cur[2], dA[it]);
+                dA[it] = mma(bf3, r1_cur[3], dA[it]);
+            }
+            if (it + 1 < 4) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) r1_cur[i] = r1_nxt[i];
             }
         }
-        // D = A^T (dw|dv2) slice, batch-4 preload of bq[0..3] before MMACs!
+        // After final K slice, scale dA by exp2(gc_j)*kr_j so V slices accumulate straight into dA!
+        if (s == NKS - 1) {
+#pragma unroll
+            for (int it = 0; it < 4; ++it)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) dA[it][e] *= sEKr[16 * it + hq + 4 * e];
+        }
+        // D = A^T (dw|dv2) slice, cross-iteration ping-pong ds_read_b64 prefetch!
         v4f D[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) D[q] = v4f{0, 0, 0, 0};
+        auto ld_r2 = [&](int ks, v4s out[4]) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) out[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+        };
+        v4s b_cur[4], b_nxt[4];
+        ld_r2(0, b_cur);
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            v4s bq[4];
+            if (ks + 1 < 4) ld_r2(ks + 1, b_nxt);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) bq[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+            for (int q = 0; q < 4; ++q) D[q] = mma(afr[ks], b_cur[q], D[q]);
+            if (ks + 1 < 4) {
 #pragma unroll
-            for (int q = 0; q < 4; ++q) D[q] = mma(afr[ks], bq[q], D[q]);
+                for (int q = 0; q < 4; ++q) b_cur[q] = b_nxt[q];
+            }
         }
         if (s < NKS) {
 #pragma unroll
@@ -297,15 +336,8 @@ __global__ void __launch_bounds__(256)
     }
     sK = rsum4(sK) * krr;
     sV = rsum4(sV);
-    // dk(dqkwg) rows: issue now, used after the chain
-    uint4 dki[NKS][2];
-#pragma unroll
-    for (int s = 0; s < NKS; ++s)
-#pragma unroll
-        for (int m = 0; m < 2; ++m)
-            dki[s][m] = *reinterpret_cast<const uint4*>(dga_b(dkB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64)));
 
-    // ---- X = strict_lower(dA) as bf16, straight from the accumulator layout ----
+    // ---- X = strict_lower(dA * beta) as bf16, straight from merged dA accumulator ----
     // lane (lo, hq), tile it, element e <-> row i = r, column j = 16 it + hq + 4 e.
     v4s Xfr[4];
 #pragma unroll
@@ -314,23 +346,33 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int j     = 16 * it + hq + 4 * e;
-            const float val = dAk[it][e] * sBEK[j] + dAv[it][e] * sBeta[j];
+            const float val = dA[it][e] * sBeta[j];
             x[e]            = (r > j) ? f2bf(val) : 0u;
         }
         Xfr[it] = pk4(pack2(x[0], x[1]), pack2(x[2], x[3]));
     }
-    // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (batch-4 preload before MMACs!).
+    // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (cross-iteration ping-pong prefetch!).
     // Note: sR2 is untouched during Xfr & Y, so last-slice lds_barrier() is deferred until right before sR2 write!
     v4f Y[4];
-#pragma unroll
-    for (int cn = 0; cn < 4; ++cn) {
-        Y[cn]              = v4f{0, 0, 0, 0};
+    auto ld_ap = [&](int cn, v4s out[4]) {
         const uint16_t* ap = sAp + (16 * cn + lo) * ST + 4 * hq;
-        v4s bq[4];
 #pragma unroll
-        for (int it = 0; it < 4; ++it) bq[it] = *reinterpret_cast<const v4s*>(ap + 16 * it);
+        for (int it = 0; it < 4; ++it) out[it] = *reinterpret_cast<const v4s*>(ap + 16 * it);
+    };
+    {
+        v4s y_cur[4], y_nxt[4];
+        ld_ap(0, y_cur);
 #pragma unroll
-        for (int it = 0; it < 4; ++it) Y[cn] = mma(Xfr[it], bq[it], Y[cn]);
+        for (int cn = 0; cn < 4; ++cn) {
+            if (cn + 1 < 4) ld_ap(cn + 1, y_nxt);
+            Y[cn] = v4f{0, 0, 0, 0};
+#pragma unroll
+            for (int it = 0; it < 4; ++it) Y[cn] = mma(Xfr[it], y_cur[it], Y[cn]);
+            if (cn + 1 < 4) {
+#pragma unroll
+                for (int it = 0; it < 4; ++it) y_cur[it] = y_nxt[it];
+            }
+        }
     }
     lds_barrier();  // all waves finished last-slice sR2 reads before writing Y^T -> sR2; dki loads keep overlapping!
 #pragma unroll
@@ -338,17 +380,27 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int e = 0; e < 4; ++e) sR2[(16 * cn + hq + 4 * e) * ST + r] = static_cast<uint16_t>(f2bf(Y[cn][e]));
     lds_barrier();  // dki loads keep overlapping!
-    // Z = A^T Y (batch-4 preload!)
+    // Z = A^T Y (cross-iteration ping-pong prefetch!)
     v4f Z[4];
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        Z[it]              = v4f{0, 0, 0, 0};
+    auto ld_z = [&](int it, v4s out[4]) {
         const uint16_t* zp = sR2 + (16 * it + lo) * ST + 4 * hq;
-        v4s bq[4];
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) bq[ks] = *reinterpret_cast<const v4s*>(zp + 16 * ks);
+        for (int ks = 0; ks < 4; ++ks) out[ks] = *reinterpret_cast<const v4s*>(zp + 16 * ks);
+    };
+    {
+        v4s z_cur[4], z_nxt[4];
+        ld_z(0, z_cur);
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) Z[it] = mma(afr[ks], bq[ks], Z[it]);
+        for (int it = 0; it < 4; ++it) {
+            if (it + 1 < 4) ld_z(it + 1, z_nxt);
+            Z[it] = v4f{0, 0, 0, 0};
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) Z[it] = mma(afr[ks], z_cur[ks], Z[it]);
+            if (it + 1 < 4) {
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) z_cur[ks] = z_nxt[ks];
+            }
+        }
     }
     // dA' = -Z 2^(gc_i - gc_j), strict lower, bf16
     const float gcr = sGc[r];
@@ -412,13 +464,21 @@ __global__ void __launch_bounds__(256)
         v4f ch[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) ch[q] = v4f{0, 0, 0, 0};
+        auto ld_ch = [&](int ks, v4s out[4]) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) out[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+        };
+        v4s c_cur[4], c_nxt[4];
+        ld_ch(0, c_cur);
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            v4s bq[4];
+            if (ks + 1 < 4) ld_ch(ks + 1, c_nxt);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) bq[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+            for (int q = 0; q < 4; ++q) ch[q] = mma(Mfr[ks], c_cur[q], ch[q]);
+            if (ks + 1 < 4) {
 #pragma unroll
-            for (int q = 0; q < 4; ++q) ch[q] = mma(Mfr[ks], bq[q], ch[q]);
+                for (int q = 0; q < 4; ++q) c_cur[q] = c_nxt[q];
+            }
         }
         if (fuse_k_l2norm_bwd) {
 #pragma unroll
