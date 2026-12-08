@@ -4028,7 +4028,6 @@ s_mul_i32 s56, 0x100, s[sgprWorkGroup1]
 _v_add_co_u32 v129, vcc, s56, v129
 
 GW_B0_DIRECT_101:
-
 v_mov_b32 v206, 0x7fff0000
 v_mov_b32 v207, 0x7fff
 
@@ -4036,200 +4035,179 @@ s_load_dwordx2 s[sgprSrdC:sgprSrdC+1], s[sgprKernArgAddress:sgprKernArgAddress+1
 s_mov_b32 s[sgprSrdC+2], 0xfffffffe
 s_mov_b32 s[sgprSrdC+3], Srd127_96
 v_readfirstlane_b32 s7, v202
-s_mov_b32 s66, 80
-s_mov_b32 s67, 128
-s_mov_b32 s68, 144
-s_mov_b32 s69, 192
-s_mov_b32 s70, 208
-s_waitcnt vmcnt(0) lgkmcnt(0)
 
-PREFETCH_ROWMAP_D 180, 0
-PREFETCH_ROWMAP_D 181, 4
-PREFETCH_ROWMAP_D 182, 8
-PREFETCH_ROWMAP_D 183, 12
-PREFETCH_ROWMAP_D 184, 16
-PREFETCH_ROWMAP_D 185, 20
-PREFETCH_ROWMAP_D 186, 24
-PREFETCH_ROWMAP_D 187, 28
-PREFETCH_ROWMAP_D 188, 128
-PREFETCH_ROWMAP_D 189, 132
-PREFETCH_ROWMAP_D 190, 136
-PREFETCH_ROWMAP_D 191, 140
-PREFETCH_ROWMAP_D 192, 144
-PREFETCH_ROWMAP_D 193, 148
-PREFETCH_ROWMAP_D 194, 152
-PREFETCH_ROWMAP_D 195, 156
-s_waitcnt vmcnt(0)
+// wave = vgprSerial >> 6 (0..7), lane = vgprSerial & 63
+// wave_x = wave & 1, wave_y = wave >> 1, lane_x = lane & 15, lane_y = lane >> 4
+v_lshrrev_b32 v175, 6, v[vgprSerial]  // wave
+v_and_b32 v176, 63, v[vgprSerial]     // lane
+v_and_b32 v177, 15, v176              // lane_x (0..15)
+v_lshrrev_b32 v178, 4, v176           // lane_y (0..3)
+v_lshlrev_b32 v179, 13, v175          // wave * 8192
+
+// LDS write offset v170 = wave*8192 + lane_y*288 + lane_x*2
+v_mul_u32_u24 v170, 288, v178
+v_lshl_add_u32 v170, v177, 1, v170
+v_add_u32 v170, v170, v179
+
+// LDS read offset v171 = wave*8192 + lane_y*288 + lane_x*16
+v_mul_u32_u24 v171, 288, v178
+v_lshl_add_u32 v171, v177, 4, v171
+v_add_u32 v171, v171, v179
+
+// Global col_byte v173 = wave_x*64 + (lane_x >> 2)*128 + (lane_x & 3)*16
+v_and_b32 v174, 1, v175               // wave_x
+v_lshrrev_b32 v172, 2, v177           // blk = lane_x >> 2 (0..3)
+v_and_b32 v173, 3, v177               // sub = lane_x & 3 (0..3)
+v_lshlrev_b32 v173, 4, v173           // sub * 16
+v_lshl_add_u32 v173, v172, 7, v173    // + blk * 128
+v_lshl_add_u32 v173, v174, 6, v173    // + wave_x * 64
+
+// Base tile row v172 = wave_y*32 + lane_y (same as v129!)
+v_lshrrev_b32 v174, 1, v175           // wave_y (0..3)
+v_lshl_add_u32 v172, v174, 5, v178    // v172 = wave_y*32 + lane_y
+
+s_waitcnt lgkmcnt(0)
+
+// Prefetch 16 row tokens into v180..v195 (EXACT same 16 rows as nn_base!)
+.macro WL_PREFETCH_TOK dstReg:req, rowOff:req
+    v_add_u32 v174, \rowOff, v172
+    v_cmp_lt_u32 s[60:61], v174, s[sgprSizeJ]
+    v_cndmask_b32 v175, 0, v174, s[60:61]
+    v_add_u32 v175, s7, v175
+    v_lshlrev_b32 v175, 2, v175
+    buffer_load_dword v[\dstReg], v175, s[sgprSrdC:sgprSrdC+3], 0, offen, offset:0 glc
+.endm
+
+WL_PREFETCH_TOK 180, 0
+WL_PREFETCH_TOK 181, 4
+WL_PREFETCH_TOK 182, 8
+WL_PREFETCH_TOK 183, 12
+WL_PREFETCH_TOK 184, 16
+WL_PREFETCH_TOK 185, 20
+WL_PREFETCH_TOK 186, 24
+WL_PREFETCH_TOK 187, 28
+WL_PREFETCH_TOK 188, 128
+WL_PREFETCH_TOK 189, 132
+WL_PREFETCH_TOK 190, 136
+WL_PREFETCH_TOK 191, 140
+WL_PREFETCH_TOK 192, 144
+WL_PREFETCH_TOK 193, 148
+WL_PREFETCH_TOK 194, 152
+WL_PREFETCH_TOK 195, 156
+
+.macro WL_LDS_WRITE_ROW base:req, rowOffBytes:req
+    FP32_TO_BF16 \base+0
+    ds_write_b16 v170, v[\base+0]  offset:(\rowOffBytes + 0)
+    FP32_TO_BF16 \base+4
+    ds_write_b16 v170, v[\base+4]  offset:(\rowOffBytes + 32)
+    FP32_TO_BF16 \base+8
+    ds_write_b16 v170, v[\base+8]  offset:(\rowOffBytes + 64)
+    FP32_TO_BF16 \base+12
+    ds_write_b16 v170, v[\base+12] offset:(\rowOffBytes + 96)
+    FP32_TO_BF16 \base+16
+    ds_write_b16 v170, v[\base+16] offset:(\rowOffBytes + 128)
+    FP32_TO_BF16 \base+20
+    ds_write_b16 v170, v[\base+20] offset:(\rowOffBytes + 160)
+    FP32_TO_BF16 \base+24
+    ds_write_b16 v170, v[\base+24] offset:(\rowOffBytes + 192)
+    FP32_TO_BF16 \base+28
+    ds_write_b16 v170, v[\base+28] offset:(\rowOffBytes + 224)
+.endm
+
+.macro WL_GLOBAL_STORE_ROW valReg:req, tokReg:req, rOff:req
+    v_add_u32 v174, \rOff, v172
+    v_cmp_lt_u32 s[60:61], v174, s[sgprSizeJ]
+    v_cmp_gt_i32 vcc, v[\tokReg], -1
+    s_and_b64 s[60:61], s[60:61], vcc
+    v_mul_lo_u32 v175, s[sgprStrideD1J], v[\tokReg]
+    v_mul_hi_u32 v176, s[sgprStrideD1J], v[\tokReg]
+    v_lshrrev_b32 v177, 31, v175
+    v_lshlrev_b32 v175, 1, v175
+    v_lshlrev_b32 v176, 1, v176
+    v_or_b32 v176, v176, v177
+    _v_add_co_u32 v175, vcc, v175, v173
+    _v_addc_co_u32 v176, vcc, v176, 0, vcc
+    v_mov_b32 v177, s[sgprSrdD+0]
+    v_mov_b32 v178, s[sgprSrdD+1]
+    _v_add_co_u32 v175, vcc, v175, v177
+    _v_addc_co_u32 v176, vcc, v176, v178, vcc
+    s_and_saveexec_b64 s[54:55], s[60:61]
+    global_store_dwordx4 v[175:176], v[\valReg:\valReg+3], off
+    s_or_b64 exec, exec, s[54:55]
+.endm
+
+.macro WL_BUFFER_STORE_ROW valReg:req, tokReg:req, rOff:req
+    v_add_u32 v174, \rOff, v172
+    v_cmp_lt_u32 s[60:61], v174, s[sgprSizeJ]
+    v_cmp_gt_i32 vcc, v[\tokReg], -1
+    s_and_b64 s[60:61], s[60:61], vcc
+    v_mul_lo_u32 v175, s[sgprStrideD1J], v[\tokReg]
+    v_lshl_add_u32 v175, v175, 1, v173
+    s_and_saveexec_b64 s[54:55], s[60:61]
+    buffer_store_dwordx4 v[\valReg:\valReg+3], v175, s[sgprSrdD:sgprSrdD+3], 0, offen, offset:0 slc
+    s_or_b64 exec, exec, s[54:55]
+.endm
+
+// Need ONE s_barrier after K-loop so all waves finished reading K-loop LDS before overwriting!
+// After that: ZERO s_barrier across all 4 passes (wave-local 8KB LDS)!
+s_waitcnt vmcnt(0) lgkmcnt(0)
+s_barrier
+
 s_and_b32 s56, s77, 2
 s_cmp_eq_u32 s56, 2
-s_cbranch_scc1 GW_B0_DIRECT_FAST_BUFFER_102
+s_cbranch_scc1 .L_wl_buffer_path
 
-GLOBAL_ROWMAP_D_ROW_BASE 180, 0
-DIRECT_ROWMAP_D_STORE 0, 0
-DIRECT_ROWMAP_D_STORE 4, 16
-DIRECT_ROWMAP_D_STORE 8, 64
-DIRECT_ROWMAP_D_STORE 12, 80
-DIRECT_ROWMAP_D_STORE 16, 128
-DIRECT_ROWMAP_D_STORE 20, 144
-DIRECT_ROWMAP_D_STORE 24, 192
-DIRECT_ROWMAP_D_STORE 28, 208
-GLOBAL_ROWMAP_D_ROW_BASE 181, 4
-DIRECT_ROWMAP_D_STORE 1, 0
-DIRECT_ROWMAP_D_STORE 5, 16
-DIRECT_ROWMAP_D_STORE 9, 64
-DIRECT_ROWMAP_D_STORE 13, 80
-DIRECT_ROWMAP_D_STORE 17, 128
-DIRECT_ROWMAP_D_STORE 21, 144
-DIRECT_ROWMAP_D_STORE 25, 192
-DIRECT_ROWMAP_D_STORE 29, 208
-GLOBAL_ROWMAP_D_ROW_BASE 182, 8
-DIRECT_ROWMAP_D_STORE 2, 0
-DIRECT_ROWMAP_D_STORE 6, 16
-DIRECT_ROWMAP_D_STORE 10, 64
-DIRECT_ROWMAP_D_STORE 14, 80
-DIRECT_ROWMAP_D_STORE 18, 128
-DIRECT_ROWMAP_D_STORE 22, 144
-DIRECT_ROWMAP_D_STORE 26, 192
-DIRECT_ROWMAP_D_STORE 30, 208
-GLOBAL_ROWMAP_D_ROW_BASE 183, 12
-DIRECT_ROWMAP_D_STORE 3, 0
-DIRECT_ROWMAP_D_STORE 7, 16
-DIRECT_ROWMAP_D_STORE 11, 64
-DIRECT_ROWMAP_D_STORE 15, 80
-DIRECT_ROWMAP_D_STORE 19, 128
-DIRECT_ROWMAP_D_STORE 23, 144
-DIRECT_ROWMAP_D_STORE 27, 192
-DIRECT_ROWMAP_D_STORE 31, 208
+.macro WL_PASS_GLOBAL grpBase:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
+    WL_LDS_WRITE_ROW (\grpBase + 0), 0
+    WL_LDS_WRITE_ROW (\grpBase + 1), 1152
+    WL_LDS_WRITE_ROW (\grpBase + 2), 2304
+    WL_LDS_WRITE_ROW (\grpBase + 3), 3456
+    s_waitcnt lgkmcnt(0)
+    ds_read_b128 v[140:143], v171 offset:0
+    ds_read_b128 v[144:147], v171 offset:1152
+    ds_read_b128 v[148:151], v171 offset:2304
+    ds_read_b128 v[152:155], v171 offset:3456
+    s_waitcnt lgkmcnt(3)
+    WL_GLOBAL_STORE_ROW 140, \t0, \r0
+    s_waitcnt lgkmcnt(2)
+    WL_GLOBAL_STORE_ROW 144, \t1, \r1
+    s_waitcnt lgkmcnt(1)
+    WL_GLOBAL_STORE_ROW 148, \t2, \r2
+    s_waitcnt lgkmcnt(0)
+    WL_GLOBAL_STORE_ROW 152, \t3, \r3
+.endm
 
-GLOBAL_ROWMAP_D_ROW_BASE 184, 16
-DIRECT_ROWMAP_D_STORE 32, 0
-DIRECT_ROWMAP_D_STORE 36, 16
-DIRECT_ROWMAP_D_STORE 40, 64
-DIRECT_ROWMAP_D_STORE 44, 80
-DIRECT_ROWMAP_D_STORE 48, 128
-DIRECT_ROWMAP_D_STORE 52, 144
-DIRECT_ROWMAP_D_STORE 56, 192
-DIRECT_ROWMAP_D_STORE 60, 208
-GLOBAL_ROWMAP_D_ROW_BASE 185, 20
-DIRECT_ROWMAP_D_STORE 33, 0
-DIRECT_ROWMAP_D_STORE 37, 16
-DIRECT_ROWMAP_D_STORE 41, 64
-DIRECT_ROWMAP_D_STORE 45, 80
-DIRECT_ROWMAP_D_STORE 49, 128
-DIRECT_ROWMAP_D_STORE 53, 144
-DIRECT_ROWMAP_D_STORE 57, 192
-DIRECT_ROWMAP_D_STORE 61, 208
-GLOBAL_ROWMAP_D_ROW_BASE 186, 24
-DIRECT_ROWMAP_D_STORE 34, 0
-DIRECT_ROWMAP_D_STORE 38, 16
-DIRECT_ROWMAP_D_STORE 42, 64
-DIRECT_ROWMAP_D_STORE 46, 80
-DIRECT_ROWMAP_D_STORE 50, 128
-DIRECT_ROWMAP_D_STORE 54, 144
-DIRECT_ROWMAP_D_STORE 58, 192
-DIRECT_ROWMAP_D_STORE 62, 208
-GLOBAL_ROWMAP_D_ROW_BASE 187, 28
-DIRECT_ROWMAP_D_STORE 35, 0
-DIRECT_ROWMAP_D_STORE 39, 16
-DIRECT_ROWMAP_D_STORE 43, 64
-DIRECT_ROWMAP_D_STORE 47, 80
-DIRECT_ROWMAP_D_STORE 51, 128
-DIRECT_ROWMAP_D_STORE 55, 144
-DIRECT_ROWMAP_D_STORE 59, 192
-DIRECT_ROWMAP_D_STORE 63, 208
-
-GLOBAL_ROWMAP_D_ROW_BASE 188, 128
-DIRECT_ROWMAP_D_STORE 64, 0
-DIRECT_ROWMAP_D_STORE 68, 16
-DIRECT_ROWMAP_D_STORE 72, 64
-DIRECT_ROWMAP_D_STORE 76, 80
-DIRECT_ROWMAP_D_STORE 80, 128
-DIRECT_ROWMAP_D_STORE 84, 144
-DIRECT_ROWMAP_D_STORE 88, 192
-DIRECT_ROWMAP_D_STORE 92, 208
-GLOBAL_ROWMAP_D_ROW_BASE 189, 132
-DIRECT_ROWMAP_D_STORE 65, 0
-DIRECT_ROWMAP_D_STORE 69, 16
-DIRECT_ROWMAP_D_STORE 73, 64
-DIRECT_ROWMAP_D_STORE 77, 80
-DIRECT_ROWMAP_D_STORE 81, 128
-DIRECT_ROWMAP_D_STORE 85, 144
-DIRECT_ROWMAP_D_STORE 89, 192
-DIRECT_ROWMAP_D_STORE 93, 208
-GLOBAL_ROWMAP_D_ROW_BASE 190, 136
-DIRECT_ROWMAP_D_STORE 66, 0
-DIRECT_ROWMAP_D_STORE 70, 16
-DIRECT_ROWMAP_D_STORE 74, 64
-DIRECT_ROWMAP_D_STORE 78, 80
-DIRECT_ROWMAP_D_STORE 82, 128
-DIRECT_ROWMAP_D_STORE 86, 144
-DIRECT_ROWMAP_D_STORE 90, 192
-DIRECT_ROWMAP_D_STORE 94, 208
-GLOBAL_ROWMAP_D_ROW_BASE 191, 140
-DIRECT_ROWMAP_D_STORE 67, 0
-DIRECT_ROWMAP_D_STORE 71, 16
-DIRECT_ROWMAP_D_STORE 75, 64
-DIRECT_ROWMAP_D_STORE 79, 80
-DIRECT_ROWMAP_D_STORE 83, 128
-DIRECT_ROWMAP_D_STORE 87, 144
-DIRECT_ROWMAP_D_STORE 91, 192
-DIRECT_ROWMAP_D_STORE 95, 208
-
-GLOBAL_ROWMAP_D_ROW_BASE 192, 144
-DIRECT_ROWMAP_D_STORE 96, 0
-DIRECT_ROWMAP_D_STORE 100, 16
-DIRECT_ROWMAP_D_STORE 104, 64
-DIRECT_ROWMAP_D_STORE 108, 80
-DIRECT_ROWMAP_D_STORE 112, 128
-DIRECT_ROWMAP_D_STORE 116, 144
-DIRECT_ROWMAP_D_STORE 120, 192
-DIRECT_ROWMAP_D_STORE 124, 208
-GLOBAL_ROWMAP_D_ROW_BASE 193, 148
-DIRECT_ROWMAP_D_STORE 97, 0
-DIRECT_ROWMAP_D_STORE 101, 16
-DIRECT_ROWMAP_D_STORE 105, 64
-DIRECT_ROWMAP_D_STORE 109, 80
-DIRECT_ROWMAP_D_STORE 113, 128
-DIRECT_ROWMAP_D_STORE 117, 144
-DIRECT_ROWMAP_D_STORE 121, 192
-DIRECT_ROWMAP_D_STORE 125, 208
-GLOBAL_ROWMAP_D_ROW_BASE 194, 152
-DIRECT_ROWMAP_D_STORE 98, 0
-DIRECT_ROWMAP_D_STORE 102, 16
-DIRECT_ROWMAP_D_STORE 106, 64
-DIRECT_ROWMAP_D_STORE 110, 80
-DIRECT_ROWMAP_D_STORE 114, 128
-DIRECT_ROWMAP_D_STORE 118, 144
-DIRECT_ROWMAP_D_STORE 122, 192
-DIRECT_ROWMAP_D_STORE 126, 208
-GLOBAL_ROWMAP_D_ROW_BASE 195, 156
-DIRECT_ROWMAP_D_STORE 99, 0
-DIRECT_ROWMAP_D_STORE 103, 16
-DIRECT_ROWMAP_D_STORE 107, 64
-DIRECT_ROWMAP_D_STORE 111, 80
-DIRECT_ROWMAP_D_STORE 115, 128
-DIRECT_ROWMAP_D_STORE 119, 144
-DIRECT_ROWMAP_D_STORE 123, 192
-DIRECT_ROWMAP_D_STORE 127, 208
+WL_PASS_GLOBAL 0,  180, 0,   181, 4,   182, 8,   183, 12
+WL_PASS_GLOBAL 32, 184, 16,  185, 20,  186, 24,  187, 28
+WL_PASS_GLOBAL 64, 188, 128, 189, 132, 190, 136, 191, 140
+WL_PASS_GLOBAL 96, 192, 144, 193, 148, 194, 152, 195, 156
 s_branch label_GW_End_109
 
-GW_B0_DIRECT_FAST_BUFFER_102:
-DIRECT_ROWMAP_D_BUFFER_ROW 180, 0, 0
-DIRECT_ROWMAP_D_BUFFER_ROW 181, 4, 1
-DIRECT_ROWMAP_D_BUFFER_ROW 182, 8, 2
-DIRECT_ROWMAP_D_BUFFER_ROW 183, 12, 3
-DIRECT_ROWMAP_D_BUFFER_ROW 184, 16, 32
-DIRECT_ROWMAP_D_BUFFER_ROW 185, 20, 33
-DIRECT_ROWMAP_D_BUFFER_ROW 186, 24, 34
-DIRECT_ROWMAP_D_BUFFER_ROW 187, 28, 35
-DIRECT_ROWMAP_D_BUFFER_ROW 188, 128, 64
-DIRECT_ROWMAP_D_BUFFER_ROW 189, 132, 65
-DIRECT_ROWMAP_D_BUFFER_ROW 190, 136, 66
-DIRECT_ROWMAP_D_BUFFER_ROW 191, 140, 67
-DIRECT_ROWMAP_D_BUFFER_ROW 192, 144, 96
-DIRECT_ROWMAP_D_BUFFER_ROW 193, 148, 97
-DIRECT_ROWMAP_D_BUFFER_ROW 194, 152, 98
-DIRECT_ROWMAP_D_BUFFER_ROW 195, 156, 99
+.L_wl_buffer_path:
+.macro WL_PASS_BUFFER grpBase:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
+    WL_LDS_WRITE_ROW (\grpBase + 0), 0
+    WL_LDS_WRITE_ROW (\grpBase + 1), 1152
+    WL_LDS_WRITE_ROW (\grpBase + 2), 2304
+    WL_LDS_WRITE_ROW (\grpBase + 3), 3456
+    s_waitcnt lgkmcnt(0)
+    ds_read_b128 v[140:143], v171 offset:0
+    ds_read_b128 v[144:147], v171 offset:1152
+    ds_read_b128 v[148:151], v171 offset:2304
+    ds_read_b128 v[152:155], v171 offset:3456
+    s_waitcnt lgkmcnt(3)
+    WL_BUFFER_STORE_ROW 140, \t0, \r0
+    s_waitcnt lgkmcnt(2)
+    WL_BUFFER_STORE_ROW 144, \t1, \r1
+    s_waitcnt lgkmcnt(1)
+    WL_BUFFER_STORE_ROW 148, \t2, \r2
+    s_waitcnt lgkmcnt(0)
+    WL_BUFFER_STORE_ROW 152, \t3, \r3
+.endm
+
+WL_PASS_BUFFER 0,  180, 0,   181, 4,   182, 8,   183, 12
+WL_PASS_BUFFER 32, 184, 16,  185, 20,  186, 24,  187, 28
+WL_PASS_BUFFER 64, 188, 128, 189, 132, 190, 136, 191, 140
+WL_PASS_BUFFER 96, 192, 144, 193, 148, 194, 152, 195, 156
 s_branch label_GW_End_109
 
 label_GW_End_109:
