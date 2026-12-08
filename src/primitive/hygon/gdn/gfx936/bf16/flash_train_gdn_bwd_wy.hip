@@ -25,6 +25,7 @@
 // A^T lives in LDS for the whole block; A^T's A-fragments live in registers.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "../common/flash_train_gdn_bwd.h"
 #include "../common/gdn_chunk_mmac.h"
@@ -54,6 +55,11 @@ __device__ __forceinline__ unsigned elem(uint4 q, int e) {  // bf16 bits of elem
 __device__ __forceinline__ unsigned pack2(unsigned lo, unsigned hi) { return lo | (hi << 16); }
 __device__ __forceinline__ void lds_barrier() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+template<typename T>
+__device__ __forceinline__ T* dga_b(T* base, uint32_t byte_off) {
+    using C = typename std::conditional<std::is_const<T>::value, const char*, char*>::type;
+    return reinterpret_cast<T*>(reinterpret_cast<C>(base) + byte_off);
 }
 __device__ __forceinline__ v4f mma(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 // 16B -> two 8B LDS stores (row stride 68 is only 8B aligned)
@@ -117,34 +123,42 @@ __global__ void __launch_bounds__(256)
     __shared__ float sCol[256];
     __shared__ float sDg[64];
 
-    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63, lo = lane & 15, hq = lane >> 4;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lo = lane & 15, hq = lane >> 4;
     const int r  = 16 * wave + lo;
     const int NT = S / 64, G = HV / H;
     const int hv = blockIdx.x % HV, cb = blockIdx.x / HV;
     const int n = cb % NT, b = cb / NT, hk = hv / G;
     const size_t tokbase = static_cast<size_t>(b) * S + static_cast<size_t>(n) * 64;
-    const size_t tok     = tokbase + r;
 
-    const uint16_t* kq  = gk + (tok * H + hk) * K;
-    const uint16_t* vq  = gv + (tok * HV + hv) * V;
-    const uint16_t* Aq  = gA + (tok * HV + hv) * 64;
-    const uint16_t* dwq = gdw + (tok * HV + hv) * K;
-    const uint16_t* duq = gdu + (tok * HV + hv) * V;
-    const uint16_t* dkq = gdkin + (tok * HV + hv) * K;
-    uint16_t* dkout     = gdk + (tok * HV + hv) * K;
-    uint16_t* dvout     = gdv + (tok * HV + hv) * V;
+    // CTA-uniform SGPR chunk bases + 32-bit byte offsets (frees ~13 VGPRs & emits saddr global ops)
+    const uint16_t* const kB   = gk + (tokbase * H + hk) * K;
+    const uint16_t* const vB   = gv + (tokbase * HV + hv) * V;
+    const uint16_t* const AB   = gA + (tokbase * HV + hv) * 64;
+    const uint16_t* const dwB  = gdw + (tokbase * HV + hv) * K;
+    const uint16_t* const duB  = gdu + (tokbase * HV + hv) * V;
+    const uint16_t* const dkB  = gdkin + (tokbase * HV + hv) * K;
+    uint16_t* const dkoB       = gdk + (tokbase * HV + hv) * K;
+    uint16_t* const dvoB       = gdv + (tokbase * HV + hv) * V;
+    const uint32_t offHK_b     = static_cast<uint32_t>((r * H * K + 8 * hq) * 2);
+    const uint32_t offHVK_b    = static_cast<uint32_t>((r * HV * K + 8 * hq) * 2);
+    const uint32_t offHVV_b    = static_cast<uint32_t>((r * HV * V + 8 * hq) * 2);
+    const uint32_t offHV64_b   = static_cast<uint32_t>((r * HV * 64 + 8 * hq) * 2);
 
-    auto ld         = [](const uint16_t* p, int col) { return *reinterpret_cast<const uint4*>(p + col); };
     auto load_slice = [&](int s, Sl& x) {
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-            const int col = 8 * (hq + 4 * c);
+            const uint32_t c_off = static_cast<uint32_t>(c * 64);
             if (s < NKS) {
-                x.a[c] = ld(kq, s * 64 + col);
-                x.b[c] = ld(dwq, s * 64 + col);
+                const uint32_t so = static_cast<uint32_t>(s * 128) + c_off;
+                x.a[c]            = *reinterpret_cast<const uint4*>(dga_b(kB, offHK_b + so));
+                x.b[c]            = *reinterpret_cast<const uint4*>(dga_b(dwB, offHVK_b + so));
             } else {
-                x.a[c] = ld(vq, (s - NKS) * 64 + col);
-                x.b[c] = ld(duq, (s - NKS) * 64 + col);
+                const uint32_t so = static_cast<uint32_t>((s - NKS) * 128) + c_off;
+                x.a[c]            = *reinterpret_cast<const uint4*>(dga_b(vB, offHVV_b + so));
+                x.b[c]            = *reinterpret_cast<const uint4*>(dga_b(duB, offHVV_b + so));
             }
         }
     };
@@ -152,7 +166,7 @@ __global__ void __launch_bounds__(256)
     // ---- prologue loads: A, per-token scalars, first slice ----
     uint4 aq[2];
 #pragma unroll
-    for (int c = 0; c < 2; ++c) aq[c] = ld(Aq, 8 * (hq + 4 * c));
+    for (int c = 0; c < 2; ++c) aq[c] = *reinterpret_cast<const uint4*>(dga_b(AB, offHV64_b + static_cast<uint32_t>(c * 64)));
     Sl cur, nxt;
     load_slice(0, cur);
     float plane = 0.0f;
@@ -207,34 +221,43 @@ __global__ void __launch_bounds__(256)
         }
         if (s + 1 < NS) load_slice(s + 1, nxt);
         lds_barrier();  // overlap load_slice(s+1, nxt) with slice s mmacs (no vmcnt(0)!)
-        // dA += (dw|dv2) (k|v)^T, Gram += k k^T
+        // dA += (dw|dv2) (k|v)^T, Gram += k k^T (batch-4 LDS preload to pipeline ds_read_b64 with mmac!)
+        const v4s af0 = frag(cur.a[0], 0), af1 = frag(cur.a[0], 1), af2 = frag(cur.a[1], 0), af3 = frag(cur.a[1], 1);
+        const v4s bf0 = frag(cur.b[0], 0), bf1 = frag(cur.b[0], 1), bf2 = frag(cur.b[1], 0), bf3 = frag(cur.b[1], 1);
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-#pragma unroll
-                for (int h2 = 0; h2 < 2; ++h2) {
-                    const v4s bf = *reinterpret_cast<const v4s*>(sR1 + (16 * it + lo) * ST + 8 * (hq + 4 * c) + 4 * h2);
-                    if (s < NKS) {
-                        dAk[it] = mma(frag(cur.b[c], h2), bf, dAk[it]);
-                        Gm[it]  = mma(frag(cur.a[c], h2), bf, Gm[it]);
-                    } else {
-                        dAv[it] = mma(frag(cur.b[c], h2), bf, dAv[it]);
-                    }
-                }
+            const uint16_t* rp = sR1 + (16 * it + lo) * ST + 8 * hq;
+            const v4s b0       = *reinterpret_cast<const v4s*>(rp);
+            const v4s b1       = *reinterpret_cast<const v4s*>(rp + 4);
+            const v4s b2       = *reinterpret_cast<const v4s*>(rp + 32);
+            const v4s b3       = *reinterpret_cast<const v4s*>(rp + 36);
+            if (s < NKS) {
+                dAk[it] = mma(bf0, b0, dAk[it]);
+                Gm[it]  = mma(af0, b0, Gm[it]);
+                dAk[it] = mma(bf1, b1, dAk[it]);
+                Gm[it]  = mma(af1, b1, Gm[it]);
+                dAk[it] = mma(bf2, b2, dAk[it]);
+                Gm[it]  = mma(af2, b2, Gm[it]);
+                dAk[it] = mma(bf3, b3, dAk[it]);
+                Gm[it]  = mma(af3, b3, Gm[it]);
+            } else {
+                dAv[it] = mma(bf0, b0, dAv[it]);
+                dAv[it] = mma(bf1, b1, dAv[it]);
+                dAv[it] = mma(bf2, b2, dAv[it]);
+                dAv[it] = mma(bf3, b3, dAv[it]);
             }
         }
-        // D = A^T (dw|dv2) slice, eight consecutive columns per lane
+        // D = A^T (dw|dv2) slice, batch-4 preload of bq[0..3] before MMACs!
         v4f D[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) D[q] = v4f{0, 0, 0, 0};
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
+            v4s bq[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const v4s bq = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
-                D[q]         = mma(afr[ks], bq, D[q]);
-            }
+            for (int q = 0; q < 4; ++q) bq[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) D[q] = mma(afr[ks], bq[q], D[q]);
         }
         if (s < NKS) {
 #pragma unroll
@@ -263,12 +286,14 @@ __global__ void __launch_bounds__(256)
                     }
                     o[e2] = pack2(h2v[0], h2v[1]);
                 }
-                *reinterpret_cast<uint4*>(dvout + (s - NKS) * 64 + 8 * (hq + 4 * m)) =
+                *reinterpret_cast<uint4*>(dga_b(dvoB, offHVV_b + static_cast<uint32_t>((s - NKS) * 128 + m * 64))) =
                     make_uint4(o[0], o[1], o[2], o[3]);
             }
         }
-        lds_barrier();
-        if (s + 1 < NS) cur = nxt;
+        if (s + 1 < NS) {
+            lds_barrier();
+            cur = nxt;
+        }
     }
     sK = rsum4(sK) * krr;
     sV = rsum4(sV);
@@ -277,7 +302,8 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int s = 0; s < NKS; ++s)
 #pragma unroll
-        for (int m = 0; m < 2; ++m) dki[s][m] = ld(dkq, s * 64 + 8 * (hq + 4 * m));
+        for (int m = 0; m < 2; ++m)
+            dki[s][m] = *reinterpret_cast<const uint4*>(dga_b(dkB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64)));
 
     // ---- X = strict_lower(dA) as bf16, straight from the accumulator layout ----
     // lane (lo, hq), tile it, element e <-> row i = r, column j = 16 it + hq + 4 e.
@@ -293,33 +319,36 @@ __global__ void __launch_bounds__(256)
         }
         Xfr[it] = pk4(pack2(x[0], x[1]), pack2(x[2], x[3]));
     }
-    // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (replaces 64 scalar ds_read_u16!).
+    // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (batch-4 preload before MMACs!).
+    // Note: sR2 is untouched during Xfr & Y, so last-slice lds_barrier() is deferred until right before sR2 write!
     v4f Y[4];
 #pragma unroll
     for (int cn = 0; cn < 4; ++cn) {
         Y[cn]              = v4f{0, 0, 0, 0};
         const uint16_t* ap = sAp + (16 * cn + lo) * ST + 4 * hq;
+        v4s bq[4];
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const v4s bq = *reinterpret_cast<const v4s*>(ap + 16 * it);
-            Y[cn]        = mma(Xfr[it], bq, Y[cn]);
-        }
+        for (int it = 0; it < 4; ++it) bq[it] = *reinterpret_cast<const v4s*>(ap + 16 * it);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) Y[cn] = mma(Xfr[it], bq[it], Y[cn]);
     }
+    lds_barrier();  // all waves finished last-slice sR2 reads before writing Y^T -> sR2; dki loads keep overlapping!
 #pragma unroll
     for (int cn = 0; cn < 4; ++cn)
 #pragma unroll
         for (int e = 0; e < 4; ++e) sR2[(16 * cn + hq + 4 * e) * ST + r] = static_cast<uint16_t>(f2bf(Y[cn][e]));
     lds_barrier();  // dki loads keep overlapping!
-    // Z = A^T Y
+    // Z = A^T Y (batch-4 preload!)
     v4f Z[4];
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
-        Z[it] = v4f{0, 0, 0, 0};
+        Z[it]              = v4f{0, 0, 0, 0};
+        const uint16_t* zp = sR2 + (16 * it + lo) * ST + 4 * hq;
+        v4s bq[4];
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const v4s bq = *reinterpret_cast<const v4s*>(sR2 + (16 * it + lo) * ST + 16 * ks + 4 * hq);
-            Z[it]        = mma(afr[ks], bq, Z[it]);
-        }
+        for (int ks = 0; ks < 4; ++ks) bq[ks] = *reinterpret_cast<const v4s*>(zp + 16 * ks);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) Z[it] = mma(afr[ks], bq[ks], Z[it]);
     }
     // dA' = -Z 2^(gc_i - gc_j), strict lower, bf16
     const float gcr = sGc[r];
@@ -385,11 +414,11 @@ __global__ void __launch_bounds__(256)
         for (int q = 0; q < 4; ++q) ch[q] = v4f{0, 0, 0, 0};
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
+            v4s bq[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const v4s bq = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
-                ch[q]        = mma(Mfr[ks], bq, ch[q]);
-            }
+            for (int q = 0; q < 4; ++q) bq[q] = *reinterpret_cast<const v4s*>(sR2 + bcol(q, lo) * ST + 16 * ks + 4 * hq);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) ch[q] = mma(Mfr[ks], bq[q], ch[q]);
         }
         if (fuse_k_l2norm_bwd) {
 #pragma unroll
@@ -418,7 +447,8 @@ __global__ void __launch_bounds__(256)
                     }
                     o[e2] = pack2(h2v[0], h2v[1]);
                 }
-                *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
+                *reinterpret_cast<uint4*>(dga_b(dkoB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64))) =
+                    make_uint4(o[0], o[1], o[2], o[3]);
             }
         }
         if (s + 1 < NKS) lds_barrier();
@@ -442,7 +472,8 @@ __global__ void __launch_bounds__(256)
                     }
                     o[e2] = pack2(h2v[0], h2v[1]);
                 }
-                *reinterpret_cast<uint4*>(dkout + s * 64 + 8 * (hq + 4 * m)) = make_uint4(o[0], o[1], o[2], o[3]);
+                *reinterpret_cast<uint4*>(dga_b(dkoB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64))) =
+                    make_uint4(o[0], o[1], o[2], o[3]);
             }
         }
     }
