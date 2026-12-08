@@ -26,7 +26,8 @@ typedef struct FlashTrainGDNIntraArgs {
                   // incl. diagonal, zeros above; written only when non-null (backward
                   // recompute).  Appended last so zero-initialised callers get nullptr.
     const uint16_t* beta_bf16;  // optional: [B,S,HV] bf16 beta (overrides fp32 beta when non-null)
-    const float* k_rstd;        // optional: [B,S,H] fp32 1/sqrt(||k||^2 + 1e-6)
+    const float* k_rstd;        // optional: [B,S,H] fp32 1/sqrt(||k||^2 + 1e-6) (precomputed input)
+    float* k_rstd_out;          // optional: [B,S,H] fp32 output; when non-null, computed from M=kk^T diagonal!
 } FlashTrainGDNIntraArgs;
 
 typedef struct FlashTrainGDNChunkOArgs {
@@ -38,8 +39,10 @@ typedef struct FlashTrainGDNChunkOArgs {
     uint16_t* o;            // [B,S,HV,V] bf16
     int B, S, H, HV, K, V;
     float scale;
-    const float* q_rstd;    // optional: [B,S,H] fp32
+    const float* q_rstd;    // optional: [B,S,H] fp32 (precomputed input)
     const float* k_rstd;    // optional: [B,S,H] fp32
+    float* q_rstd_out;      // optional: [B,S,H] fp32 output (written when compute_q_rstd != 0)
+    int compute_q_rstd;     // when != 0, compute q_rstd in registers from loaded q (fuses qk_l2norm!)
 } FlashTrainGDNChunkOArgs;
 
 int flash_train_gdn_qk_l2norm_rstd_bf16(const uint16_t* q, const uint16_t* k, float* q_rstd, float* k_rstd,

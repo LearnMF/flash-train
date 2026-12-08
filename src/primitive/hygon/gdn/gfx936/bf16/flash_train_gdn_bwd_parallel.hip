@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "../common/flash_train_gdn_bwd.h"
 #include "../common/gdn_chunk_mmac.h"
@@ -33,6 +34,15 @@ constexpr int kThreads = 256;
 __device__ __forceinline__ void lds_barrier() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
+template<typename T>
+__device__ __forceinline__ T* dga_b(T* base, uint32_t byte_off) {
+    using C = typename std::conditional<std::is_const<T>::value, const char*, char*>::type;
+    return reinterpret_cast<T*>(reinterpret_cast<C>(base) + byte_off);
+}
+// 0-conflict across 16-lane sDT write (v=8*lane+r, pt=const) AND 16-lane MMAC b64 read (v=tv*16+fl, pt=ts*16+hq*4)
+__device__ __forceinline__ int swz64_dv(int v, int pt) {
+    return v * kC + (pt ^ (((v & 15) ^ (v >> 4)) << 2));
+}
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 template<int K, int V>
@@ -41,9 +51,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     const float* __restrict__ gc, const float* __restrict__ q_rstd, const float* __restrict__ k_rstd,
     uint16_t* __restrict__ dv, int S, int H, int HV, float scale) {
     constexpr int KS  = K + 4;   // sQ row stride (bf16)
-    constexpr int VS  = kC + 4;  // sDT row stride (bf16), [v][permuted t]
     constexpr int OS  = V + 8;   // output staging stride (16B rows)
-    constexpr int QSZ = kC * KS, DSZ = V * VS, OSZ = kC * OS;
+    constexpr int QSZ = kC * KS, DSZ = V * kC, OSZ = kC * OS;
     constexpr int BUF = (QSZ > DSZ ? (QSZ > OSZ ? QSZ : OSZ) : (DSZ > OSZ ? DSZ : OSZ));
     // One region, three lifetimes: q tile -> do^T -> output staging.
     __shared__ __align__(16) unsigned short sBuf[BUF];
@@ -59,7 +68,9 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     static_assert(kC * QPER % kThreads == 0 && kC * DPER % kThreads == 0, "tile mapping");
     static_assert(KT16 == 2 * NKC, "k chunks cover K");
 
-    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lo = lane & 15, hq = lane >> 4;
     const int NT  = S / kC;
     int id        = blockIdx.x;
@@ -70,32 +81,32 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     const std::size_t row0  = static_cast<std::size_t>(b) * S + n * kC;
     const std::size_t qkRow = static_cast<std::size_t>(H) * K;
     const std::size_t dRow  = static_cast<std::size_t>(HV) * V;
+    const uint16_t* const qB = q + row0 * qkRow + static_cast<std::size_t>(hk) * K;
+    const uint16_t* const kB = k + row0 * qkRow + static_cast<std::size_t>(hk) * K;
+    const uint16_t* const dB = dout + row0 * dRow + static_cast<std::size_t>(hv) * V;
+    const uint32_t qkRow_b   = static_cast<uint32_t>(qkRow * 2);
+    const uint32_t dRow_b    = static_cast<uint32_t>(dRow * 2);
     const int tm = wave, tr = tm * 16 + lo;  // this lane's k row (= s)
 
-    // ---- every global load is issued before the first wait ----
+    // ---- every global load is issued before the first wait (saddr 32b offsets) ----
     u16x8 xq[NQ], xd[ND], xk[NKC];
 #pragma unroll
     for (int i = 0; i < NQ; ++i) {
         const int e = tid + i * kThreads;
-        xq[i]       = *reinterpret_cast<const u16x8*>(q + (row0 + e / QPER) * qkRow + static_cast<std::size_t>(hk) * K +
-                                                      (e % QPER) * 8);
+        xq[i]       = *reinterpret_cast<const u16x8*>(dga_b(qB, static_cast<uint32_t>(e / QPER) * qkRow_b + static_cast<uint32_t>((e % QPER) * 16)));
     }
 #pragma unroll
     for (int i = 0; i < ND; ++i) {
         const int e = tid + i * kThreads;
-        xd[i] = *reinterpret_cast<const u16x8*>(dout + (row0 + e / DPER) * dRow + static_cast<std::size_t>(hv) * V +
-                                                (e % DPER) * 8);
+        xd[i]       = *reinterpret_cast<const u16x8*>(dga_b(dB, static_cast<uint32_t>(e / DPER) * dRow_b + static_cast<uint32_t>((e % DPER) * 16)));
     }
-    // k rows as 16B loads: lane hq takes 16B chunk hq + 4c of the row, so the 4 lanes of a
-    // row read 64 contiguous bytes.  Each chunk feeds two mmac steps (elements 0..3, 4..7);
-    // the q fragments below use the identical kk set, so the contraction order is consistent.
+    const uint32_t k_off0 = static_cast<uint32_t>(tr) * qkRow_b + static_cast<uint32_t>(hq * 16);
 #pragma unroll
-    for (int c = 0; c < NKC; ++c)
-        xk[c] = *reinterpret_cast<const u16x8*>(k + (row0 + tr) * qkRow + static_cast<std::size_t>(hk) * K +
-                                                (hq + 4 * c) * 8);
-    const float gcv = tid < kC ? gc[(row0 + tid) * HV + hv] : 0.f;
-    const float qrv = (tid < kC && q_rstd) ? q_rstd[(row0 + tid) * H + hk] : 1.f;
-    const float krv = (tid < kC && k_rstd) ? k_rstd[(row0 + tid) * H + hk] : 1.f;
+    for (int c = 0; c < NKC; ++c) xk[c] = *reinterpret_cast<const u16x8*>(dga_b(kB, k_off0 + static_cast<uint32_t>(c * 64)));
+    // Wave-split prologue scalar loads (1 global_load_dword per wave)
+    const float gcv = (wave == 0) ? gc[(row0 + lane) * HV + hv] : 0.f;
+    const float qrv = (wave == 1 && q_rstd) ? q_rstd[(row0 + lane) * H + hk] : 1.f;
+    const float krv = (wave == 2 && k_rstd) ? k_rstd[(row0 + lane) * H + hk] : 1.f;
 
     // ---- stage q tile (LDS rows K+4: 8B stores, conflict-free fragment reads) ----
 #pragma unroll
@@ -104,11 +115,9 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
         *reinterpret_cast<u16x4*>(sQ + t * KS + c)     = u16x4{xq[i][0], xq[i][1], xq[i][2], xq[i][3]};
         *reinterpret_cast<u16x4*>(sQ + t * KS + c + 4) = u16x4{xq[i][4], xq[i][5], xq[i][6], xq[i][7]};
     }
-    if (tid < kC) {
-        sGc[tid] = gcv;
-        sQr[tid] = qrv;
-        sKr[tid] = krv;
-    }
+    if (wave == 0) sGc[lane] = gcv;
+    if (wave == 1) sQr[lane] = qrv;
+    if (wave == 2) sKr[lane] = krv;
     lds_barrier();  // xd global loads keep overlapping with P^T = k q^T!
 
     // ---- P^T[s][t] = k_s . q_t for the t tiles ts >= tm ----
@@ -131,13 +140,13 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     }
     lds_barrier();  // sQ is overwritten by do^T; xd still overlaps!
 
-    // ---- stage do^T[v][perm(t)]; position within a 16-group: (t&3)<<2 | (t>>2)&3 ----
+    // ---- stage do^T[v][perm(t)] with 0-conflict swz64_dv (eliminates 8-way BC: 6.36 -> ~1.0!) ----
 #pragma unroll
     for (int i = 0; i < ND; ++i) {
         const int e = tid + i * kThreads, t = e / DPER, c = (e % DPER) * 8;
         const int pt = (t & ~15) | ((t & 3) << 2) | ((t >> 2) & 3);
 #pragma unroll
-        for (int r = 0; r < 8; ++r) sDT[(c + r) * VS + pt] = xd[i][r];
+        for (int r = 0; r < 8; ++r) sDT[swz64_dv(c + r, pt)] = xd[i][r];
     }
     lds_barrier();
 
@@ -164,11 +173,15 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
     v4f acc[VT16];
 #pragma unroll
     for (int tv = 0; tv < VT16; ++tv) {
-        acc[tv]                  = v4f{0.f, 0.f, 0.f, 0.f};
-        const unsigned short* bp = sDT + (tv * 16 + fl) * VS + hq * 4;
+        acc[tv]      = v4f{0.f, 0.f, 0.f, 0.f};
+        const int vr = tv * 16 + fl;
+        v4s bfr[4];
 #pragma unroll
         for (int ts = 0; ts < 4; ++ts)
-            if (ts >= tm) acc[tv] = mmac(af[ts], *reinterpret_cast<const v4s*>(bp + ts * 16), acc[tv]);
+            if (ts >= tm) bfr[ts] = *reinterpret_cast<const v4s*>(sDT + swz64_dv(vr, ts * 16 + hq * 4));
+#pragma unroll
+        for (int ts = 0; ts < 4; ++ts)
+            if (ts >= tm) acc[tv] = mmac(af[ts], bfr[ts], acc[tv]);
     }
     lds_barrier();  // everyone is done with do^T
 

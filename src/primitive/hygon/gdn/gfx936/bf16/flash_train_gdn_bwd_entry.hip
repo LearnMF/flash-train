@@ -141,7 +141,7 @@ SavedFwdLayout saved_fwd_layout(const FlashTrainGDNSavedForwardArgs& a) {
     put(l.u, tok * a.V * 2);
     put(l.vn, a.vn_out ? 0 : tok * a.V * 2);
     put(l.h, a.h_out ? 0 : nt * a.K * a.V * 2);
-    put(l.qr, (a.l2norm_qk && !a.q_rstd_out) ? tok_h * 4 : 0);
+    put(l.qr, 0);  // q_rstd computed on-the-fly in chunk_o (no workspace needed in no_grad!)
     put(l.kr, (a.l2norm_qk && !a.k_rstd_out) ? tok_h * 4 : 0);
     l.total = off;
     return l;
@@ -196,25 +196,23 @@ extern "C" int flash_train_gdn_saved_forward_bf16(const FlashTrainGDNSavedForwar
     uint16_t* u  = reinterpret_cast<uint16_t*>(p + l.u);
     uint16_t* vn = a->vn_out ? a->vn_out : reinterpret_cast<uint16_t*>(p + l.vn);
     uint16_t* h  = a->h_out ? a->h_out : reinterpret_cast<uint16_t*>(p + l.h);
-    float* qr    = a->l2norm_qk ? (a->q_rstd_out ? a->q_rstd_out : reinterpret_cast<float*>(p + l.qr)) : nullptr;
+    float* qr    = a->l2norm_qk ? a->q_rstd_out : nullptr;
     float* kr    = a->l2norm_qk ? (a->k_rstd_out ? a->k_rstd_out : reinterpret_cast<float*>(p + l.kr)) : nullptr;
     const float* beta_f      = a->beta_bf16 ? nullptr : static_cast<const float*>(a->beta);
     const uint16_t* beta_b16 = a->beta_bf16 ? static_cast<const uint16_t*>(a->beta) : nullptr;
 
-    if (a->l2norm_qk) {
-        if (flash_train_gdn_qk_l2norm_rstd_bf16(a->q, a->k, qr, kr, a->B, a->S, a->H, a->K, stream) != 0)
-            return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
-    }
-
+    // Ch9 fusion: k_rstd is computed for free from M = k k^T diagonal inside intra;
+    // q_rstd is computed in registers from loaded q inside chunk_o. Zero separate qk_l2norm kernel!
     FlashTrainGDNIntraArgs ia{a->k, a->v, a->g, beta_f, w, u, gc, a->B, a->S, a->H, a->HV, a->K, a->V, a->A_out,
-                              beta_b16, kr};
+                              beta_b16, nullptr, kr};
     int rc = flash_train_gdn_intra_bf16(&ia, stream);
     if (rc != 0) return rc == 1 ? FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER : FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     FlashTrainGDNStateHArgs ha{a->k, w, u, gc, a->h0, h, vn, a->ht, a->B, a->S, a->H, a->HV, a->K, a->V, 0, 1, kr};
     if (flash_train_gdn_state_h_bf16(&ha, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
-    FlashTrainGDNChunkOArgs oa{a->q, a->k, vn, h, gc, a->out, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, qr, kr};
+    FlashTrainGDNChunkOArgs oa{a->q, a->k, vn, h, gc, a->out, a->B, a->S, a->H, a->HV, a->K, a->V, a->scale, nullptr,
+                               kr, qr, a->l2norm_qk ? 1 : 0};
     if (flash_train_gdn_chunk_o_bf16(&oa, stream) != 0) return FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 
     return FLASH_TRAIN_GDN_CHUNK_SUCCESS;

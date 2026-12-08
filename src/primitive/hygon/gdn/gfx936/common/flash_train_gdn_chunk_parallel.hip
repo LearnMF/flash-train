@@ -34,52 +34,73 @@ constexpr float kLog2e = 1.4426950408889634f;
 __device__ __forceinline__ void lds_barrier() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
+template<typename T>
+__device__ __forceinline__ T* dga_b(T* base, uint32_t byte_off) {
+    using C = typename std::conditional<std::is_const<T>::value, const char*, char*>::type;
+    return reinterpret_cast<T*>(reinterpret_cast<C>(base) + byte_off);
+}
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 // ============================================================================ intra
-constexpr int kIT = 1024;  // 16 waves; LDS is ~25 KB so two blocks share a CU
+// 4 waves (256 threads), LDS = 21,504 B -> 3 CTAs/CU (12 waves/CU) on gfx936!
+// Cuts barrier fan-in 16 -> 4 waves, lifts off-diag solver wave activity 18.75% -> 75%,
+// eliminates sD (4 KB) by reading diagonal Inv_ii directly from sXm, fuses k_rstd from
+// diagonal M = k k^T, and uses wave-local sRA staging (wave_barrier only) for 16B coalesced stores.
+constexpr int kIT = 256;
 constexpr int kIW = kIT / 64;
 
 // Transposed operand build: dst[n][s] = bf16(src[s][n] * scale_s) for a 64 x N tile
-// read from global (rows `rstride` elements apart).  One thread handles a 4(s) x 4(n)
+// read from global (rows `rstride` elements apart).  One unit handles a 4(s) x 4(n)
 // block: four 8-byte global loads (issued early, held in registers), an in-register
-// transpose, four 8-byte LDS stores.  The lane -> block mapping keeps each 16-lane
-// LDS store group on distinct banks.  16*N/4 <= 512 units, so one block pass covers it.
+// transpose, four 8-byte LDS stores.  With kIT=256: P=2 units/thread for N=128, P=1 for N=64.
+template<int N>
 struct TileRegs {
-    u16x4 x[4];
+    static constexpr int P = (16 * (N / 4) + kIT - 1) / kIT;
+    u16x4 x[P][4];
 };
 
 template<int N>
-__device__ __forceinline__ void load_tile(TileRegs& t, const uint16_t* src, std::size_t rstride, int u) {
-    if (u < 16 * (N / 4)) {
-        const int sq = (u & 3) | (((u >> 5) & 3) << 2);
-        const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
+__device__ __forceinline__ void load_tile(TileRegs<N>& t, const uint16_t* src, uint32_t rstride_b, int tid) {
+    constexpr int U = 16 * (N / 4);
 #pragma unroll
-        for (int r = 0; r < 4; ++r)
-            t.x[r] = *reinterpret_cast<const u16x4*>(src + static_cast<std::size_t>(sq * 4 + r) * rstride + nq * 4);
+    for (int p = 0; p < TileRegs<N>::P; ++p) {
+        const int u = tid + p * kIT;
+        if (TileRegs<N>::P * kIT == U || u < U) {
+            const int sq = (u & 3) | (((u >> 5) & 3) << 2);
+            const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
+            const uint32_t base_b = static_cast<uint32_t>(sq * 4) * rstride_b + static_cast<uint32_t>(nq * 8);
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                t.x[p][r] = *reinterpret_cast<const u16x4*>(dga_b(src, base_b + static_cast<uint32_t>(r) * rstride_b));
+        }
     }
 }
 
 template<int N, int BS, bool TWO_SCALES>
-__device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs& t, const float* sc0, const float* sc1,
-                                           int u) {
-    if (u < 16 * (N / 4)) {
-        const int sq = (u & 3) | (((u >> 5) & 3) << 2);
-        const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
-        const int s0 = sq * 4, n0 = nq * 4;
-        float sc[4];
+__device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs<N>& t, const float* sc0,
+                                           const float* sc1, int tid) {
+    constexpr int U = 16 * (N / 4);
 #pragma unroll
-        for (int r = 0; r < 4; ++r) sc[r] = sc0[s0 + r];
+    for (int p = 0; p < TileRegs<N>::P; ++p) {
+        const int u = tid + p * kIT;
+        if (TileRegs<N>::P * kIT == U || u < U) {
+            const int sq = (u & 3) | (((u >> 5) & 3) << 2);
+            const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
+            const int s0 = sq * 4, n0 = nq * 4;
+            float sc[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            u16x4 o;
+            for (int r = 0; r < 4; ++r) sc[r] = sc0[s0 + r];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                float f = bf2f(t.x[r][j]) * sc[r];
-                if (TWO_SCALES) f *= sc1[s0 + r];
-                o[r] = f2bf(f);
+            for (int j = 0; j < 4; ++j) {
+                u16x4 o;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float f = bf2f(t.x[p][r][j]) * sc[r];
+                    if (TWO_SCALES) f *= sc1[s0 + r];
+                    o[r] = f2bf(f);
+                }
+                *reinterpret_cast<u16x4*>(dst + (n0 + j) * BS + s0) = o;
             }
-            *reinterpret_cast<u16x4*>(dst + (n0 + j) * BS + s0) = o;
         }
     }
 }
@@ -109,57 +130,65 @@ __global__ __launch_bounds__(256) void gdn_qk_l2norm_rstd_kernel(
 }
 
 template<int K, int V, bool WRITE_A>
-__global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
-                                                        const float* __restrict__ g, const float* __restrict__ beta,
-                                                        const uint16_t* __restrict__ beta_bf16,
-                                                        const float* __restrict__ k_rstd,
-                                                        uint16_t* __restrict__ w, uint16_t* __restrict__ u,
-                                                        float* __restrict__ gc_out, uint16_t* __restrict__ A_out, int S,
-                                                        int H, int HV) {
+__global__ __launch_bounds__(kIT, 3) void gdn_intra_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+                                                           const float* __restrict__ g, const float* __restrict__ beta,
+                                                           const uint16_t* __restrict__ beta_bf16,
+                                                           const float* __restrict__ k_rstd,
+                                                           float* __restrict__ k_rstd_out,
+                                                           uint16_t* __restrict__ w, uint16_t* __restrict__ u,
+                                                           float* __restrict__ gc_out, uint16_t* __restrict__ A_out, int S,
+                                                           int H, int HV) {
     constexpr int KMAX = K > V ? K : V;
     constexpr int KS   = K + 4;        // sK row stride (bf16)
     constexpr int OS   = KMAX + 8;     // output staging stride (bf16, 16B rows)
+    constexpr int AS   = kC + 8;       // A_out staging stride (bf16, 16B rows)
     constexpr int XS   = kC + 4;       // fp32 64x64 stride
     constexpr int BS   = kC + 4;       // bf16 [n][s] operand stride
-    constexpr int RA   = kC * XS * 4;  // one 17 KB region, reused by every phase
-    static_assert(kC * KS * 2 <= RA && KMAX * BS * 2 <= RA && kC * OS * 2 <= RA, "region RA too small");
-    // RA holds, in turn: k tile -> X (M strictly-lower tiles + Inv^T upper tiles, one
-    // fp32 64x64) -> kb^T / vb^T (bf16 [n][s]) -> w/u output staging.
+    constexpr int RA   = kC * XS * 4;  // one 17,408 B region, reused by every phase
+    static_assert(kC * KS * 2 <= RA && KMAX * BS * 2 <= RA && kC * OS * 2 <= RA && kC * AS * 2 <= RA,
+                  "region RA too small");
+    // Total LDS = 17,408 + 3,072 + 1,024 = 21,504 B -> 3 CTAs/CU (64,512 <= 65,536 B) on gfx936!
     __shared__ __align__(16) unsigned char sRA[RA];
-    __shared__ __align__(16) float sRB[7 * 256];  // sX (3 x 16x16) + sD (4 x 16x16) solver scratch
+    __shared__ __align__(16) float sX[3 * 256];  // off-diag solver scratch only (sD eliminated!)
     __shared__ float sGc[kC], sB[kC], sEKr[kC], sKr[kC];
     unsigned short* sK  = reinterpret_cast<unsigned short*>(sRA);
     float* sXm          = reinterpret_cast<float*>(sRA);
     unsigned short* sT  = reinterpret_cast<unsigned short*>(sRA);
     unsigned short* sKO = reinterpret_cast<unsigned short*>(sRA);
-    float* sX           = sRB;
-    float* sD           = sRB + 3 * 256;
 
-    const int tid = threadIdx.x, lane = tid & 63;
+    const int tid  = threadIdx.x, lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
-    // hv is the fastest block index: blocks resident together then touch neighbouring heads of
-    // one chunk.  With chunk fastest they were a power-of-two stride (HV*K*2 B per chunk) apart
-    // and every global stream of the kernel ran ~2.5% (A off) / ~12% (A on) slower.
     const int lin = blockIdx.y * gridDim.x + blockIdx.x;
     const int hv = lin % HV, n = (lin / HV) % gridDim.x, b = lin / HV / gridDim.x;
     const int hk           = hv / (HV / H);
     const int t0           = n * kC;
     const std::size_t row0 = static_cast<std::size_t>(b) * S + t0;
 
-    // kb^T / vb^T source tiles: issue the global loads now, consume them after the solve.
-    TileRegs kreg, vreg;
-    load_tile<K>(kreg, k + (row0 * H + hk) * K, static_cast<std::size_t>(H) * K, tid);
-    load_tile<V>(vreg, v + (row0 * HV + hv) * V, static_cast<std::size_t>(HV) * V, tid);
+    const uint16_t* const kB = k + (row0 * H + hk) * K;
+    const uint16_t* const vB = v + (row0 * HV + hv) * V;
+    const uint32_t k_rstride_b = static_cast<uint32_t>(H * K * 2);
+    const uint32_t v_rstride_b = static_cast<uint32_t>(HV * V * 2);
 
-    // ---- stage k directly from kreg (eliminates duplicate global read of k!), gates ----
+    // Issue k and v global loads immediately; vreg stays in flight across M + solve + A_out + w GEMM!
+    TileRegs<K> kreg;
+    TileRegs<V> vreg;
+    load_tile<K>(kreg, kB, k_rstride_b, tid);
+    load_tile<V>(vreg, vB, v_rstride_b, tid);
+
+    // ---- stage sK directly from kreg + wave-split g/beta/k_rstd scalars ----
     {
-        if (tid < 16 * (K / 4)) {
-            const int sq = (tid & 3) | (((tid >> 5) & 3) << 2);
-            const int nq = ((tid >> 2) & 7) | ((tid >> 7) << 3);
+        constexpr int UK = 16 * (K / 4);
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                *reinterpret_cast<u16x4*>(sK + (sq * 4 + r) * KS + nq * 4) = kreg.x[r];
+        for (int p = 0; p < TileRegs<K>::P; ++p) {
+            const int u = tid + p * kIT;
+            if (TileRegs<K>::P * kIT == UK || u < UK) {
+                const int sq = (u & 3) | (((u >> 5) & 3) << 2);
+                const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<u16x4*>(sK + (sq * 4 + r) * KS + nq * 4) = kreg.x[p][r];
+            }
         }
         if (wave == 0) {
             float x = g[(row0 + lane) * HV + hv] * kLog2e;
@@ -168,44 +197,65 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
                 const float y = __shfl_up(x, o, 64);
                 if (lane >= o) x += y;
             }
-            const float bt = beta_bf16 ? bf2f(beta_bf16[(row0 + lane) * HV + hv]) : beta[(row0 + lane) * HV + hv];
-            const float kr = k_rstd ? k_rstd[(row0 + lane) * H + hk] : 1.0f;
-            sGc[lane]                       = x;
-            sB[lane]                        = bt;
-            sKr[lane]                       = kr;
-            sEKr[lane]                      = exp2f(x) * kr;
+            sGc[lane] = x;
+            if (k_rstd_out == nullptr) {
+                const float kr = k_rstd ? k_rstd[(row0 + lane) * H + hk] : 1.0f;
+                sKr[lane]      = kr;
+                sEKr[lane]     = exp2f(x) * kr;
+            }
             gc_out[(row0 + lane) * HV + hv] = x;
+        } else if (wave == 1) {
+            sB[lane] = beta_bf16 ? bf2f(beta_bf16[(row0 + lane) * HV + hv]) : beta[(row0 + lane) * HV + hv];
         }
     }
-    lds_barrier();  // vreg loads keep overlapping across M + solve + w GEMM!
+    lds_barrier();  // sK, sGc, sB ready; vreg keeps overlapping!
 
-    // ---- M = strict_tril(beta_i 2^(gc_i-gc_j) k_i.k_j): one 16x16 tile per wave ----
+    // ---- M = strict_tril(beta_i 2^(gc_i-gc_j) k_i.k_j): 10 lower-tri tiles balanced across 4 waves ----
+    // Each wave computes its diagonal tile (wave, wave) first -> extracts k_rstd for FREE!
     {
-        const int tm = wave >> 2, tn = wave & 3;
-        v4f acc = {0.f, 0.f, 0.f, 0.f};
-        if (tn <= tm) {
+        auto calc_tile = [&](int tm, int tn) -> v4f {
+            v4f acc = {0.f, 0.f, 0.f, 0.f};
             const unsigned short* ap = sK + (tm * 16 + lo) * KS + hi4;
             const unsigned short* bp = sK + (tn * 16 + lo) * KS + hi4;
 #pragma unroll
             for (int k0 = 0; k0 < K; k0 += 16)
                 acc = mmac(*reinterpret_cast<const v4s*>(ap + k0), *reinterpret_cast<const v4s*>(bp + k0), acc);
+            return acc;
+        };
+        const v4f accD = calc_tile(wave, wave);
+        if (k_rstd_out != nullptr && hq == (lo & 3)) {
+            const int r    = wave * 16 + lo;
+            const float ss = (lo < 4) ? accD[0] : (lo < 8) ? accD[1] : (lo < 12) ? accD[2] : accD[3];
+            const float kr = rsqrtf(ss + 1e-6f);
+            sKr[r]         = kr;
+            sEKr[r]        = exp2f(sGc[r]) * kr;
+            if (hv % (HV / H) == 0) k_rstd_out[(row0 + r) * H + hk] = kr;
         }
-        lds_barrier();  // sK is overwritten by X below; vreg still overlaps!
-        if (tn <= tm) {
+        // Off-diag tile map: w0:(3,0),(3,1) | w1:(2,0),(3,2) | w2:(1,0) | w3:(2,1)
+        const int tm0      = (wave == 0) ? 3 : (wave == 1) ? 2 : (wave == 2) ? 1 : 2;
+        const int tn0      = (wave == 3) ? 1 : 0;
+        const v4f acc0     = calc_tile(tm0, tn0);
+        const bool has_t1  = (wave < 2);
+        const int tn1      = (wave == 0) ? 1 : 2;
+        const v4f acc1     = has_t1 ? calc_tile(3, tn1) : v4f{0.f, 0.f, 0.f, 0.f};
+
+        lds_barrier();  // sK dead -> sXm; sKr/sEKr visible across all 4 waves!
+        auto write_M_tile = [&](int tm, int tn, v4f acc, bool check_gt) {
             const int r    = tm * 16 + lo;
             const float br = sB[r] * sKr[r], gr = sGc[r];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const int c = tn * 16 + hq + 4 * q;
-                if (r > c) sXm[r * XS + c] = br * sKr[c] * exp2f(gr - sGc[c]) * acc[q];
+                if (!check_gt || r > c) sXm[r * XS + c] = br * sKr[c] * exp2f(gr - sGc[c]) * acc[q];
             }
-        }
+        };
+        write_M_tile(wave, wave, accD, true);
+        write_M_tile(tm0, tn0, acc0, false);
+        if (has_t1) write_M_tile(3, tn1, acc1, false);
     }
     lds_barrier();
 
-    // X holds Inv^T ([col][row]) in its diagonal + upper tiles, so it is directly the
-    // [n][k] B operand of Inv_mj; sD keeps the diagonal blocks in normal layout for Inv_ii.
-    // ---- diagonal 16x16 blocks: wave 0, lane = blk*16 + column j ----
+    // ---- diagonal 16x16 blocks: wave 0 writes Inv_ii^T to sXm diagonal (no sD copy!) ----
     if (wave == 0) {
         const int blk = lane >> 4, j = lane & 15, base = blk * 16;
         float col[16];
@@ -217,15 +267,12 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             col[i] = (i > j) ? -acc : (i == j ? 1.0f : 0.0f);
         }
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            sXm[(base + j) * XS + base + i] = col[i];
-            sD[blk * 256 + i * 16 + j]      = col[i];
-        }
+        for (int i = 0; i < 16; ++i) sXm[(base + j) * XS + base + i] = col[i];
     }
     lds_barrier();
 
-    // ---- off-diagonal block rows (tf32 mmac): Inv_ij = -Inv_ii sum_{m=j}^{i-1} M_im Inv_mj ----
-    // One wave per block column bj.  X^T = (sum_m M_im Inv_mj)^T is staged in sX.
+    // ---- off-diagonal block rows (tf32 mmac): 3 of 4 waves active (75%!) ----
+    // Reads Inv_ii directly from sXm diagonal block (bi, bi) -> eliminates 4 KB sD!
     if (wave < 3) {
         const int bj = wave;
         for (int bi = bj + 1; bi < 4; ++bi) {
@@ -244,11 +291,12 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             __builtin_amdgcn_wave_barrier();
             v4f acc2        = {0.f, 0.f, 0.f, 0.f};
             const float* ap = sX + bj * 256 + lo * 16 + hq * 2;
-            const float* bp = sD + bi * 256 + lo * 16 + hq * 2;
 #pragma unroll
-            for (int k0 = 0; k0 < 16; k0 += 8)
-                acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn_mmac::v2f*>(ap + k0),
-                                                             *reinterpret_cast<const gdn_mmac::v2f*>(bp + k0), acc2);
+            for (int k0 = 0; k0 < 16; k0 += 8) {
+                const int kk = bi * 16 + hq * 2 + k0;
+                const gdn_mmac::v2f bv = {sXm[kk * XS + bi * 16 + lo], sXm[(kk + 1) * XS + bi * 16 + lo]};
+                acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn_mmac::v2f*>(ap + k0), bv, acc2);
+            }
 #pragma unroll
             for (int q = 0; q < 4; ++q) sXm[(bj * 16 + lo) * XS + bi * 16 + hq + 4 * q] = -acc2[q];
             asm volatile("" ::: "memory");
@@ -257,9 +305,8 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
     }
     lds_barrier();
 
-    // ---- Inv rows of this wave's output tile -> bf16 A fragments, kept in registers ----
-    // wave -> (tm = wave & 3, tn = wave >> 2 + 4 r); Inv[t][s] = X[s][t], zero for s-block > t-block.
-    const int atm = wave & 3;
+    // ---- Inv rows of this wave (atm = wave) -> bf16 A fragments, kept in registers ----
+    const int atm = wave;
     v4s afr[4];
 #pragma unroll
     for (int bs = 0; bs < 4; ++bs) {
@@ -269,67 +316,73 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restri
             for (int e = 0; e < 4; ++e) afr[bs][e] = f2bf(sXm[(bs * 16 + hi4 + e) * XS + atm * 16 + lo]);
         }
     }
-    unsigned short* sAp = reinterpret_cast<unsigned short*>(sRB);
-    static_assert((128 * 3 * (3 + 2) + 16 * (16 * 4 + 8)) * 2 <= 7 * 256 * 4, "A staging fits sRB");
+    lds_barrier();  // sXm is dead -> sRA is free!
+
     if constexpr (WRITE_A) {
-        if (wave < 4) {
-            unsigned short* rp = sAp + 128 * atm * (atm + 2) + lo * (16 * (atm + 1) + 8) + hi4;
+        // Wave-local sRA staging (wave_barrier only) -> 100% 16B coalesced global_store_dwordx4!
+        unsigned short* sA = reinterpret_cast<unsigned short*>(sRA);
+        unsigned short* rp = sA + (atm * 16 + lo) * AS + hi4;
 #pragma unroll
-            for (int bs = 0; bs < 4; ++bs)
-                if (bs <= atm) *reinterpret_cast<v4s*>(rp + bs * 16) = afr[bs];
+        for (int bs = 0; bs < 4; ++bs) *reinterpret_cast<v4s*>(rp + bs * 16) = afr[bs];
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_wave_barrier();
+        uint16_t* const AB = A_out + (row0 * HV + hv) * kC;
+        const uint32_t a_rstride_b = static_cast<uint32_t>(HV * kC * 2);
+#pragma unroll
+        for (int e = lane; e < 16 * (kC / 8); e += 64) {
+            const int rr = atm * 16 + (e >> 3), c = (e & 7) * 8;
+            *reinterpret_cast<u16x8*>(dga_b(AB, static_cast<uint32_t>(rr) * a_rstride_b + static_cast<uint32_t>(c * 2))) =
+                *reinterpret_cast<const u16x8*>(sA + rr * AS + c);
         }
-    }
-    lds_barrier();  // X is dead; its region becomes kb^T
-    if constexpr (WRITE_A) {
-        if (tid < kC * (kC / 8)) {
-            const int t = tid / 8, j = tid % 8, ta = t >> 4, bs = j >> 1;
-            u16x8 x = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (bs <= ta)
-                x = *reinterpret_cast<const u16x8*>(sAp + 128 * ta * (ta + 2) + (t & 15) * (16 * (ta + 1) + 8) + j * 8);
-            *reinterpret_cast<u16x8*>(A_out + ((row0 + t) * HV + hv) * kC + j * 8) = x;
-        }
+        lds_barrier();  // all waves done reading sA before store_tile(k) writes sT
     }
 
-    // ---- out[t][n] = sum_s Inv[t][s] T[n][s]: fl B-mapping -> u16x4 (ds_write_b64) into sKO! ----
+    // ---- out[t][n] = sum_s Inv[t][s] T[n][s]: wave-local sKO staging -> 100% 16B coalesced stores ----
     const int fl = 4 * (lo & 3) + (lo >> 2);
-    auto gemm_out = [&](auto nn) {
-        constexpr int NN = decltype(nn)::value;
-        constexpr int R  = NN / 64;
-        v4f acc[R];
+    auto gemm_store_coalesced = [&](auto nn, uint16_t* dst, bool post_barrier) {
+        constexpr int NN   = decltype(nn)::value;
+        constexpr int T16  = NN / 16;  // 8 for 128, 4 for 64
+        constexpr int OPER = NN / 8;   // 16 for 128, 8 for 64
+        v4f acc[T16];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            acc[r]                   = v4f{0.f, 0.f, 0.f, 0.f};
-            const unsigned short* bp = sT + (((wave >> 2) + 4 * r) * 16 + fl) * BS + hi4;
+        for (int tn = 0; tn < T16; ++tn) acc[tn] = v4f{0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int bs = 0; bs < 4; ++bs)
-                if (bs <= atm) acc[r] = mmac(afr[bs], *reinterpret_cast<const v4s*>(bp + bs * 16), acc[r]);
+        for (int bs = 0; bs < 4; ++bs) {
+            if (bs <= atm) {
+                v4s bq[4];
+#pragma unroll
+                for (int grp = 0; grp < T16; grp += 4) {
+#pragma unroll
+                    for (int t = 0; t < 4; ++t)
+                        bq[t] = *reinterpret_cast<const v4s*>(sT + ((grp + t) * 16 + fl) * BS + hi4 + bs * 16);
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) acc[grp + t] = mmac(afr[bs], bq[t], acc[grp + t]);
+                }
+            }
         }
-        lds_barrier();  // kb^T / vb^T is overwritten by the staging tile
+        lds_barrier();  // sT dead -> sKO in sRA!
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            *reinterpret_cast<u16x4*>(sKO + (atm * 16 + lo) * OS + ((wave >> 2) + 4 * r) * 16 + hi4) =
-                u16x4{f2bf(acc[r][0]), f2bf(acc[r][1]), f2bf(acc[r][2]), f2bf(acc[r][3])};
-        lds_barrier();
-    };
-    auto store_rows = [&](uint16_t* dst, int NN) {
-        const int per = NN / 8;
-        for (int e = tid; e < kC * per; e += kIT) {
-            const int t = e / per, c = (e % per) * 8;
-            *reinterpret_cast<u16x8*>(dst + static_cast<std::size_t>(t) * HV * NN + c) =
-                *reinterpret_cast<const u16x8*>(sKO + t * OS + c);
+        for (int tn = 0; tn < T16; ++tn)
+            *reinterpret_cast<u16x4*>(sKO + (atm * 16 + lo) * OS + tn * 16 + hi4) =
+                u16x4{f2bf(acc[tn][0]), f2bf(acc[tn][1]), f2bf(acc[tn][2]), f2bf(acc[tn][3])};
+        asm volatile("" ::: "memory");
+        __builtin_amdgcn_wave_barrier();  // WAVE-ONLY barrier!
+        const uint32_t o_rstride_b = static_cast<uint32_t>(HV * NN * 2);
+#pragma unroll
+        for (int e = lane; e < 16 * OPER; e += 64) {
+            const int rr = atm * 16 + e / OPER, c = (e % OPER) * 8;
+            *reinterpret_cast<u16x8*>(dga_b(dst, static_cast<uint32_t>(rr) * o_rstride_b + static_cast<uint32_t>(c * 2))) =
+                *reinterpret_cast<const u16x8*>(sKO + rr * OS + c);
         }
+        if (post_barrier) lds_barrier();
     };
-    // kb^T[kk][s] = k[s][kk] beta_s 2^gc_s k_rstd_s (k tile prefetched in registers: its LDS copy was reused)
+
     store_tile<K, BS, true>(sT, kreg, sB, sEKr, tid);
     lds_barrier();
-    gemm_out(std::integral_constant<int, K>{});
-    store_rows(w + (row0 * HV + hv) * K, K);
-    lds_barrier();
-    // vb^T[v][s] = v[s][v] beta_s
+    gemm_store_coalesced(std::integral_constant<int, K>{}, w + (row0 * HV + hv) * K, true);
     store_tile<V, BS, false>(sT, vreg, sB, sB, tid);
     lds_barrier();
-    gemm_out(std::integral_constant<int, V>{});
-    store_rows(u + (row0 * HV + hv) * V, V);
+    gemm_store_coalesced(std::integral_constant<int, V>{}, u + (row0 * HV + hv) * V, false);
 }
 
 // ============================================================================ chunk_o
@@ -367,7 +420,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                                                                const uint16_t* __restrict__ h,
                                                                const float* __restrict__ gc,
                                                                const float* __restrict__ q_rstd,
-                                                               const float* __restrict__ k_rstd, uint16_t* __restrict__ o,
+                                                               const float* __restrict__ k_rstd,
+                                                               float* __restrict__ q_rstd_out,
+                                                               int compute_q_rstd, uint16_t* __restrict__ o,
                                                                int S, int H, int HV, int V, float scale) {
     constexpr int KT16 = K / 16, VT16 = VB / 16, BV = VB * NP;
     constexpr int VS = kC + 4, HS = K + 4, OS = OG * VB + 4;
@@ -385,7 +440,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
     unsigned short* const sO  = sH;
     unsigned short* const sK  = sBuf;  // k tile, only alive during P = q k^T
 
-    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
     const int NT = S / kC, nvb = V / BV;
     int id        = blockIdx.x;
@@ -436,9 +493,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
 #pragma unroll
     for (int tk = 0; tk < KT16; ++tk)
         qa[tk] = *reinterpret_cast<const v4s*>(qB + static_cast<std::size_t>(tr) * qkRow + 16 * tk);
-    const float gcv = tid < kC ? gc[(row0 + tid) * HV + hv] : 0.f;
-    const float qrv = (tid < kC && q_rstd) ? q_rstd[(row0 + tid) * H + hk] : 1.f;
-    const float krv = (tid < kC && k_rstd) ? k_rstd[(row0 + tid) * H + hk] : 1.f;
+    const float gcv = (wave == 0) ? gc[(row0 + lane) * HV + hv] : 0.f;
+    const float krv = (wave == 1 && k_rstd) ? k_rstd[(row0 + lane) * H + hk] : 1.f;
+    const float qrv = (wave == 2 && !compute_q_rstd && q_rstd) ? q_rstd[(row0 + lane) * H + hk] : 1.f;
 
     // ---- P = q k^T over the s-tiles <= this wave's row tile (runs under the loads) ----
 #pragma unroll
@@ -483,17 +540,35 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
             }
         }
     };
-    if (tid < kC) {
-        sGc[tid] = gcv;
-        sQr[tid] = qrv;
-        sKr[tid] = krv;
-    }
+    if (wave == 0) sGc[lane] = gcv;
+    if (wave == 1) sKr[lane] = krv;
+    if (wave == 2 && !compute_q_rstd) sQr[lane] = qrv;
     store_pass(0);
     lds_barrier();
 
     // ---- gate + causal mask in registers: P becomes the A operand of P.vn ----
+    // Ch9 fusion: compute q_rstd directly in registers from qa[KT16] (zero extra global reads!)
+    float qrt;
+    if (compute_q_rstd) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int tk = 0; tk < KT16; ++tk) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float f = bf2f(static_cast<unsigned short>(qa[tk][e]));
+                ss += f * f;
+            }
+        }
+        ss += __shfl_xor(ss, 16, 64);
+        ss += __shfl_xor(ss, 32, 64);
+        qrt = rsqrtf(ss + 1e-6f);
+        if (q_rstd_out != nullptr && hq == 0 && (hv % (HV / H) == 0) && v0 == 0) {
+            q_rstd_out[(row0 + tr) * H + hk] = qrt;
+        }
+    } else {
+        qrt = sQr[tr];
+    }
     const float gt  = sGc[tr];
-    const float qrt = sQr[tr];
     const float et  = exp2f(gt) * scale * qrt;
     v4s af[4];
 #pragma unroll
@@ -585,10 +660,10 @@ extern "C" int flash_train_gdn_intra_bf16(const FlashTrainGDNIntraArgs* a, void*
     if (a->K == KK && a->V == VV) {                                                                                    \
         if (a->A) {                                                                                                    \
             hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, true>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,    \
-                               a->beta_bf16, a->k_rstd, a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);                   \
+                               a->beta_bf16, a->k_rstd, a->k_rstd_out, a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);    \
         } else {                                                                                                       \
             hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, false>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,   \
-                               a->beta_bf16, a->k_rstd, a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV);                \
+                               a->beta_bf16, a->k_rstd, a->k_rstd_out, a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV); \
         }                                                                                                              \
         return hipGetLastError() == hipSuccess ? 0 : 5;                                                                \
     }
@@ -610,7 +685,8 @@ extern "C" int flash_train_gdn_chunk_o_bf16(const FlashTrainGDNChunkOArgs* a, vo
     const dim3 grid(static_cast<unsigned>((a->V / bv) * (a->S / kC) * a->B * a->HV));
 #define CO_LAUNCH(KK, NPP)                                                                                             \
     hipLaunchKernelGGL((gdn_chunk_o_kernel<KK, kCoVB, NPP, kCoOG>), grid, dim3(kThreads), 0, st, a->q, a->k, a->v_new, \
-                       a->h, a->gc, a->q_rstd, a->k_rstd, a->o, a->S, a->H, a->HV, a->V, a->scale)
+                       a->h, a->gc, a->q_rstd, a->k_rstd, a->q_rstd_out, a->compute_q_rstd, a->o, a->S, a->H, a->HV,   \
+                       a->V, a->scale)
     if (a->K == 128) {
         if (wide)
             CO_LAUNCH(128, kCoNP);
