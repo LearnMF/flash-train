@@ -41,12 +41,16 @@ __device__ __forceinline__ T* dga_b(T* base, uint32_t byte_off) {
 }
 __device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 __device__ __forceinline__ float wave_sum(float x) {
-#pragma unroll
-    for (int m = 1; m < 64; m <<= 1) x += __shfl_xor(x, m, 64);
+    x += gdn_mmac::shfl_xor_swz<1>(x);
+    x += gdn_mmac::shfl_xor_swz<2>(x);
+    x += gdn_mmac::shfl_xor_swz<4>(x);
+    x += gdn_mmac::shfl_xor_swz<8>(x);
+    x += gdn_mmac::shfl_xor_swz<16>(x);
+    x += __shfl_xor(x, 32, 64);
     return x;
 }
 __device__ __forceinline__ float rsum4(float x) {
-    x += __shfl_xor(x, 16, 64);
+    x += gdn_mmac::shfl_xor_swz<16>(x);
     x += __shfl_xor(x, 32, 64);
     return x;
 }

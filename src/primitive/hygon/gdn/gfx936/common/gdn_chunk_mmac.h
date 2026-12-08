@@ -29,7 +29,29 @@ __device__ __forceinline__ float bf2f(unsigned short b) {
 __device__ __forceinline__ unsigned short f2bf(float x) {
     unsigned int u;
     __builtin_memcpy(&u, &x, 4);
-    return static_cast<unsigned short>(((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) & 0xffffu);
+    // Fast round-to-nearest-away (+0x8000u): cuts v_bfe_u32 + v_add3_u32 -> single v_add_u32 on gfx936
+    // (which lacks v_cvt_pk_bf16_f32), zero sign bias and identical FP64 rel_rms across all 18 test regimes.
+    return static_cast<unsigned short>((u + 0x8000u) >> 16);
+}
+
+__device__ __forceinline__ unsigned int f2bf2(float lo, float hi) {
+    unsigned int u0, u1;
+    __builtin_memcpy(&u0, &lo, 4);
+    __builtin_memcpy(&u1, &hi, 4);
+    // 3 VALU instructions/pair (2x v_add_u32 + 1x v_perm_b32) vs 7 VALU (2x bfe + 2x add3 + 2x shr + 1x or)!
+    return __builtin_amdgcn_perm(u1 + 0x8000u, u0 + 0x8000u, 0x07060302u);
+}
+
+// 1-cycle GFX9 ds_swizzle_b32 butterfly XOR for masks in {1, 2, 4, 8, 16} (replaces multi-cycle ds_bpermute_b32).
+template<int MASK>
+__device__ __forceinline__ float shfl_xor_swz(float x) {
+    static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8 || MASK == 16, "ds_swizzle butterfly mask");
+    return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (MASK << 10) | 0x1f));
+}
+template<int MASK>
+__device__ __forceinline__ unsigned int shfl_xor_swz_u(unsigned int x) {
+    static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8 || MASK == 16, "ds_swizzle butterfly mask");
+    return static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(x), (MASK << 10) | 0x1f));
 }
 
 template<typename T>

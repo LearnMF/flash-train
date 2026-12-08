@@ -559,7 +559,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
                 ss += f * f;
             }
         }
-        ss += __shfl_xor(ss, 16, 64);
+        ss += gdn_mmac::shfl_xor_swz<16>(ss);
         ss += __shfl_xor(ss, 32, 64);
         qrt = rsqrtf(ss + 1e-6f);
         if (q_rstd_out != nullptr && hq == 0 && (hv % (HV / H) == 0) && v0 == 0) {

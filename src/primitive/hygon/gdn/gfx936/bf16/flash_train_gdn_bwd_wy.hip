@@ -85,8 +85,8 @@ __device__ __forceinline__ void put_A_perm(uint16_t* sAp, int r, int hq, const u
         const unsigned s1 = is_hi ? p1 : p3;
         const unsigned k0 = is_hi ? p2 : p0;
         const unsigned k1 = is_hi ? p3 : p1;
-        const unsigned r0 = __shfl_xor(s0, 16, 64);
-        const unsigned r1 = __shfl_xor(s1, 16, 64);
+        const unsigned r0 = shfl_xor_swz_u<16>(s0);
+        const unsigned r1 = shfl_xor_swz_u<16>(s1);
         const int col     = 32 * c + 16 * (hq >> 1) + 8 * is_hi;
         *reinterpret_cast<uint2*>(sAp + r * ST + col)     = is_hi ? make_uint2(r0, k0) : make_uint2(k0, r0);
         *reinterpret_cast<uint2*>(sAp + r * ST + col + 4) = is_hi ? make_uint2(r1, k1) : make_uint2(k1, r1);
@@ -97,7 +97,7 @@ __device__ __forceinline__ void put_A_perm(uint16_t* sAp, int r, int hq, const u
 __device__ __forceinline__ int bcol(int q, int lo) { return 32 * (q >> 1) + 8 * (lo & 3) + 4 * (q & 1) + (lo >> 2); }
 // one reduction over the 4 lanes of a lane%16 group that share a row
 __device__ __forceinline__ float rsum4(float x) {
-    x += __shfl_xor(x, 16);
+    x += shfl_xor_swz<16>(x);
     x += __shfl_xor(x, 32);
     return x;
 }
@@ -315,15 +315,15 @@ __global__ void __launch_bounds__(256)
                 unsigned o[4];
 #pragma unroll
                 for (int e2 = 0; e2 < 4; ++e2) {
-                    unsigned h2v[2];
+                    float fv[2];
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const int e      = 2 * e2 + j;
                         const float val  = D[2 * m + (e >> 2)][e & 3];
                         sV              += val * bf2f(static_cast<uint16_t>(elem(cur.a[m], e)));
-                        h2v[j]           = f2bf(val * betar);
+                        fv[j]            = val * betar;
                     }
-                    o[e2] = pack2(h2v[0], h2v[1]);
+                    o[e2] = f2bf2(fv[0], fv[1]);
                 }
                 *reinterpret_cast<uint4*>(dga_b(dvoB, offHVV_b + static_cast<uint32_t>((s - NKS) * 128 + m * 64))) =
                     make_uint4(o[0], o[1], o[2], o[3]);
@@ -342,14 +342,13 @@ __global__ void __launch_bounds__(256)
     v4s Xfr[4];
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
-        unsigned x[4];
+        float xf[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const int j     = 16 * it + hq + 4 * e;
-            const float val = dA[it][e] * sBeta[j];
-            x[e]            = (r > j) ? f2bf(val) : 0u;
+            const int j = 16 * it + hq + 4 * e;
+            xf[e]       = (r > j) ? (dA[it][e] * sBeta[j]) : 0.0f;
         }
-        Xfr[it] = pk4(pack2(x[0], x[1]), pack2(x[2], x[3]));
+        Xfr[it] = pk4(f2bf2(xf[0], xf[1]), f2bf2(xf[2], xf[3]));
     }
     // Y = X A^T : 16 conflict-free ds_read_b64 from sAp (cross-iteration ping-pong prefetch!).
     // Note: sR2 is untouched during Xfr & Y, so last-slice lds_barrier() is deferred until right before sR2 write!
@@ -415,11 +414,11 @@ __global__ void __launch_bounds__(256)
             const float dap      = bf2f(static_cast<uint16_t>(bits));
             const float gg       = Gm[it][e] * krr * sKr[c];
             rb                  += dap * gg;
-            float cw             = dap * betar * gg;  // column partial: sum over rows (lo) and waves
-            cw                  += __shfl_xor(cw, 1);
-            cw                  += __shfl_xor(cw, 2);
-            cw                  += __shfl_xor(cw, 4);
-            cw                  += __shfl_xor(cw, 8);
+            float cw             = dap * betar * gg;  // column partial: 1-cycle ds_swizzle_b32 over lo=0..15
+            cw                  += shfl_xor_swz<1>(cw);
+            cw                  += shfl_xor_swz<2>(cw);
+            cw                  += shfl_xor_swz<4>(cw);
+            cw                  += shfl_xor_swz<8>(cw);
             if (lo == 0) sCol[wave * 64 + c] = cw;
         }
     }
@@ -433,15 +432,15 @@ __global__ void __launch_bounds__(256)
         const uint2 t1     = *reinterpret_cast<const uint2*>(sR1 + r * ST + x0);
         const float4 bx    = *reinterpret_cast<const float4*>(sBeta + x0);
         const float bxv[4] = {bx.x, bx.y, bx.z, bx.w};
-        unsigned m4[4];
+        float m4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const unsigned w1 = (s >> 1) == 0 ? t1.x : t1.y;
             const float d1    = bf2f(static_cast<uint16_t>((w1 >> (16 * (s & 1))) & 0xffffu));
             const float d2    = bf2f(sR1[(x0 + s) * ST + r]);
-            m4[s]             = f2bf((betar * d1 + bxv[s] * d2) * sKr[x0 + s]);
+            m4[s]             = (betar * d1 + bxv[s] * d2) * sKr[x0 + s];
         }
-        Mfr[ks] = pk4(pack2(m4[0], m4[1]), pack2(m4[2], m4[3]));
+        Mfr[ks] = pk4(f2bf2(m4[0], m4[1]), f2bf2(m4[2], m4[3]));
     }
     // per-row scalars (valid in the hq == 0 lanes, used there)
     if (hq == 0) {
@@ -497,15 +496,14 @@ __global__ void __launch_bounds__(256)
                 unsigned o[4];
 #pragma unroll
                 for (int e2 = 0; e2 < 4; ++e2) {
-                    unsigned h2v[2];
+                    float fv[2];
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const int e = 2 * e2 + j;
-                        const float tot = bf2f(static_cast<uint16_t>(elem(dki[s][m], e))) + dkacc[s][m][e] +
-                                          ch[2 * m + (e >> 2)][e & 3];
-                        h2v[j] = f2bf(tot);
+                        fv[j] = bf2f(static_cast<uint16_t>(elem(dki[s][m], e))) + dkacc[s][m][e] +
+                                ch[2 * m + (e >> 2)][e & 3];
                     }
-                    o[e2] = pack2(h2v[0], h2v[1]);
+                    o[e2] = f2bf2(fv[0], fv[1]);
                 }
                 *reinterpret_cast<uint4*>(dga_b(dkoB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64))) =
                     make_uint4(o[0], o[1], o[2], o[3]);
@@ -523,14 +521,14 @@ __global__ void __launch_bounds__(256)
                 unsigned o[4];
 #pragma unroll
                 for (int e2 = 0; e2 < 4; ++e2) {
-                    unsigned h2v[2];
+                    float fv[2];
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const int e     = 2 * e2 + j;
                         const float kv  = bf2f(static_cast<uint16_t>(elem(kreg[s][m], e)));
-                        h2v[j]          = f2bf(krr * dkacc[s][m][e] - kr3d * kv);
+                        fv[j]           = krr * dkacc[s][m][e] - kr3d * kv;
                     }
-                    o[e2] = pack2(h2v[0], h2v[1]);
+                    o[e2] = f2bf2(fv[0], fv[1]);
                 }
                 *reinterpret_cast<uint4*>(dga_b(dkoB, offHVK_b + static_cast<uint32_t>(s * 128 + m * 64))) =
                     make_uint4(o[0], o[1], o[2], o[3]);
@@ -601,7 +599,7 @@ __global__ void __launch_bounds__(256)
     if (active) {
         unsigned o[4];
 #pragma unroll
-        for (int e2 = 0; e2 < 4; ++e2) o[e2] = pack2(f2bf(acc[2 * e2]), f2bf(acc[2 * e2 + 1]));
+        for (int e2 = 0; e2 < 4; ++e2) o[e2] = f2bf2(acc[2 * e2], acc[2 * e2 + 1]);
         *reinterpret_cast<uint4*>(out + (t * H + hk) * K + 8 * c) = make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
@@ -637,7 +635,7 @@ __global__ void __launch_bounds__(256)
         unsigned o[4];
 #pragma unroll
         for (int e2 = 0; e2 < 4; ++e2) {
-            o[e2] = pack2(f2bf(r * dv[2 * e2] - r3d * xv[2 * e2]), f2bf(r * dv[2 * e2 + 1] - r3d * xv[2 * e2 + 1]));
+            o[e2] = f2bf2(r * dv[2 * e2] - r3d * xv[2 * e2], r * dv[2 * e2 + 1] - r3d * xv[2 * e2 + 1]);
         }
         *reinterpret_cast<uint4*>(dx + tok * K + 8 * c) = make_uint4(o[0], o[1], o[2], o[3]);
     }
