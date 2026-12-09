@@ -35,6 +35,8 @@ from ._flash_train_torch import (
     h_aggregate_fwd as _h_aggregate_fwd,
     h_post_bda_bwd as _h_post_bda_bwd,
     h_post_bda_fwd as _h_post_bda_fwd,
+    mhc_pre_bwd_accum as _mhc_pre_bwd_accum,
+    mhc_pre_fwd as _mhc_pre_fwd,
     proj_rms_bwd as _proj_rms_bwd,
     proj_rms_compute_h_bwd as _proj_rms_compute_h_bwd,
     proj_rms_compute_h_fwd as _proj_rms_compute_h_fwd,
@@ -312,6 +314,237 @@ def fused_proj_rms_compute_h(
     )
 
 
+class MHCState:
+    """Opaque cross-sublayer state handed from ``fused_mhc_pre`` to ``fused_mhc_post``."""
+
+    __slots__ = ("post_token", "residual", "h_post", "h_res", "_post_grads_box")
+
+    def __init__(
+        self,
+        post_token: Tensor,
+        residual: Tensor,
+        h_post: Tensor,
+        h_res: Tensor,
+        post_grads_box: list,
+    ) -> None:
+        self.post_token = post_token
+        self.residual = residual
+        self.h_post = h_post
+        self.h_res = h_res
+        self._post_grads_box = post_grads_box
+
+
+class FusedMHCPre(torch.autograd.Function):
+    """Cross-op fused mHC pre-sublayer (proj_rms_compute_h + sinkhorn + h_aggregate).
+
+    Preserves the arbitrary Megatron sublayer boundary: callers run any Attention
+    or MLP on ``aggregate``, then pass ``(update, state, output_bias)`` into
+    ``FusedMHCPost`` / ``fused_mhc_post``. During backward, ``FusedMHCPost`` runs
+    first (ordered by ``post_token``) and hands its ``grad_residual`` directly to
+    ``FusedMHCPre.backward`` for in-place accumulation of ``dx_agg + dx_proj + dx_rms``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: Tensor,
+        weight: Tensor,
+        alpha_pre: Tensor,
+        alpha_post: Tensor,
+        alpha_res: Tensor,
+        bias: Tensor,
+        num_iterations: int,
+        eps: float,
+        compute_h_eps: float,
+        sinkhorn_eps: float,
+        mode: int,
+        post_grads_box: list,
+    ):
+        agg, h_pre, h_post, h_res, m_init, proj, r = _mhc_pre_fwd(
+            x=residual,
+            weight=weight,
+            alpha_pre=alpha_pre,
+            alpha_post=alpha_post,
+            alpha_res=alpha_res,
+            bias=bias,
+            num_iterations=int(num_iterations),
+            eps=float(eps),
+            compute_h_eps=float(compute_h_eps),
+            sinkhorn_eps=float(sinkhorn_eps),
+            mode=int(mode),
+        )
+        post_token = residual.new_empty((1,), dtype=torch.float32)
+        ctx.mark_non_differentiable(h_post, h_res)
+        ctx.save_for_backward(
+            residual, weight, alpha_pre, alpha_post, alpha_res, h_pre, h_post, m_init, proj, r
+        )
+        ctx.bias_dtype = bias.dtype
+        ctx.num_iterations = int(num_iterations)
+        ctx.eps = float(eps)
+        ctx.compute_h_eps = float(compute_h_eps)
+        ctx.sinkhorn_eps = float(sinkhorn_eps)
+        ctx.mode = int(mode)
+        ctx.post_grads_box = post_grads_box
+        return agg, post_token, h_post, h_res
+
+    @staticmethod
+    def backward(ctx, grad_agg: Tensor, _grad_token: Optional[Tensor], _unused_ho, _unused_hr):
+        (
+            residual,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            h_pre,
+            h_post,
+            m_init,
+            proj,
+            r,
+        ) = ctx.saved_tensors
+        stashed = ctx.post_grads_box[0]
+        ctx.post_grads_box[0] = None
+        if stashed is not None:
+            dx_post, grad_h_res, grad_h_post = stashed
+        else:
+            dx_post = None
+            grad_h_post = torch.zeros_like(h_post)
+            grad_h_res = torch.zeros_like(m_init)
+        dx_out, grad_w, grad_alpha, grad_bias = _mhc_pre_bwd_accum(
+            grad_agg=grad_agg.contiguous(),
+            grad_h_post=grad_h_post,
+            grad_h_res=grad_h_res,
+            x=residual,
+            weight=weight,
+            alpha_pre=alpha_pre,
+            alpha_post=alpha_post,
+            alpha_res=alpha_res,
+            h_pre=h_pre,
+            h_post=h_post,
+            m_init=m_init,
+            proj=proj,
+            r=r,
+            dx_accum=dx_post,
+            num_iterations=ctx.num_iterations,
+            eps=ctx.eps,
+            compute_h_eps=ctx.compute_h_eps,
+            sinkhorn_eps=ctx.sinkhorn_eps,
+            mode=ctx.mode,
+        )
+        return (
+            dx_out,
+            grad_w,
+            grad_alpha[0].reshape(alpha_pre.shape).to(alpha_pre.dtype),
+            grad_alpha[1].reshape(alpha_post.shape).to(alpha_post.dtype),
+            grad_alpha[2].reshape(alpha_res.shape).to(alpha_res.dtype),
+            grad_bias.to(ctx.bias_dtype),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class FusedMHCPost(torch.autograd.Function):
+    """Post-sublayer residual mixing paired with ``FusedMHCPre``.
+
+    Uses FP32 ``h_res`` / ``h_post`` directly (avoiding BF16 casts) and hands
+    ``(grad_residual, grad_h_res, grad_h_post)`` back to ``FusedMHCPre.backward``
+    so the residual gradient is accumulated in-place without extra memory or add kernels.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        update: Tensor,
+        post_token: Tensor,
+        output_bias: Optional[Tensor],
+        residual: Tensor,
+        h_post: Tensor,
+        h_res: Tensor,
+        post_grads_box: list,
+    ) -> Tensor:
+        output = _h_post_bda_fwd(
+            h_res=h_res,
+            residual=residual,
+            h_post=h_post,
+            x=update,
+            bias=None if output_bias is None else output_bias.float().contiguous(),
+        )
+        ctx.save_for_backward(h_res, residual, h_post, update, output_bias)
+        ctx.post_grads_box = post_grads_box
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        h_res, residual, h_post, update, output_bias = ctx.saved_tensors
+        grad_residual, grad_update, grad_h_res, grad_h_post, grad_bias = _h_post_bda_bwd(
+            grad_output=grad_output.contiguous(),
+            residual=residual,
+            x=update,
+            h_res=h_res,
+            h_post=h_post,
+            bias=None if output_bias is None else output_bias.float().contiguous(),
+            want_bias_gradient=False,
+            bias_from_stored_x=True,
+        )
+        if output_bias is not None:
+            grad_bias = grad_bias.to(output_bias.dtype)
+        ctx.post_grads_box[0] = (grad_residual, grad_h_res, grad_h_post)
+        post_token_grad = grad_output.new_empty((1,), dtype=torch.float32)
+        return grad_update, post_token_grad, grad_bias, None, None, None, None
+
+
+def fused_mhc_pre(
+    residual: Tensor,
+    weight: Tensor,
+    alpha_pre: Tensor,
+    alpha_post: Tensor,
+    alpha_res: Tensor,
+    bias: Tensor,
+    num_iterations: int = 20,
+    eps: float = 1e-6,
+    compute_h_eps: float = 1e-6,
+    sinkhorn_eps: float = 1e-6,
+    mode: int = 0,
+) -> Tuple[Tensor, MHCState]:
+    """Cross-op fused mHC pre-sublayer returning ``(aggregate, state)``."""
+    post_grads_box: list = [None]
+    agg, post_token, h_post, h_res = FusedMHCPre.apply(
+        residual,
+        weight,
+        alpha_pre,
+        alpha_post,
+        alpha_res,
+        bias,
+        num_iterations,
+        eps,
+        compute_h_eps,
+        sinkhorn_eps,
+        mode,
+        post_grads_box,
+    )
+    return agg, MHCState(post_token, residual, h_post, h_res, post_grads_box)
+
+
+def fused_mhc_post(
+    update: Tensor,
+    state: MHCState,
+    output_bias: Optional[Tensor] = None,
+) -> Tensor:
+    """Cross-op fused mHC post-sublayer consuming ``(update, state, output_bias)``."""
+    return FusedMHCPost.apply(
+        update,
+        state.post_token,
+        output_bias,
+        state.residual,
+        state.h_post,
+        state.h_res,
+        state._post_grads_box,
+    )
+
+
 def is_hip_available() -> bool:
     """Return True: the mHC operators are served by the ported HCU kernels."""
     return True
@@ -321,11 +554,16 @@ __all__ = [
     "FusedHAggregate",
     "FusedHAggregateInto",
     "FusedHPostBDA",
+    "FusedMHCPost",
+    "FusedMHCPre",
     "FusedProjRms",
     "FusedProjRmsComputeH",
     "FusedSinkhorn",
+    "MHCState",
     "fused_h_aggregate",
     "fused_h_post_bda",
+    "fused_mhc_post",
+    "fused_mhc_pre",
     "fused_proj_rms",
     "fused_proj_rms_compute_h",
     "fused_sinkhorn",

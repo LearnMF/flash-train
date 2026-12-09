@@ -27,6 +27,31 @@
 
 #include "kda_bridge.h"
 
+extern "C" {
+int ftrainMhcPreFwdEligible(int64_t M, int64_t n, int64_t C, int num_iterations,
+                            const void* x, const void* agg, int mode);
+uint64_t ftrainMhcPreFwdWorkspaceBytes(int64_t M, int64_t n, int64_t C, int mode);
+unsigned char ftrainMhcPreFwd(
+    const void* x, const float* weight, const float* alpha_pre, const float* alpha_post,
+    const float* alpha_res, const float* bias, void* agg_out, float* h_pre_out,
+    float* h_post_out, float* h_res_out, float* m_init_out, float* proj_out, float* r_out,
+    int64_t M, int64_t n, int64_t C, int num_iterations,
+    float eps, float compute_h_eps, float sinkhorn_eps, int mode,
+    void* workspace, uint64_t workspace_bytes, void* stream);
+int ftrainMhcPreBwdEligible(int64_t M, int64_t n, int64_t C, int num_iterations,
+                            const void* x, const void* grad_agg, const void* dx_out, int mode);
+uint64_t ftrainMhcPreBwdWorkspaceBytes(int64_t M, int64_t n, int64_t C, int mode);
+unsigned char ftrainMhcPreBwdAccum(
+    const void* grad_agg, const float* grad_h_post, const float* grad_h_res,
+    const void* x, const float* weight, const float* alpha_pre, const float* alpha_post,
+    const float* alpha_res, const float* h_pre, const float* h_post, const float* m_init,
+    const float* proj, const float* r, const void* dx_accum_in, void* dx_out,
+    float* grad_weight_out, float* grad_alpha_out, float* grad_bias_out,
+    int64_t M, int64_t n, int64_t C, int num_iterations,
+    float eps, float compute_h_eps, float sinkhorn_eps, int mode,
+    void* workspace, uint64_t workspace_bytes, void* stream);
+}
+
 namespace flash_train_torch {
 
 // Defined in flash_train_torch_capi.cpp. Plain pointer and integer types keep
@@ -1187,14 +1212,7 @@ at::Tensor hAggregateFwd(const at::Tensor& x, const at::Tensor& h_pre,
                                                     ? std::nullopt
                                                     : std::optional<c10::Device>(device));
     const at::Tensor aggregated = out ? *out : allocatePrivateKernelBuffer(shape, x.options());
-    at::Tensor widened_mapping;
-    if (bf16_mapping) {
-        const char* arch = at::cuda::getDeviceProperties(x.get_device())->gcnArchName;
-        if (std::strncmp(arch, "gfx938", 6) != 0 || (arch[6] != '\0' && arch[6] != ':')) {
-            widened_mapping = h_pre.to(at::kFloat);
-        }
-    }
-    const auto& mapping = widened_mapping.defined() ? widened_mapping : h_pre;
+    const auto& mapping = h_pre;
     const auto x_dims     = x.sizes();
     const auto h_pre_dims = mapping.sizes();
     TORCH_CHECK(aggregated.device() == x.device(), "all operands must be on the same device");
@@ -2700,6 +2718,200 @@ std::vector<at::Tensor> kdaBackward(const at::Tensor& d_o, const std::optional<a
     return {dq, dk, dv, dg, dbeta, da_log, ddt_bias, dh0, workspace, dqk};
 }
 
+// ------------------------------------------------------------------ Cross-op Fused mHC
+int resolveMhcFusedMode(int mode) {
+    if (mode != 0) return mode;
+    if (const char* env = std::getenv("FTRAIN_MHC_FUSED_MODE")) {
+        const int parsed = std::atoi(env);
+        if (parsed >= 0 && parsed <= 3) return parsed;
+    }
+    return 0;
+}
+
+std::vector<at::Tensor> mhcPreFwd(const at::Tensor& x, const at::Tensor& weight,
+                                  const at::Tensor& alpha_pre, const at::Tensor& alpha_post,
+                                  const at::Tensor& alpha_res, const at::Tensor& bias,
+                                  std::int64_t num_iterations, double eps, double compute_h_eps,
+                                  double sinkhorn_eps, int mode) {
+    checkDeviceTensor(x, "x");
+    const c10::OptionalDeviceGuard device_guard(
+        c10::impl::VirtualGuardImpl(x.device().type()).getDevice() == x.device()
+            ? std::nullopt
+            : std::optional<c10::Device>(x.device()));
+    checkDeviceTensor(weight, "weight");
+    checkDeviceTensor(alpha_pre, "alpha_pre");
+    checkDeviceTensor(alpha_post, "alpha_post");
+    checkDeviceTensor(alpha_res, "alpha_res");
+    checkDeviceTensor(bias, "bias");
+    TORCH_CHECK(x.dim() >= 3, "mhc_pre_fwd expects x with rank >= 3 (..., n, C)");
+    const at::Tensor x_c = x.contiguous();
+    const at::Tensor w_c = weight.contiguous();
+    const at::Tensor ap_c = alpha_pre.to(at::kFloat).contiguous();
+    const at::Tensor ao_c = alpha_post.to(at::kFloat).contiguous();
+    const at::Tensor ar_c = alpha_res.to(at::kFloat).contiguous();
+    const at::Tensor b_c = bias.to(at::kFloat).contiguous();
+
+    const std::int64_t n = x_c.size(-2);
+    const std::int64_t C = x_c.size(-1);
+    const std::int64_t K = n * C;
+    const std::int64_t M = x_c.numel() / K;
+    const std::int64_t out_n = n * n + 2 * n;
+    TORCH_CHECK(w_c.dim() == 2 && w_c.size(0) == out_n && w_c.size(1) == K,
+                "mhc_pre_fwd weight shape mismatch");
+    const int eff_mode = resolveMhcFusedMode(mode);
+
+    std::vector<std::int64_t> lead_shape(x_c.sizes().begin(), x_c.sizes().end() - 2);
+    auto make_shape = [&](std::initializer_list<std::int64_t> tail) {
+        std::vector<std::int64_t> s = lead_shape;
+        s.insert(s.end(), tail.begin(), tail.end());
+        return s;
+    };
+
+    if (x_c.scalar_type() == at::kBFloat16 && w_c.scalar_type() == at::kFloat) {
+        at::Tensor agg = torch::empty(make_shape({C}), x_c.options());
+        if (ftrainMhcPreFwdEligible(M, n, C, static_cast<int>(num_iterations),
+                                    x_c.data_ptr(), agg.data_ptr(), eff_mode)) {
+            const auto fopt = x_c.options().dtype(at::kFloat);
+            at::Tensor h_pre = torch::empty(make_shape({n}), fopt);
+            at::Tensor h_post = torch::empty(make_shape({n}), fopt);
+            at::Tensor h_res = torch::empty(make_shape({n, n}), fopt);
+            at::Tensor m_init = torch::empty(make_shape({n, n}), fopt);
+            at::Tensor proj = torch::empty({M, out_n}, fopt);
+            at::Tensor r = torch::empty({M}, fopt);
+            const std::uint64_t ws_bytes = ftrainMhcPreFwdWorkspaceBytes(M, n, C, eff_mode);
+            at::Tensor ws = torch::empty({static_cast<std::int64_t>(ws_bytes)}, x_c.options().dtype(at::kByte));
+            const unsigned char status = ftrainMhcPreFwd(
+                x_c.data_ptr(), w_c.data_ptr<float>(), ap_c.data_ptr<float>(),
+                ao_c.data_ptr<float>(), ar_c.data_ptr<float>(), b_c.data_ptr<float>(),
+                agg.data_ptr(), h_pre.data_ptr<float>(), h_post.data_ptr<float>(),
+                h_res.data_ptr<float>(), m_init.data_ptr<float>(), proj.data_ptr<float>(),
+                r.data_ptr<float>(), M, n, C, static_cast<int>(num_iterations),
+                static_cast<float>(eps), static_cast<float>(compute_h_eps),
+                static_cast<float>(sinkhorn_eps), eff_mode,
+                ws.data_ptr(), ws_bytes, currentHipStream());
+            TORCH_CHECK(status == 0, "flash_train.torch.mhc_pre_fwd failed with status ",
+                        static_cast<unsigned int>(status));
+            return {agg, h_pre, h_post, h_res, m_init, proj, r};
+        }
+    }
+
+    // Universal staged fallback (handles mode == 1, arbitrary N/C/dtypes cleanly).
+    const at::Tensor x_2d = x_c.reshape({M, K});
+    auto prms = projRmsComputeHFwd(x_2d, w_c, ap_c, ao_c, ar_c, b_c, n, eps, compute_h_eps, true);
+    at::Tensor h_pre_2d = prms[0];
+    at::Tensor h_post_2d = prms[1];
+    at::Tensor h_res_logits = prms[2].reshape({M, n, n});
+    at::Tensor r = prms[3];
+    at::Tensor proj = prms[4];
+    auto sk = sinkhornFwd(h_res_logits, num_iterations, sinkhorn_eps);
+    at::Tensor h_res = sk[0].reshape(make_shape({n, n}));
+    at::Tensor m_init = sk[1].reshape(make_shape({n, n}));
+    at::Tensor h_pre = h_pre_2d.reshape(make_shape({n}));
+    at::Tensor h_post = h_post_2d.reshape(make_shape({n}));
+    at::Tensor agg = hAggregateFwd(x_c, h_pre.to(at::kFloat).contiguous(), std::nullopt);
+    return {agg, h_pre, h_post, h_res, m_init, proj, r};
+}
+
+std::vector<at::Tensor> mhcPreBwdAccum(const at::Tensor& grad_agg, const at::Tensor& grad_h_post,
+                                       const at::Tensor& grad_h_res, const at::Tensor& x,
+                                       const at::Tensor& weight, const at::Tensor& alpha_pre,
+                                       const at::Tensor& alpha_post, const at::Tensor& alpha_res,
+                                       const at::Tensor& h_pre, const at::Tensor& h_post,
+                                       const at::Tensor& m_init, const at::Tensor& proj,
+                                       const at::Tensor& r, const std::optional<at::Tensor>& dx_accum,
+                                       std::int64_t num_iterations, double eps, double compute_h_eps,
+                                       double sinkhorn_eps, int mode) {
+    checkDeviceTensor(x, "x");
+    const c10::OptionalDeviceGuard device_guard(
+        c10::impl::VirtualGuardImpl(x.device().type()).getDevice() == x.device()
+            ? std::nullopt
+            : std::optional<c10::Device>(x.device()));
+    checkDeviceTensor(grad_agg, "grad_agg");
+    checkDeviceTensor(grad_h_post, "grad_h_post");
+    checkDeviceTensor(grad_h_res, "grad_h_res");
+    checkDeviceTensor(weight, "weight");
+    const at::Tensor x_c = x.contiguous();
+    const at::Tensor ga_c = grad_agg.contiguous();
+    const at::Tensor w_c = weight.contiguous();
+    const at::Tensor ap_c = alpha_pre.to(at::kFloat).contiguous();
+    const at::Tensor ao_c = alpha_post.to(at::kFloat).contiguous();
+    const at::Tensor ar_c = alpha_res.to(at::kFloat).contiguous();
+    const at::Tensor gho_c = grad_h_post.to(at::kFloat).contiguous();
+    const at::Tensor ghr_c = grad_h_res.to(at::kFloat).contiguous();
+    const at::Tensor hp_c = h_pre.to(at::kFloat).contiguous();
+    const at::Tensor ho_c = h_post.to(at::kFloat).contiguous();
+    const at::Tensor mi_c = m_init.to(at::kFloat).contiguous();
+    const at::Tensor proj_c = proj.to(at::kFloat).contiguous();
+    const at::Tensor r_c = r.to(at::kFloat).contiguous();
+
+    const std::int64_t n = x_c.size(-2);
+    const std::int64_t C = x_c.size(-1);
+    const std::int64_t K = n * C;
+    const std::int64_t M = x_c.numel() / K;
+    const std::int64_t out_n = n * n + 2 * n;
+    const int eff_mode = resolveMhcFusedMode(mode);
+
+    const bool has_accum = dx_accum.has_value() && dx_accum->defined();
+    at::Tensor dx_out;
+    const void* dx_in_ptr = nullptr;
+    if (has_accum) {
+        TORCH_CHECK(dx_accum->sizes() == x_c.sizes() && dx_accum->scalar_type() == x_c.scalar_type(),
+                    "mhc_pre_bwd_accum dx_accum must match x shape and dtype");
+        dx_out = dx_accum->is_contiguous() ? *dx_accum : dx_accum->contiguous();
+        dx_in_ptr = dx_out.data_ptr();
+    } else {
+        dx_out = torch::empty_like(x_c);
+    }
+
+    if (x_c.scalar_type() == at::kBFloat16 && ga_c.scalar_type() == at::kBFloat16 &&
+        w_c.scalar_type() == at::kFloat) {
+        if (ftrainMhcPreBwdEligible(M, n, C, static_cast<int>(num_iterations),
+                                    x_c.data_ptr(), ga_c.data_ptr(), dx_out.data_ptr(), eff_mode)) {
+            const auto fopt = x_c.options().dtype(at::kFloat);
+            at::Tensor grad_w = torch::empty_like(w_c);
+            at::Tensor grad_alpha = torch::empty({3}, fopt);
+            at::Tensor grad_bias = torch::empty({out_n}, fopt);
+            const std::uint64_t ws_bytes = ftrainMhcPreBwdWorkspaceBytes(M, n, C, eff_mode);
+            at::Tensor ws = torch::empty({static_cast<std::int64_t>(ws_bytes)}, x_c.options().dtype(at::kByte));
+            const unsigned char status = ftrainMhcPreBwdAccum(
+                ga_c.data_ptr(), gho_c.data_ptr<float>(), ghr_c.data_ptr<float>(),
+                x_c.data_ptr(), w_c.data_ptr<float>(), ap_c.data_ptr<float>(),
+                ao_c.data_ptr<float>(), ar_c.data_ptr<float>(), hp_c.data_ptr<float>(),
+                ho_c.data_ptr<float>(), mi_c.data_ptr<float>(), proj_c.data_ptr<float>(),
+                r_c.data_ptr<float>(), dx_in_ptr, dx_out.data_ptr(),
+                grad_w.data_ptr<float>(), grad_alpha.data_ptr<float>(),
+                grad_bias.data_ptr<float>(), M, n, C, static_cast<int>(num_iterations),
+                static_cast<float>(eps), static_cast<float>(compute_h_eps),
+                static_cast<float>(sinkhorn_eps), eff_mode,
+                ws.data_ptr(), ws_bytes, currentHipStream());
+            TORCH_CHECK(status == 0, "flash_train.torch.mhc_pre_bwd_accum failed with status ",
+                        static_cast<unsigned int>(status));
+            return {dx_out, grad_w, grad_alpha, grad_bias};
+        }
+    }
+
+    // Universal staged fallback.
+    const auto state_dtype = at::promote_types(x_c.scalar_type(), w_c.scalar_type());
+    auto agg_b = hAggregateBwd(ga_c, x_c, hp_c.to(state_dtype));
+    at::Tensor dx_agg = agg_b[0];
+    at::Tensor grad_h_pre = agg_b[1].to(state_dtype).reshape({M, n});
+    at::Tensor grad_h_res_logits = sinkhornBwd(ghr_c.reshape({M, n, n}), mi_c.reshape({M, n, n}),
+                                               num_iterations, sinkhorn_eps).to(state_dtype).reshape({M, n * n});
+    at::Tensor grad_r = torch::zeros({M, 1}, r_c.options().dtype(state_dtype));
+    auto prms_b = projRmsComputeHBwd(grad_h_pre, gho_c.to(state_dtype).reshape({M, n}), grad_h_res_logits, grad_r,
+                                     hp_c.to(state_dtype).reshape({M, n}), ho_c.to(state_dtype).reshape({M, n}),
+                                     proj_c.to(state_dtype).reshape({M, out_n}), r_c.to(state_dtype).reshape({M, 1}),
+                                     x_c.reshape({M, K}), w_c, ap_c, ao_c, ar_c, n, eps, compute_h_eps);
+    at::Tensor dx_proj = prms_b[0].reshape(x_c.sizes());
+    if (has_accum) {
+        dx_out.add_(dx_agg);
+        dx_out.add_(dx_proj);
+    } else {
+        dx_out = dx_agg + dx_proj;
+    }
+    return {dx_out, prms_b[1], prms_b[2], prms_b[3]};
+}
+
 }  // namespace
 
 void bindGdn(py::module_& m);
@@ -2810,6 +3022,23 @@ PYBIND11_MODULE(_flash_train_torch, m) {
 
     m.def("sinkhorn_fwd", &sinkhornFwd, "Sinkhorn-Knopp projection plus its FP32 backward state", py::arg("logits"),
           py::arg("num_iterations"), py::arg("eps") = 1e-6);
+
+    m.def("mhc_pre_fwd", &mhcPreFwd,
+          "Cross-op fused mHC pre-sublayer forward (proj_rms_compute_h + sinkhorn + h_aggregate)",
+          py::arg("x"), py::arg("weight"), py::arg("alpha_pre"), py::arg("alpha_post"),
+          py::arg("alpha_res"), py::arg("bias"), py::arg("num_iterations") = 20,
+          py::arg("eps") = 1e-6, py::arg("compute_h_eps") = 1e-6, py::arg("sinkhorn_eps") = 1e-6,
+          py::arg("mode") = 0);
+
+    m.def("mhc_pre_bwd_accum", &mhcPreBwdAccum,
+          "Cross-op fused mHC pre-sublayer backward with optional in-place dx accumulation",
+          py::arg("grad_agg"), py::arg("grad_h_post"), py::arg("grad_h_res"),
+          py::arg("x"), py::arg("weight"), py::arg("alpha_pre"), py::arg("alpha_post"),
+          py::arg("alpha_res"), py::arg("h_pre"), py::arg("h_post"), py::arg("m_init"),
+          py::arg("proj"), py::arg("r"), py::arg("dx_accum") = std::nullopt,
+          py::arg("num_iterations") = 20, py::arg("eps") = 1e-6,
+          py::arg("compute_h_eps") = 1e-6, py::arg("sinkhorn_eps") = 1e-6,
+          py::arg("mode") = 0);
 
     m.def("sparse_attn_bwd", &sparseAttnBwd, "Sparse attention backward", py::arg("q"), py::arg("kv"), py::arg("out"),
           py::arg("dout"), py::arg("lse"), py::arg("attn_sink"), py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0,

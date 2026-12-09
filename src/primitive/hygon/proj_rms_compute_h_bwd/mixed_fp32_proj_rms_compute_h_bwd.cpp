@@ -297,6 +297,12 @@ void MixedFp32ProjRmsComputeHBwdBase<Implementation>::configure(const ProjRmsCom
         ordered_ = ordered_ || (x_type_ == FTRAIN_NUMERIC_TYPE_BF16 && weight_type_ == FTRAIN_NUMERIC_TYPE_FP32 &&
                                 num_streams_ == 4 && (short_grid || packed_mid_grid || training_grid || long_grid) &&
                                 proj_rms_compute_h_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx938"}));
+        // On gfx936, ordered scalar partials also eliminate the two hipMemsetAsync calls
+        // and the high-contention LDS/global atomics in the PREPARE kernel.
+        ordered_ = ordered_ || (x_type_ == FTRAIN_NUMERIC_TYPE_BF16 && weight_type_ == FTRAIN_NUMERIC_TYPE_FP32 &&
+                                rows_ >= 512 && outputs_ > 0 && outputs_ <= 32 &&
+                                reduction_ >= 4096 && reduction_ % 256 == 0 &&
+                                proj_rms_compute_h_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"}));
     }
     // The kernel's float scratch scales with the problem; the Primitive owns
     // it so the launch stays free of allocator calls (and graph-capturable).

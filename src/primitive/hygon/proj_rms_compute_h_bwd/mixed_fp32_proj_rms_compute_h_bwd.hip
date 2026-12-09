@@ -1093,6 +1093,216 @@ __global__ __launch_bounds__(256) void proj_rms_ch_grad_w_compact(
 #endif
 }
 
+// Single-pass fused grad_w + grad_x kernel for BF16 X / FP32 W / FP32 state.
+// Reads X[M, K] ONCE from HBM (saving ~134 MB/step at 4K, ~1.07 GB at 32K),
+// computes grad_w_partials[4, N, K] via FP32 16x16x8 MMAC, and immediately
+// computes grad_x = score_grad @ W + radial * X via FP32 MMAC + ds_bpermute
+// (zero out_lds!) while X is still hot in LDS.
+template<bool FIXED_GLM, bool PAD_ROWS = false>
+__global__ __launch_bounds__(256) void proj_rms_ch_grad_wx_fused(
+    const __hip_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ score_grad,
+    const float* __restrict__ rpr,
+    const float* __restrict__ gr_h,
+    const float* __restrict__ rms,
+    const float* __restrict__ rms_grad,
+    __hip_bfloat16* __restrict__ grad_x,
+    float* __restrict__ grad_w_partials,
+    int split_rows, int rows, int outputs, int reduction_size)
+{
+#if defined(__gfx936__) || defined(__gfx938__)
+    const int K = FIXED_GLM ? 16384 : reduction_size;
+    const int N = FIXED_GLM ? 24 : outputs;
+    constexpr int MStep = 32;
+    constexpr int GP_T_STRIDE = 34;  // 32 + 2 pad -> bank-conflict-free ds_read_b64
+    constexpr int NP = FIXED_GLM ? 3 : 4;
+    using Words2 = unsigned __attribute__((ext_vector_type(2)));
+    using Words4 = unsigned __attribute__((ext_vector_type(4)));
+    using Floats4 = float __attribute__((ext_vector_type(4)));
+
+    __shared__ __align__(16) float gp_t[2][32 * GP_T_STRIDE];
+    __shared__ __align__(16) float rad_lds[2][MStep];
+    __shared__ __align__(16) uint16_t x_lds[2][4][MStep * 16];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int col_w = blockIdx.x * 64 + wave * 16;
+    const int row_begin = blockIdx.y * split_rows;
+    const int steps = split_rows / MStep;
+
+    // Preload permuted W[N, 16] into matrix_b fragments so ds_bpermute reads
+    // 4 contiguous output columns directly without any out_lds round-trip.
+    DUFragment<matrix_b, 16, 16, 8, float, row_major> w_frag[NP];
+    const int w_r_base = (lane >> 4) << 1;
+    const int j_lane = lane & 15;
+    const int w_c = col_w + ((j_lane & 3) << 2) + (j_lane >> 2);
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        const int n0 = p * 8 + w_r_base;
+        w_frag[p].x[0] = (FIXED_GLM || n0 < N) ? weight[size_t(n0) * K + w_c] : 0.0f;
+        w_frag[p].x[1] = (FIXED_GLM || n0 + 1 < N) ? weight[size_t(n0 + 1) * K + w_c] : 0.0f;
+    }
+
+    DUFragment<accumulator, 16, 16, 8, float> gw_acc[2][2];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) du_fill_fragment(gw_acc[m][nt], 0.0f);
+
+    const int s_row = tid >> 3;        // 0..31
+    const int s_col = (tid & 7) << 2;  // 0, 4, ..., 28
+    const int x_row = lane >> 1;       // 0..31
+    const int x_col = (lane & 1) << 3; // 0 or 8
+
+    struct Panel {
+        Floats4 gp;
+        Words4 x;
+        float rv, inv_r, rg, grh;
+    };
+
+    const auto load_panel = [&](int step) {
+        Panel p{};
+        const int first = row_begin + step * MStep;
+        if (s_col < N && (!PAD_ROWS || first + s_row < rows)) {
+            p.gp = *reinterpret_cast<const Floats4*>(score_grad + size_t(first + s_row) * N + s_col);
+        }
+        if (tid < MStep && (!PAD_ROWS || first + tid < rows)) {
+            const int r_idx = first + tid;
+            p.rv = rms[r_idx];
+            p.inv_r = rpr[r_idx];
+            p.rg = rms_grad[r_idx];
+            p.grh = gr_h[r_idx];
+        }
+        if (!PAD_ROWS || first + x_row < rows) {
+            p.x = *reinterpret_cast<const Words4*>(x + size_t(first + x_row) * K + col_w + x_col);
+        }
+        return p;
+    };
+
+    const auto publish_panel = [&](int slot, const Panel& p) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            gp_t[slot][(s_col + i) * GP_T_STRIDE + s_row] = p.gp[i];
+        }
+        if (tid < MStep) {
+            rad_lds[slot][tid] = p.rv > 0.0f ? (p.rg - p.grh * p.inv_r * p.inv_r) / (float(K) * p.rv) : 0.0f;
+        }
+        *reinterpret_cast<Words4*>(&x_lds[slot][wave][x_row * 16 + x_col]) = p.x;
+    };
+
+    const int br_base = (lane >> 4) << 1;
+    const int bc = lane & 15;
+    const int bc_even = bc & ~1;
+    const int bc_shift = (bc & 1) ? 0 : 16;
+    const int r_dst = lane >> 2;
+    const int g_dst = lane & 3;
+    const int src_lane = r_dst + 16 * g_dst;
+
+    const auto bperm = [&](float v) {
+        const unsigned bits = __float_as_uint(v);
+#if defined(__gfx936__)
+        return __uint_as_float(__builtin_amdgcn_ds_bpermute(src_lane * 4, bits));
+#else
+        const unsigned lo = __builtin_amdgcn_ds_bpermute((src_lane & 31) * 4, bits);
+        const unsigned hi = __builtin_amdgcn_ds_bpermute(((src_lane & 31) + 32) * 4, bits);
+        return __uint_as_float((src_lane & 32) ? hi : lo);
+#endif
+    };
+
+    const auto compute_and_store = [&](int slot, int step) {
+        const int first = row_begin + step * MStep;
+        const uint16_t* xw = x_lds[slot][wave];
+        const float* gpt = gp_t[slot];
+
+        // 1) grad_w += gp^T @ X
+#pragma unroll
+        for (int m8 = 0; m8 < 4; ++m8) {
+            const int m_off = m8 * 8;
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&xw[(m_off + br_base) * 16 + bc_even]);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&xw[(m_off + br_base + 1) * 16 + bc_even]);
+            DUFragment<matrix_b, 16, 16, 8, float, row_major> bf;
+            bf.x[0] = __uint_as_float((w0 << bc_shift) & 0xffff0000u);
+            bf.x[1] = __uint_as_float((w1 << bc_shift) & 0xffff0000u);
+
+            const float2 a0 = *reinterpret_cast<const float2*>(gpt + bc * GP_T_STRIDE + m_off + br_base);
+            DUFragment<matrix_a, 16, 16, 8, float, row_major> af0;
+            af0.x[0] = a0.x; af0.x[1] = a0.y;
+            du_mma_sync(gw_acc[m8 & 1][0], af0, bf, gw_acc[m8 & 1][0]);
+
+            if (FIXED_GLM || N > 16) {
+                const float2 a1 = *reinterpret_cast<const float2*>(gpt + (16 + bc) * GP_T_STRIDE + m_off + br_base);
+                DUFragment<matrix_a, 16, 16, 8, float, row_major> af1;
+                af1.x[0] = a1.x; af1.x[1] = a1.y;
+                du_mma_sync(gw_acc[m8 & 1][1], af1, bf, gw_acc[m8 & 1][1]);
+            }
+        }
+
+        // 2) grad_x = gp @ W + fused radial * X -> direct Words2 store via ds_bpermute
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+            DUFragment<accumulator, 16, 16, 8, float> gx_acc;
+            du_fill_fragment(gx_acc, 0.0f);
+            const int r_m = rt * 16 + bc;
+#pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                if (!FIXED_GLM && p * 8 >= N) break;
+                const int n0 = p * 8 + br_base;
+                DUFragment<matrix_a, 16, 16, 8, float, row_major> af_gx;
+                af_gx.x[0] = gpt[n0 * GP_T_STRIDE + r_m];
+                af_gx.x[1] = gpt[(n0 + 1) * GP_T_STRIDE + r_m];
+                du_mma_sync(gx_acc, af_gx, w_frag[p], gx_acc);
+            }
+
+            const int r_local = rt * 16 + r_dst;
+            const int r_global = first + r_local;
+            const float rad = rad_lds[slot][r_local];
+            const Words2 xraw = *reinterpret_cast<const Words2*>(&xw[r_local * 16 + g_dst * 4]);
+            __hip_bfloat16 out_bf[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float gv = bperm(gx_acc.x[q]);
+                const unsigned xw_u = xraw[q >> 1];
+                const float xv = (q & 1) ? __uint_as_float(xw_u & 0xffff0000u) : __uint_as_float(xw_u << 16);
+                out_bf[q] = prms_from_float<__hip_bfloat16>(fmaf(rad, xv, gv));
+            }
+            if (!PAD_ROWS || r_global < rows) {
+                Words2 packed;
+                __builtin_memcpy(&packed, out_bf, sizeof(packed));
+                *reinterpret_cast<Words2*>(grad_x + size_t(r_global) * K + col_w + g_dst * 4) = packed;
+            }
+        }
+    };
+
+    if (steps > 0) {
+        publish_panel(0, load_panel(0));
+        __syncthreads();
+#pragma unroll 1
+        for (int step = 0; step + 1 < steps; ++step) {
+            const Panel next = load_panel(step + 1);
+            compute_and_store(step & 1, step);
+            publish_panel((step + 1) & 1, next);
+            __syncthreads();
+        }
+        compute_and_store((steps - 1) & 1, steps - 1);
+    }
+
+    grad_w_partials += size_t(blockIdx.y) * N * K;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int n = nt * 16 + (lane & 15);
+        if (n < N) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int col = col_w + (lane >> 4) + 4 * e;
+                grad_w_partials[size_t(n) * K + col] = gw_acc[0][nt].x[e] + gw_acc[1][nt].x[e];
+            }
+        }
+    }
+#endif
+}
+
 // Reuse the completed split-dW scratch for a private FP32 W permutation.
 // Compute one radial term per input row for the gradient epilogue.
 __global__ void proj_rms_ch_pack_grad_x_weights(
@@ -1365,12 +1575,46 @@ static bool launch_proj_rms_ch_bwd_single_t(hipStream_t stream, const O* grad_h_
             }
         }
         bool split_grad_w = false;
+        bool fused_grad_wx = false;
         if constexpr (use_mma_grad_x && std::is_same<T, __hip_bfloat16>::value && std::is_same<W, float>::value) {
             const bool aligned = ((reinterpret_cast<uintptr_t>(x) |
                                    reinterpret_cast<uintptr_t>(gpv_scr)) & 15) == 0;
+            const bool wx_aligned = aligned &&
+                                    ((reinterpret_cast<uintptr_t>(w) |
+                                      reinterpret_cast<uintptr_t>(grad_x)) & 15) == 0;
             const bool masked = prms_ch_masked_grad_shape(M, N, K);
             split_grad_w = masked || (prms_ch_split_grad_w_shape(M, N, K) && (aligned || M % 128 == 0));
-            if (split_grad_w) {
+            if constexpr (std::is_same<O, float>::value) {
+                if (split_grad_w && !masked && wx_aligned && K % 64 == 0 && N > 0 && N <= 32 && N % 4 == 0) {
+                    fused_grad_wx = true;
+                }
+            }
+            if (fused_grad_wx) {
+                if constexpr (std::is_same<O, float>::value) {
+                    float* partials = alpha_partials + size_t(tiles) * N;
+                    const dim3 grid(K / 64, PRMS_GRAD_W_SPLITS);
+                    constexpr int rows_per_partition_step = 32 * PRMS_GRAD_W_SPLITS;
+                    const int split_rows = ((M - 1) / rows_per_partition_step + 1) * 32;
+                    if (M % rows_per_partition_step != 0) {
+                        hipLaunchKernelGGL((proj_rms_ch_grad_wx_fused<false, true>), grid, 256, 0, stream,
+                                           x, w, gpv_scr, rpr_scr, gr_scr, r_ch, grad_r_ch, grad_x, partials,
+                                           split_rows, M, N, K);
+                    } else if (N == 24 && K == 16384) {
+                        hipLaunchKernelGGL((proj_rms_ch_grad_wx_fused<true, false>), grid, 256, 0, stream,
+                                           x, w, gpv_scr, rpr_scr, gr_scr, r_ch, grad_r_ch, grad_x, partials,
+                                           split_rows, M, N, K);
+                    } else {
+                        hipLaunchKernelGGL((proj_rms_ch_grad_wx_fused<false, false>), grid, 256, 0, stream,
+                                           x, w, gpv_scr, rpr_scr, gr_scr, r_ch, grad_r_ch, grad_x, partials,
+                                           split_rows, M, N, K);
+                    }
+                    const auto status = hipGetLastError();
+                    if (status != hipSuccess)
+                        throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "fused grad-WX launch: %s", hipGetErrorString(status));
+                    hipLaunchKernelGGL(proj_rms_ch_finish_grad_w, dim3((N * K + 255) / 256), 256, 0, stream,
+                                       partials, grad_w, N * K);
+                }
+            } else if (split_grad_w) {
                 float* partials = alpha_partials + size_t(tiles) * N;
                 if (masked) {
                     constexpr size_t gw_lds = 2 * 32 * 42 * sizeof(float) + 2 * 4 * 32 * 16 * sizeof(uint16_t);
@@ -1423,6 +1667,7 @@ static bool launch_proj_rms_ch_bwd_single_t(hipStream_t stream, const O* grad_h_
             }
         }
         if constexpr (use_mma_grad_x) {
+            if (!fused_grad_wx) {
             const auto launch_grad_x = [&] {
                 if constexpr (std::is_same_v<T, __hip_bfloat16> && std::is_same_v<W, float> && std::is_same_v<O, float>) {
                     if (prms_ch_masked_grad_shape(M, N, K)) {
@@ -1494,6 +1739,7 @@ static bool launch_proj_rms_ch_bwd_single_t(hipStream_t stream, const O* grad_h_
             if (status != hipSuccess)
                 throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "mapping grad-X launch: %s",
                                         hipGetErrorString(status));
+            }
         }
         if (ordered) finish_scalars();
         return true;

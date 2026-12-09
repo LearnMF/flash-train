@@ -225,7 +225,7 @@ static __global__ void __launch_bounds__(256) h_post_bda_bias_merge_kernel(
     int tile = 0;
 #if defined(__gfx936__)
     constexpr bool kAiccCompiler = std::string_view(__clang_version__).find("/dcu-aicc/") != std::string_view::npos;
-    if constexpr (kAiccCompiler && std::is_same_v<T, float>) {
+    if constexpr (kAiccCompiler) {
         // Load four rows together and preserve the sequential summation order.
         for (; tile + 3 < tiles; tile += 4) {
             const float* row = partial + static_cast<size_t>(tile) * channels + col;

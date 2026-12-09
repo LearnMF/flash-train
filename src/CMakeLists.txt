@@ -425,7 +425,8 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
     flash_train_impl
     PRIVATE primitive/hygon/kda/g2_kda.cpp
             primitive/hygon/kda/g2_runner.cpp
-            primitive/hygon/kda/g2_kernels.hip)
+            primitive/hygon/kda/g2_kernels.hip
+            primitive/hygon/mhc_fused/mhc_fused.hip)
   # The G2 KDA kernels use the HIP warp-sync shuffle builtins.
   set_source_files_properties(primitive/hygon/kda/g2_kernels.hip PROPERTIES COMPILE_DEFINITIONS
                                                                        HIP_ENABLE_WARP_SYNC_BUILTINS)

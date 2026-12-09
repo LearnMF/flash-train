@@ -121,9 +121,8 @@ __global__ void __launch_bounds__(256) h_aggregate_fwd_wave_tile(
     }
     const T* streams = x + size_t(row) * 4 * channels + column;
     float acc[VEC] = {};
-#if defined(__gfx938__)
-    constexpr bool kAiccCompiler = std::string_view(__clang_version__).find("/dcu-aicc/") != std::string_view::npos;
-    if constexpr (kAiccCompiler && std::is_same_v<T, hip_bfloat16> && std::is_same_v<H, float>) {
+#if defined(__gfx936__) || defined(__gfx938__)
+    if constexpr (std::is_same_v<T, hip_bfloat16>) {
         // Issue the four independent 16-byte loads before consuming their values.
         using Packet = float __attribute__((ext_vector_type(4)));
         Packet packets[4];
