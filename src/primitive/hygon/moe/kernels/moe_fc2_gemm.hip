@@ -184,7 +184,8 @@ void moe_fc2_gemm_forward(const void *packed_input,
                           int chunk_size_n,
                           int num_done_groups,
                           hipStream_t stream,
-                          bool weight_nk)
+                          bool weight_nk,
+                          bool chunk_major_output)
 {
     FTRAIN_CHECK(problem_count > 0 && n_dim > 0 && n_dim % 256 == 0);
     FTRAIN_CHECK(k_dim > 0 && k_dim % 16 == 0);
@@ -200,16 +201,36 @@ void moe_fc2_gemm_forward(const void *packed_input,
     arguments.n_dim = n_dim;
     arguments.k_dim = k_dim;
     arguments.topk = 1;
+    arguments.rank = static_cast<uint32_t>(output_rows);
     arguments.signal_value = 1;
     arguments.epilogue_mode = 1;
     arguments.chunk_size_n = chunk_size_n;
     arguments.num_done_groups = num_done_groups;
+    const bool use_chunk_major = chunk_major_output && num_done_groups > 0;
     arguments.group_major = num_done_groups > 0 ? 1 : 0;
+    const uint64_t total_output_bytes =
+        static_cast<uint64_t>(output_rows) * static_cast<uint64_t>(n_dim) * 2;
+    const uint64_t slab_output_bytes = use_chunk_major
+        ? static_cast<uint64_t>(output_rows) * static_cast<uint64_t>(chunk_size_n) * 2
+        : total_output_bytes;
     const char *buffer_store = std::getenv("FTRAIN_MOE_FC2_BUFFER_STORE");
-    if (static_cast<uint64_t>(output_rows) * n_dim * 2 <= UINT32_MAX &&
+    if (slab_output_bytes <= UINT32_MAX &&
         (buffer_store == nullptr || std::string(buffer_store) != "0"))
     {
         arguments.group_major |= 2;
+    }
+    if (use_chunk_major)
+    {
+        arguments.group_major |= 4;
+    }
+    const char *no_slc_env = std::getenv("FTRAIN_MOE_FC2_BUFFER_STORE_NO_SLC");
+    const bool default_no_slc = (!weight_nk && n_dim >= 16384) || (weight_nk && total_output_bytes > UINT32_MAX);
+    const bool use_no_slc = (no_slc_env != nullptr && *no_slc_env != '\0')
+        ? (no_slc_env[0] != '0' && no_slc_env[0] != 'f' && no_slc_env[0] != 'F')
+        : default_no_slc;
+    if (use_no_slc && (arguments.group_major & 2) != 0)
+    {
+        arguments.group_major |= 8;
     }
     arguments.sorted_token_ids = sorted_token_ids;
     arguments.chunk_done_counts = chunk_done_counts;

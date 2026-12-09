@@ -529,7 +529,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait(
     bool wave64_512_sum,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream);
+    hipStream_t sum_stream,
+    bool chunk_major_output = false);
 
 // Ragged-M counterpart of the hardware-wait A2A pipeline.  rank_m_offsets
 // contains the exclusive source-token partition offsets [world_size + 1].
@@ -562,7 +563,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait(
     int sum_block_budget,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream);
+    hipStream_t sum_stream,
+    bool chunk_major_output = false);
 
 // Stream-wait variant of the ragged pipeline.  The scatter side is one
 // persistent producer that spins on the AG done flags in-kernel, while the sum

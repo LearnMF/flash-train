@@ -33,7 +33,8 @@ void moe_fc2_gemm_forward(const void *packed_input,
                           int chunk_size_n,
                           int num_done_groups,
                           hipStream_t stream,
-                          bool weight_nk = false);
+                          bool weight_nk = false,
+                          bool chunk_major_output = false);
 
 } // namespace moe
 } // namespace ftrain

@@ -4032,6 +4032,7 @@ v_mov_b32 v206, 0x7fff0000
 v_mov_b32 v207, 0x7fff
 
 s_load_dwordx2 s[sgprSrdC:sgprSrdC+1], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x58
+s_load_dword s77, s[sgprKernArgAddress:sgprKernArgAddress+1], 0x54
 s_mov_b32 s[sgprSrdC+2], 0xfffffffe
 s_mov_b32 s[sgprSrdC+3], Srd127_96
 v_readfirstlane_b32 s7, v202
@@ -4067,6 +4068,38 @@ v_lshrrev_b32 v174, 1, v175           // wave_y (0..3)
 v_lshl_add_u32 v172, v174, 5, v178    // v172 = wave_y*32 + lane_y
 
 s_waitcnt lgkmcnt(0)
+
+// Chunk-major output layout: [num_groups, output_rows, this_chunk_size_n]
+// Enabled when bit 2 of s77 (group_major) is set; zero extra memory vs [output_rows, n_dim].
+s_bitcmp1_b32 s77, 2
+s_cbranch_scc0 .L_cm_out_done
+s_load_dwordx2 s[54:55], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x18
+s_load_dword s56, s[sgprKernArgAddress:sgprKernArgAddress+1], 0x40
+s_load_dword s57, s[sgprKernArgAddress:sgprKernArgAddress+1], 0x4c
+s_waitcnt lgkmcnt(0)
+s_lshr_b32 s58, s57, 8
+s_mov_b32 s59, 0
+s_mov_b32 s60, s100
+.L_cm_group_div:
+s_cmp_lt_u32 s60, s58
+s_cbranch_scc1 .L_cm_group_div_done
+s_sub_u32 s60, s60, s58
+s_add_u32 s59, s59, 1
+s_branch .L_cm_group_div
+.L_cm_group_div_done:
+s_mul_i32 s61, s59, s57
+s_sub_u32 s62, s[sgprStrideD1J], s61
+s_cmp_lt_u32 s62, s57
+s_cselect_b32 s[sgprStrideD1J], s62, s57
+s_mul_i32 s62, s61, s56
+s_mul_hi_u32 s63, s61, s56
+s_lshl_b32 s60, s60, 8
+s_add_u32 s62, s62, s60
+s_addc_u32 s63, s63, 0
+s_lshl_b64 s[62:63], s[62:63], 1
+s_add_u32 s[sgprSrdD+0], s54, s62
+s_addc_u32 s[sgprSrdD+1], s55, s63
+.L_cm_out_done:
 
 // Prefetch 16 row tokens into v180..v195 (EXACT same 16 rows as nn_base!)
 .macro WL_PREFETCH_TOK dstReg:req, rowOff:req
@@ -4148,6 +4181,18 @@ WL_PREFETCH_TOK 195, 156
     s_or_b64 exec, exec, s[54:55]
 .endm
 
+.macro WL_BUFFER_STORE_ROW_NOSLC valReg:req, tokReg:req, rOff:req
+    v_add_u32 v174, \rOff, v172
+    v_cmp_lt_u32 s[60:61], v174, s[sgprSizeJ]
+    v_cmp_gt_i32 vcc, v[\tokReg], -1
+    s_and_b64 s[60:61], s[60:61], vcc
+    v_mul_lo_u32 v175, s[sgprStrideD1J], v[\tokReg]
+    v_lshl_add_u32 v175, v175, 1, v173
+    s_and_saveexec_b64 s[54:55], s[60:61]
+    buffer_store_dwordx4 v[\valReg:\valReg+3], v175, s[sgprSrdD:sgprSrdD+3], 0, offen, offset:0
+    s_or_b64 exec, exec, s[54:55]
+.endm
+
 // Need ONE s_barrier after K-loop so all waves finished reading K-loop LDS before overwriting!
 // After that: ZERO s_barrier across all 4 passes (wave-local 8KB LDS)!
 s_waitcnt vmcnt(0) lgkmcnt(0)
@@ -4184,6 +4229,9 @@ WL_PASS_GLOBAL 96, 192, 144, 193, 148, 194, 152, 195, 156
 s_branch label_GW_End_109
 
 .L_wl_buffer_path:
+s_bitcmp1_b32 s77, 3
+s_cbranch_scc1 .L_wl_buffer_noslc_path
+
 .macro WL_PASS_BUFFER grpBase:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
     WL_LDS_WRITE_ROW (\grpBase + 0), 0
     WL_LDS_WRITE_ROW (\grpBase + 1), 1152
@@ -4208,6 +4256,33 @@ WL_PASS_BUFFER 0,  180, 0,   181, 4,   182, 8,   183, 12
 WL_PASS_BUFFER 32, 184, 16,  185, 20,  186, 24,  187, 28
 WL_PASS_BUFFER 64, 188, 128, 189, 132, 190, 136, 191, 140
 WL_PASS_BUFFER 96, 192, 144, 193, 148, 194, 152, 195, 156
+s_branch label_GW_End_109
+
+.L_wl_buffer_noslc_path:
+.macro WL_PASS_BUFFER_NOSLC grpBase:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
+    WL_LDS_WRITE_ROW (\grpBase + 0), 0
+    WL_LDS_WRITE_ROW (\grpBase + 1), 1152
+    WL_LDS_WRITE_ROW (\grpBase + 2), 2304
+    WL_LDS_WRITE_ROW (\grpBase + 3), 3456
+    s_waitcnt lgkmcnt(0)
+    ds_read_b128 v[140:143], v171 offset:0
+    ds_read_b128 v[144:147], v171 offset:1152
+    ds_read_b128 v[148:151], v171 offset:2304
+    ds_read_b128 v[152:155], v171 offset:3456
+    s_waitcnt lgkmcnt(3)
+    WL_BUFFER_STORE_ROW_NOSLC 140, \t0, \r0
+    s_waitcnt lgkmcnt(2)
+    WL_BUFFER_STORE_ROW_NOSLC 144, \t1, \r1
+    s_waitcnt lgkmcnt(1)
+    WL_BUFFER_STORE_ROW_NOSLC 148, \t2, \r2
+    s_waitcnt lgkmcnt(0)
+    WL_BUFFER_STORE_ROW_NOSLC 152, \t3, \r3
+.endm
+
+WL_PASS_BUFFER_NOSLC 0,  180, 0,   181, 4,   182, 8,   183, 12
+WL_PASS_BUFFER_NOSLC 32, 184, 16,  185, 20,  186, 24,  187, 28
+WL_PASS_BUFFER_NOSLC 64, 188, 128, 189, 132, 190, 136, 191, 140
+WL_PASS_BUFFER_NOSLC 96, 192, 144, 193, 148, 194, 152, 195, 156
 s_branch label_GW_End_109
 
 label_GW_End_109:

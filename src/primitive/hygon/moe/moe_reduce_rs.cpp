@@ -224,9 +224,8 @@ ChunkConfig make_chunk_config(int n_dim,
         if (auto_shape_supported)
         {
             const int default_a2a_target =
-                (n_dim == 16384 || (n_dim >= 32768 && is_rs_nt))
-                    ? 2048
-                    : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
+                n_dim >= 16384 ? 2048
+                               : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
             const int default_target = default_a2a_target;
             int target = get_int_from_env(
                 "FTRAIN_MOE_RS_HCU_AUTO_N_CHUNK_TARGET", default_target);
@@ -1274,7 +1273,8 @@ private:
                              int rank_tile_count,
                              const ChunkConfig &chunks,
                              bool n_chunk_signal,
-                             bool topk_stage)
+                             bool topk_stage,
+                             bool chunk_major_output = false)
     {
         (void)chosen_experts;
         if (n_chunk_signal)
@@ -1333,7 +1333,8 @@ private:
             chunks.chunk_size_n,
             n_chunk_signal ? chunks.num_groups : 0,
             gemm_stream_,
-            !active_weight_native_kn_);
+            !active_weight_native_kn_,
+            chunk_major_output);
 
         if (topk_stage)
         {
@@ -1411,7 +1412,8 @@ private:
                                          int ntokens,
                                          const ChunkConfig &chunks,
                                          bool topk_stage,
-                                         bool scale_in_reduce)
+                                         bool scale_in_reduce,
+                                         bool chunk_major_output = false)
     {
         FTRAIN_CHECK(a2a_scatter_stream_ != nullptr &&
                    a2a_scatter_done_event_ != nullptr &&
@@ -1463,8 +1465,32 @@ private:
         };
         if (a2a_hardware_wait_enabled_)
         {
-            launch_ragged_pipeline(
-                moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait);
+            moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait(
+                topk_stage ? nullptr : gemm_output_.data_ptr(),
+                reduce_scale,
+                topk_stage ? topk_stage_.data_ptr() : nullptr,
+                d_reduce_buffer_ptrs_,
+                d_a2a_signal_buffer_ptrs_,
+                a2a_signal_host_ptrs_.data(),
+                n_chunk_done_flags_.data_ptr<int>(),
+                d_rank_m_offsets_,
+                output.data_ptr(),
+                ntokens,
+                local_output_rows(ntokens),
+                n_dim_,
+                rank_,
+                world_size_,
+                topk_,
+                chunks.chunk_size_n,
+                chunks.num_groups,
+                a2a_signal_stride_,
+                epoch,
+                a2a_signal_producer_block_budget_,
+                a2a_signal_consumer_block_budget_,
+                input_dtype_,
+                a2a_scatter_stream_,
+                reduce_stream_,
+                chunk_major_output);
         }
         else
         {
@@ -1535,7 +1561,8 @@ private:
                            int rank_tile_count,
                            const ChunkConfig &chunks,
                            bool topk_stage,
-                           bool scale_in_reduce)
+                           bool scale_in_reduce,
+                           bool chunk_major_output = false)
     {
         const bool direct_scatter_override =
             !topk_stage &&
@@ -1624,7 +1651,8 @@ private:
                     a2a_wave64_512_sum_enabled_,
                     input_dtype_,
                     a2a_scatter_stream_,
-                    reduce_stream_);
+                    reduce_stream_,
+                    chunk_major_output);
             }
             else if (a2a_signal_stream_wait_enabled_)
             {
@@ -2281,6 +2309,26 @@ private:
         CUDA_CHECK(hipEventRecord(flags_reset_event_, gemm_stream_));
         CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, flags_reset_event_, 0));
 
+        const bool scatter_opt_enabled =
+            get_int_from_env("FTRAIN_MOE_RS_A2A_SCATTER_OPT", 3) > 0;
+        const bool chunk_major_scatter_ready =
+            scatter_opt_enabled && world_size_ == 8 &&
+            chunks.chunk_size_n >= 512 && chunks.chunk_size_n % 512 == 0 &&
+            n_dim_ % 512 == 0 &&
+            (active_ragged_a2a_signal
+                 ? true
+                 : (a2a_wave64_512_scatter_enabled_ && topk_ == 6));
+        const bool chunk_major_output =
+            !upstream_only && !topk_stage && scale_in_reduce &&
+            chunks.n_chunk_signal && chunks.num_groups > 1 &&
+            !active_ragged_a2a_cooperative &&
+            (active_ragged_a2a_signal || active_a2a_signal_pipeline) &&
+            a2a_hardware_wait_enabled_ && !a2a_split_pipeline_enabled_ &&
+            !(a2a_paced_scatter_enabled_ || a2a_admitted_scatter_enabled_ ||
+              a2a_adaptive_admission_enabled_) &&
+            chunk_major_scatter_ready &&
+            get_bool_from_env("FTRAIN_MOE_RS_CHUNK_MAJOR_OUTPUT", true);
+
         const int rank_tile_count =
             prepare_metadata(chosen_experts, ntokens, gemm_stream_);
         launch_grouped_gemm(input,
@@ -2291,7 +2339,8 @@ private:
                             rank_tile_count,
                             chunks,
                             n_chunk_signal,
-                            topk_stage);
+                            topk_stage,
+                            chunk_major_output);
         if (upstream_only)
         {
             // Diagnostic contract: expose the routed, unscaled grouped-GEMM
@@ -2375,7 +2424,8 @@ private:
                                             ntokens,
                                             chunks,
                                             topk_stage,
-                                            scale_in_reduce);
+                                            scale_in_reduce,
+                                            chunk_major_output);
         }
         else
         {
@@ -2385,7 +2435,8 @@ private:
                               rank_tile_count,
                               chunks,
                               topk_stage,
-                              scale_in_reduce);
+                              scale_in_reduce,
+                              chunk_major_output);
         }
         CUDA_CHECK(hipEventRecord(reduce_done_event_, reduce_stream_));
         if (defer_completion_wait)

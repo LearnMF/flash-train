@@ -2300,7 +2300,8 @@ __global__ void a2a_signal_scatter_one_group_wave64_512x_opt_kernel(
     int chunk_size_n,
     int this_chunk_size_n,
     int signal_stride,
-    int epoch)
+    int epoch,
+    bool chunk_major_output)
 {
     constexpr int kWorldSize = 8;
     constexpr int kWaveSize = 64;
@@ -2316,6 +2317,13 @@ __global__ void a2a_signal_scatter_one_group_wave64_512x_opt_kernel(
     const int dst_row_base = rank * ntokens_per_rank;
     const int64_t n_dim64 = static_cast<int64_t>(n_dim);
     const int lane_col = chunk_offset_n + lane * 8;
+    const int64_t src_stride =
+        chunk_major_output ? static_cast<int64_t>(this_chunk_size_n) : n_dim64;
+    const int src_col = (chunk_major_output ? 0 : chunk_offset_n) + lane * 8;
+    const T *const src_group_base = chunk_major_output
+        ? (gemm_output + static_cast<int64_t>(chunk_offset_n) *
+                             static_cast<int64_t>(ntokens * 6))
+        : gemm_output;
 
     for (int idx = blockIdx.x * kWavesPerBlock + wave;
          idx < ntokens;
@@ -2357,12 +2365,12 @@ __global__ void a2a_signal_scatter_one_group_wave64_512x_opt_kernel(
                 }
             }
             const T *src_row0 =
-                gemm_output + static_cast<int64_t>(src_token * 6) * n_dim64 + lane_col;
+                src_group_base + static_cast<int64_t>(src_token * 6) * src_stride + src_col;
             for (int subtile = 0; subtile < num_subtiles; ++subtile)
             {
                 const int off = subtile * kSubtileSizeN;
                 const FloatPack8 acc = reduce_topk6_hoisted_pack8<T, ApplyScale, NtMode>(
-                    src_row0 + off, n_dim64, scales);
+                    src_row0 + off, src_stride, scales);
                 store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(acc));
             }
         }
@@ -2399,7 +2407,8 @@ __global__ void a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel(
     int chunk_size_n,
     int this_chunk_size_n,
     int signal_stride,
-    int epoch)
+    int epoch,
+    bool chunk_major_output)
 {
     static_assert(WorldSize >= 1 && WorldSize <= 8,
                   "ragged wave64/512x opt supports up to TP8");
@@ -2415,6 +2424,14 @@ __global__ void a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel(
     const int num_subtiles = this_chunk_size_n / kSubtileSizeN;
     const int64_t n_dim64 = static_cast<int64_t>(n_dim);
     const int lane_col = chunk_offset_n + lane * 8;
+    const int64_t src_stride =
+        chunk_major_output ? static_cast<int64_t>(this_chunk_size_n) : n_dim64;
+    const int src_col = (chunk_major_output ? 0 : chunk_offset_n) + lane * 8;
+    const T *const src_group_base = chunk_major_output
+        ? (gemm_output + static_cast<int64_t>(chunk_offset_n) *
+                             static_cast<int64_t>(ntokens) *
+                             static_cast<int64_t>(topk))
+        : gemm_output;
     (void)ntokens;
 
     for (int p_step = 0; p_step < WorldSize; ++p_step)
@@ -2464,24 +2481,25 @@ __global__ void a2a_signal_scatter_one_group_ragged_wave64_512x_opt_kernel(
                     }
                 }
                 const T *src_row0 =
-                    gemm_output + static_cast<int64_t>(src_token * 6) * n_dim64 + lane_col;
+                    src_group_base + static_cast<int64_t>(src_token * 6) * src_stride + src_col;
                 for (int subtile = 0; subtile < num_subtiles; ++subtile)
                 {
                     const int off = subtile * kSubtileSizeN;
                     const FloatPack8 acc = reduce_topk6_hoisted_pack8<T, ApplyScale, NtMode>(
-                        src_row0 + off, n_dim64, scales);
+                        src_row0 + off, src_stride, scales);
                     store_pack8_mode<T, NtMode>(dst_base + off, cast_pack8<T>(acc));
                 }
             }
             else
             {
+                const int src_stride_i = static_cast<int>(src_stride);
                 for (int subtile = 0; subtile < num_subtiles; ++subtile)
                 {
-                    const int n = lane_col + subtile * kSubtileSizeN;
+                    const int n = src_col + subtile * kSubtileSizeN;
                     store_pack8_mode<T, NtMode>(
                         dst_base + subtile * kSubtileSizeN,
                         cast_pack8<T>(reduce_topk_pack8<T, ApplyScale>(
-                            gemm_output, expert_weight, src_token, n, n_dim, topk)));
+                            src_group_base, expert_weight, src_token, n, src_stride_i, topk)));
                 }
             }
         }
@@ -4039,7 +4057,8 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
     bool wave64_512_scatter,
     bool wave64_512_sum,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     const bool use_wave64_scatter =
         wave64_512_scatter && world_size == 8 && topk == 6;
@@ -4071,7 +4090,8 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
                     dim3(blocks), dim3(kReduceThreads), 0, stream,
                     static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
                     static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
-                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch,
+                    chunk_major_output);
             }
             else if (scatter_opt == 2)
             {
@@ -4080,7 +4100,8 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
                     dim3(blocks), dim3(kReduceThreads), 0, stream,
                     static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
                     static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
-                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch,
+                    chunk_major_output);
             }
             else
             {
@@ -4089,7 +4110,8 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
                     dim3(blocks), dim3(kReduceThreads), 0, stream,
                     static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
                     static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
-                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch);
+                    ntokens, n_dim, rank, group, chunk_size_n, this_chunk_size_n, signal_stride, epoch,
+                    chunk_major_output);
             }
         }
         else if (use_wave64_scatter && chunk_size_n == 512 && this_chunk_size_n == 512)
@@ -4285,7 +4307,8 @@ void launch_a2a_signal_pipeline_hardware_wait_dtype(
     bool wave64_512_sum,
     bool use_topk_stage,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     if (use_topk_stage)
     {
@@ -4315,7 +4338,8 @@ void launch_a2a_signal_pipeline_hardware_wait_dtype(
             wave64_512_scatter,
             wave64_512_sum,
             scatter_stream,
-            sum_stream);
+            sum_stream,
+        chunk_major_output);
     }
     else
     {
@@ -4345,7 +4369,8 @@ void launch_a2a_signal_pipeline_hardware_wait_dtype(
             wave64_512_scatter,
             wave64_512_sum,
             scatter_stream,
-            sum_stream);
+            sum_stream,
+        chunk_major_output);
     }
 }
 
@@ -4586,7 +4611,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
     bool wave64_512_sum,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     FTRAIN_CHECK(dtype == ScalarType::BFloat16 ||
                dtype == ScalarType::Half)
@@ -4625,7 +4651,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
                       wave64_512_sum,
                       use_topk_stage,
                       scatter_stream,
-                      sum_stream);
+                      sum_stream,
+        chunk_major_output);
         }
         else
         {
@@ -4657,7 +4684,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
                        wave64_512_sum,
                        use_topk_stage,
                        scatter_stream,
-                       sum_stream);
+                       sum_stream,
+        chunk_major_output);
         }
     }
     else
@@ -4691,7 +4719,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
                 wave64_512_sum,
                 use_topk_stage,
                 scatter_stream,
-                sum_stream);
+                sum_stream,
+        chunk_major_output);
         }
         else
         {
@@ -4722,7 +4751,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
                 wave64_512_sum,
                 use_topk_stage,
                 scatter_stream,
-                sum_stream);
+                sum_stream,
+        chunk_major_output);
         }
     }
 }
@@ -5012,7 +5042,8 @@ void launch_a2a_signal_scatter_ragged_wave64_512x_opt(
     int signal_stride,
     int epoch,
     int scatter_blocks,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool chunk_major_output)
 {
     if (topk == 6)
     {
@@ -5023,7 +5054,7 @@ void launch_a2a_signal_scatter_ragged_wave64_512x_opt(
             static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
             static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
             rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
-            this_chunk_size_n, signal_stride, epoch);
+            this_chunk_size_n, signal_stride, epoch, chunk_major_output);
     }
     else
     {
@@ -5034,7 +5065,7 @@ void launch_a2a_signal_scatter_ragged_wave64_512x_opt(
             static_cast<const T *>(gemm_output), static_cast<const T *>(expert_weight),
             static_cast<const float *>(topk_stage), reduce_buffer_ptrs, signal_buffer_ptrs,
             rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
-            this_chunk_size_n, signal_stride, epoch);
+            this_chunk_size_n, signal_stride, epoch, chunk_major_output);
     }
 }
 
@@ -5238,7 +5269,8 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
     int scatter_block_budget,
     int sum_block_budget,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     const int scatter_budget = max(1, min(64, scatter_block_budget));
     const int sum_budget = max(1, min(kReduceBlocks, sum_block_budget));
@@ -5396,17 +5428,17 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
                 launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 0>(
                     gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
                     rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
-                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream, chunk_major_output);
             else if (scatter_opt == 2)
                 launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 1>(
                     gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
                     rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
-                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream, chunk_major_output);
             else
                 launch_a2a_signal_scatter_ragged_wave64_512x_opt<T, ApplyScale, UseTopkStage, 8, 2>(
                     gemm_output, expert_weight, topk_stage, reduce_buffer_ptrs, signal_buffer_ptrs,
                     rank_m_offsets, ntokens, n_dim, rank, topk, group, chunk_size_n,
-                    this_chunk_size_n, signal_stride, epoch, blocks, stream);
+                    this_chunk_size_n, signal_stride, epoch, blocks, stream, chunk_major_output);
             return;
         }
         if (stream == scatter_stream)
@@ -5573,7 +5605,8 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_dtype(
     int sum_block_budget,
     bool use_topk_stage,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     if (use_topk_stage)
     {
@@ -5602,7 +5635,8 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_dtype(
                   scatter_block_budget,
                   sum_block_budget,
                   scatter_stream,
-                  sum_stream);
+                  sum_stream,
+        chunk_major_output);
     }
     else
     {
@@ -5631,7 +5665,8 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_dtype(
                    scatter_block_budget,
                    sum_block_budget,
                    scatter_stream,
-                   sum_stream);
+                   sum_stream,
+        chunk_major_output);
     }
 }
 
@@ -5659,7 +5694,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
     int sum_block_budget,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     FTRAIN_CHECK(dtype == ScalarType::BFloat16 ||
                dtype == ScalarType::Half)
@@ -5697,7 +5733,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
                       sum_block_budget,
                       use_topk_stage,
                       scatter_stream,
-                      sum_stream);
+                      sum_stream,
+        chunk_major_output);
         }
         else
         {
@@ -5726,7 +5763,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
                        sum_block_budget,
                        use_topk_stage,
                        scatter_stream,
-                       sum_stream);
+                       sum_stream,
+        chunk_major_output);
         }
     }
     else if (apply_scale)
@@ -5755,7 +5793,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
             sum_block_budget,
             use_topk_stage,
             scatter_stream,
-            sum_stream);
+            sum_stream,
+        chunk_major_output);
     }
     else
     {
@@ -5783,7 +5822,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
             sum_block_budget,
             use_topk_stage,
             scatter_stream,
-            sum_stream);
+            sum_stream,
+        chunk_major_output);
     }
 }
 
@@ -6034,7 +6074,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait(
     bool wave64_512_sum,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     moe_reduce_rs_a2a_signal_pipeline_hardware_wait_impl(
         gemm_output,
@@ -6063,7 +6104,8 @@ void moe_reduce_rs_a2a_signal_pipeline_hardware_wait(
         wave64_512_sum,
         dtype,
         scatter_stream,
-        sum_stream);
+        sum_stream,
+        chunk_major_output);
 }
 
 void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait(
@@ -6090,7 +6132,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait(
     int sum_block_budget,
     ScalarType dtype,
     hipStream_t scatter_stream,
-    hipStream_t sum_stream)
+    hipStream_t sum_stream,
+    bool chunk_major_output)
 {
     moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait_impl(
         gemm_output,
@@ -6116,7 +6159,8 @@ void moe_reduce_rs_a2a_signal_pipeline_ragged_hardware_wait(
         sum_block_budget,
         dtype,
         scatter_stream,
-        sum_stream);
+        sum_stream,
+        chunk_major_output);
 }
 template <typename T, bool ApplyScale, bool UseTopkStage>
 void launch_a2a_signal_pipeline_ragged_stream_wait_impl(

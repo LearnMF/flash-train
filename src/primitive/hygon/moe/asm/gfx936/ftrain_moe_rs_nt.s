@@ -2432,6 +2432,38 @@ v_add_u32 v171, v171, v179             // v171 = wave*8192 + hw*544 + col_byte
 // v172 = wave * 32 + hw (base tile row for this half-wave!)
 v_lshl_add_u32 v172, v175, 5, v174
 
+// Chunk-major output layout: [num_groups, output_rows, this_chunk_size_n]
+// Enabled when bit 2 of s77 (group_major) is set; zero extra memory vs [output_rows, n_dim].
+s_bitcmp1_b32 s77, 2
+s_cbranch_scc0 .L_cm_out_done
+s_load_dwordx2 s[54:55], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x18
+s_load_dword s56, s[sgprKernArgAddress:sgprKernArgAddress+1], 0x40
+s_load_dword s57, s[sgprKernArgAddress:sgprKernArgAddress+1], 0x4c
+s_waitcnt lgkmcnt(0)
+s_lshr_b32 s58, s57, 8
+s_mov_b32 s59, 0
+s_mov_b32 s60, s100
+.L_cm_group_div:
+s_cmp_lt_u32 s60, s58
+s_cbranch_scc1 .L_cm_group_div_done
+s_sub_u32 s60, s60, s58
+s_add_u32 s59, s59, 1
+s_branch .L_cm_group_div
+.L_cm_group_div_done:
+s_mul_i32 s61, s59, s57
+s_sub_u32 s62, s[sgprStrideD1J], s61
+s_cmp_lt_u32 s62, s57
+s_cselect_b32 s[sgprStrideD1J], s62, s57
+s_mul_i32 s62, s61, s56
+s_mul_hi_u32 s63, s61, s56
+s_lshl_b32 s60, s60, 8
+s_add_u32 s62, s62, s60
+s_addc_u32 s63, s63, 0
+s_lshl_b64 s[62:63], s[62:63], 1
+s_add_u32 s[sgprSrdD+0], s54, s62
+s_addc_u32 s[sgprSrdD+1], s55, s63
+.L_cm_out_done:
+
 // Prefetch all 16 sorted_token_ids for this half-wave into v180..v195 (rows wave*32 + hw + 0,2,4,...,30)!
 .macro NT_PREFETCH_TOK dstReg:req, rOff:req
     v_add_u32 v174, \rOff, v172
@@ -2529,6 +2561,18 @@ NT_PREFETCH_TOK 195, 30
     s_or_b64 exec, exec, s[54:55]
 .endm
 
+.macro NT_BUFFER_STORE_ROW_NOSLC valReg:req, tokReg:req, rOff:req
+    v_add_u32 v174, \rOff, v172
+    v_cmp_lt_u32 s[60:61], v174, s[sgprSizeJ]
+    v_cmp_gt_i32 vcc, v[\tokReg], -1
+    s_and_b64 s[60:61], s[60:61], vcc
+    v_mul_lo_u32 v175, s[sgprStrideD1J], v[\tokReg]
+    v_lshl_add_u32 v175, v175, 1, v173
+    s_and_saveexec_b64 s[54:55], s[60:61]
+    buffer_store_dwordx4 v[\valReg:\valReg+3], v175, s[sgprSrdD:sgprSrdD+3], 0, offen, offset:0
+    s_or_b64 exec, exec, s[54:55]
+.endm
+
 s_waitcnt vmcnt(0)
 s_bitcmp1_b32 s77, 1
 s_cbranch_scc1 .L_nt_vec_buffer_path
@@ -2560,6 +2604,9 @@ s_branch label_0111
 
 // ---------------- 32-BIT BUFFER STORE PATH (<=4GB) — ZERO s_barrier! ----------------
 .L_nt_vec_buffer_path:
+s_bitcmp1_b32 s77, 3
+s_cbranch_scc1 .L_nt_vec_buffer_noslc_path
+
 .macro NT_PASS_BUFFER b0:req, b1:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
     NT_LDS_WRITE_ROW \b0, 0
     NT_LDS_WRITE_ROW \b1, 2176
@@ -2582,6 +2629,31 @@ NT_PASS_BUFFER 0,  1,  180, 0,  181, 2,  182, 4,  183, 6
 NT_PASS_BUFFER 2,  3,  184, 8,  185, 10, 186, 12, 187, 14
 NT_PASS_BUFFER 64, 65, 188, 16, 189, 18, 190, 20, 191, 22
 NT_PASS_BUFFER 66, 67, 192, 24, 193, 26, 194, 28, 195, 30
+s_branch label_0111
+
+.L_nt_vec_buffer_noslc_path:
+.macro NT_PASS_BUFFER_NOSLC b0:req, b1:req, t0:req, r0:req, t1:req, r1:req, t2:req, r2:req, t3:req, r3:req
+    NT_LDS_WRITE_ROW \b0, 0
+    NT_LDS_WRITE_ROW \b1, 2176
+    s_waitcnt lgkmcnt(0)
+    ds_read_b128 v[140:143], v171 offset:0
+    ds_read_b128 v[144:147], v171 offset:1088
+    ds_read_b128 v[148:151], v171 offset:2176
+    ds_read_b128 v[152:155], v171 offset:3264
+    s_waitcnt lgkmcnt(3)
+    NT_BUFFER_STORE_ROW_NOSLC 140, \t0, \r0
+    s_waitcnt lgkmcnt(2)
+    NT_BUFFER_STORE_ROW_NOSLC 144, \t1, \r1
+    s_waitcnt lgkmcnt(1)
+    NT_BUFFER_STORE_ROW_NOSLC 148, \t2, \r2
+    s_waitcnt lgkmcnt(0)
+    NT_BUFFER_STORE_ROW_NOSLC 152, \t3, \r3
+.endm
+
+NT_PASS_BUFFER_NOSLC 0,  1,  180, 0,  181, 2,  182, 4,  183, 6
+NT_PASS_BUFFER_NOSLC 2,  3,  184, 8,  185, 10, 186, 12, 187, 14
+NT_PASS_BUFFER_NOSLC 64, 65, 188, 16, 189, 18, 190, 20, 191, 22
+NT_PASS_BUFFER_NOSLC 66, 67, 192, 24, 193, 26, 194, 28, 195, 30
 s_branch label_0111
 
 label_0111:
