@@ -54,6 +54,7 @@ beta = torch.rand(T, H, device="cuda")                  # 已过 sigmoid 的 bet
 A_log = torch.zeros(H, device="cuda"); dt_bias = torch.zeros(H * 128, device="cuda")
 cu = torch.tensor([0, 3000, 8192], dtype=torch.int32, device="cuda")   # 两条序列
 
+for t in (q, k, v, g, beta, A_log, dt_bias): t.requires_grad_()      # 需要梯度的输入
 o = ft.kimi_delta_attention(q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias, cu_seqlens=cu)
 o.sum().backward()                                      # 支持 autograd：q/k/v/g/beta/A_log/dt_bias 的梯度
 ```
@@ -129,29 +130,28 @@ q / k / v / g 都是 `[B, T, H, 128]`，beta 是 `[B, T, H]`，A_log 是 `[H]`�
 
 wheel 绑定编译时的 DTK、torch 和 Python 版本：镜像与预编译 wheel 一致时直接安装（1a）；其他镜像在训练用的镜像（容器）里从源码编译（1b），换了镜像要重新编译。
 
-**1a. 预编译 wheel**（megatron 0.19.2 / DTK 26.10 / torch 2.11 / Python 3.12；一个胖包同时支持 gfx936 + gfx938）
+**1a. 预编译 wheel**（DTK 26.10 / PyTorch 2.11.0 / Python 3.12；一个胖包同时支持 gfx936 + gfx938）
 
-用从本 `zhipu` 分支统一出的 wheel（`flash_train-0.1.0-cp312-cp312-linux_x86_64.whl`，编译目标 `gfx936;gfx938`，运行时自动分派，支持 CP > 1）。镜像与 wheel 一致时直接安装：
+从本交付分支对应的 GitHub Release 下载预编译 wheel（`flash_train-0.1.0-cp312-cp312-linux_x86_64.whl`，编译目标 `gfx936;gfx938`，运行时自动分派，支持定长与 packed 变长 `CP > 1`）。镜像与 wheel 一致时直接安装：
 
 ```bash
 python3 -m pip install --no-deps --force-reinstall flash_train-0.1.0-cp312-cp312-linux_x86_64.whl
 python3 -c "import flash_train.torch as ft; print(ft.__file__, ft.chunk_kda)"
 ```
 
-> 包由维护者从 `zhipu` 分支统一构建后分发；拿到包时请记下它对应的提交（PR 里会注明），反馈问题时附上。
+> 详细交付说明、快速冒烟脚本与实测结果见根目录 [KDA_WHEEL_USAGE.md](../KDA_WHEEL_USAGE.md)。
 
 **1b. 源码编译**
 
 ```bash
-git clone -b zhipu https://github.com/HYGON-AI/flash-train.git
+git clone -b release/kda-dtk2610-torch211 https://github.com/LearnMF/flash-train.git
 cd flash-train
 git rev-parse --short HEAD                    # 记下实际使用的版本，反馈问题时附上
 
-export DTKROOT=/opt/dtk                       # CMake 靠它找到 roctx
-python3 -m pip install pybind11 scikit-build-core
+python3 -m pip install "scikit-build-core>=1.0" "cmake>=3.29" ninja pybind11
 # 镜像缺 libc6-dev 的开发链接时，链接 torch 绑定会报 librt.so missing：
 [ -e /usr/lib/x86_64-linux-gnu/librt.so ] || ln -s /lib/x86_64-linux-gnu/librt.so.1 /usr/lib/x86_64-linux-gnu/librt.so
-python3 -m pip wheel . --no-deps -w dist
+PYTHON=python3 bash build_wheel.sh
 python3 -m pip install --no-deps --force-reinstall dist/flash_train-*.whl
 python3 -c "import flash_train.torch as ft; print(ft.__file__, ft.chunk_kda)"
 ```
