@@ -224,8 +224,12 @@ ChunkConfig make_chunk_config(int n_dim,
         if (auto_shape_supported)
         {
             const int default_a2a_target =
-                n_dim >= 16384 ? 2048
-                               : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
+                n_dim >= 16384
+                    ? 2048
+                    : (n_dim > 4096 && n_dim < 8192 && n_dim % 1024 == 0 &&
+                       (n_dim / 2) % 512 == 0)
+                          ? (n_dim / 2)
+                          : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
             const int default_target = default_a2a_target;
             int target = get_int_from_env(
                 "FTRAIN_MOE_RS_HCU_AUTO_N_CHUNK_TARGET", default_target);
@@ -359,14 +363,11 @@ public:
               std::min(64,
                        get_int_from_env(
                            "FTRAIN_MOE_RS_A2A_PRODUCER_BLOCK_BUDGET",
-                           (n_dim_ >= 32768 ||
-                            (gemm_variant_ == "rs_nt" && n_dim_ >= 7168 &&
-                             max_ntokens_ >= 16384) ||
-                            (a2a_wave64_512_scatter_enabled_ &&
-                             world_size_ == 8 && topk_ == 6 &&
-                             (a2a_chunks_.chunk_size_n == 512 ||
-                              n_dim_ == 8192) &&
-                             n_dim_ % 512 == 0))
+                           (a2a_wave64_512_scatter_enabled_ &&
+                            world_size_ == 8 && topk_ == 6 &&
+                            (a2a_chunks_.chunk_size_n == 512 ||
+                             n_dim_ == 8192) &&
+                            n_dim_ % 512 == 0)
                                ? 32
                                : 24)))),
           a2a_signal_consumer_block_budget_(std::max(
@@ -411,12 +412,10 @@ public:
               a2a_hardware_wait_enabled_ &&
               get_bool_from_env(
                   "FTRAIN_MOE_RS_A2A_CU_PARTITION",
-                  n_dim_ >= 32768 ||
-                      (gemm_variant_ == "rs_nt" && n_dim_ >= 7168 &&
-                       max_ntokens_ >= 16384))),
+                  gemm_variant_ != "rs_nt" && n_dim_ >= 32768)),
           a2a_comm_cu_count_(std::max(
               1,
-              get_int_from_env("FTRAIN_MOE_RS_A2A_COMM_CU_COUNT", 4))),
+              get_int_from_env("FTRAIN_MOE_RS_A2A_COMM_CU_COUNT", 3))),
           a2a_group_pipeline_enabled_(
               get_bool_from_env(
                   "FTRAIN_MOE_RS_A2A_GROUP_PIPELINE",
@@ -871,6 +870,8 @@ public:
             hipEventCreateWithFlags(&gemm_done_event_, hipEventDisableTiming));
         CUDA_CHECK(
             hipEventCreateWithFlags(&reduce_done_event_, hipEventDisableTiming));
+        CUDA_CHECK(
+            hipEventCreateWithFlags(&pack_done_event_, hipEventDisableTiming));
         if (a2a_signal_pipeline_enabled_ ||
             a2a_admitted_scatter_enabled_ ||
             a2a_adaptive_admission_enabled_ ||
@@ -917,6 +918,10 @@ public:
         if (a2a_scatter_done_event_ != nullptr)
         {
             hipEventDestroy(a2a_scatter_done_event_);
+        }
+        if (pack_done_event_ != nullptr)
+        {
+            hipEventDestroy(pack_done_event_);
         }
         if (gemm_stream_ != nullptr)
         {
@@ -1302,6 +1307,10 @@ private:
             fc2_contract_info_ =
                 empty({max_rank_tiles_ * 5}, source_rank_tile_info_.options());
         }
+        const bool pack_on_full =
+            a2a_cu_partition_enabled_ &&
+            get_bool_from_env("FTRAIN_MOE_RS_PACK_ON_FULL_GPU", true);
+        hipStream_t pack_stream = pack_on_full ? reduce_stream_ : gemm_stream_;
         moe_fc2_prepare_input(input.data_ptr(),
                               fc2_packed_input_.data_ptr(),
                               source_sorted_gather_index_.data_ptr<int>(),
@@ -1311,7 +1320,12 @@ private:
                               static_cast<int>(input.size(0)),
                               k_dim_,
                               rank_tile_count,
-                              gemm_stream_);
+                              pack_stream);
+        if (pack_on_full)
+        {
+            CUDA_CHECK(hipEventRecord(pack_done_event_, reduce_stream_));
+            CUDA_CHECK(hipStreamWaitEvent(gemm_stream_, pack_done_event_, 0));
+        }
         moe_fc2_gemm_forward(
             fc2_packed_input_.data_ptr(),
             weight.data_ptr(),
@@ -1413,7 +1427,9 @@ private:
                                          const ChunkConfig &chunks,
                                          bool topk_stage,
                                          bool scale_in_reduce,
-                                         bool chunk_major_output = false)
+                                         bool chunk_major_output = false,
+                                         int serial_pipe_parts = 0,
+                                         bool peer_stripe = false)
     {
         FTRAIN_CHECK(a2a_scatter_stream_ != nullptr &&
                    a2a_scatter_done_event_ != nullptr &&
@@ -1490,7 +1506,9 @@ private:
                 input_dtype_,
                 a2a_scatter_stream_,
                 reduce_stream_,
-                chunk_major_output);
+                chunk_major_output,
+                serial_pipe_parts,
+                peer_stripe);
         }
         else
         {
@@ -1562,7 +1580,9 @@ private:
                            const ChunkConfig &chunks,
                            bool topk_stage,
                            bool scale_in_reduce,
-                           bool chunk_major_output = false)
+                           bool chunk_major_output = false,
+                           int serial_pipe_parts = 0,
+                           bool peer_stripe = false)
     {
         const bool direct_scatter_override =
             !topk_stage &&
@@ -1652,7 +1672,9 @@ private:
                     input_dtype_,
                     a2a_scatter_stream_,
                     reduce_stream_,
-                    chunk_major_output);
+                    chunk_major_output,
+                    serial_pipe_parts,
+                    peer_stripe);
             }
             else if (a2a_signal_stream_wait_enabled_)
             {
@@ -2273,14 +2295,17 @@ private:
                                   0,
                                   sizeof(int) * chunks.num_groups,
                                   gemm_stream_));
-        CUDA_CHECK(hipMemsetAsync(gemm_done_flags_.data_ptr<int>(),
-                                  0,
-                                  sizeof(int) * chunks.num_groups,
-                                  gemm_stream_));
-        CUDA_CHECK(hipMemsetAsync(gemm_done_counts_.data_ptr<int>(),
-                                  0,
-                                  sizeof(int) * chunks.num_groups,
-                                  gemm_stream_));
+        if (topk_stage)
+        {
+            CUDA_CHECK(hipMemsetAsync(gemm_done_flags_.data_ptr<int>(),
+                                      0,
+                                      sizeof(int) * chunks.num_groups,
+                                      gemm_stream_));
+            CUDA_CHECK(hipMemsetAsync(gemm_done_counts_.data_ptr<int>(),
+                                      0,
+                                      sizeof(int) * chunks.num_groups,
+                                      gemm_stream_));
+        }
         if (v36_task_control_.defined())
         {
             CUDA_CHECK(hipMemsetAsync(v36_task_control_.data_ptr<int>(),
@@ -2398,6 +2423,39 @@ private:
         // must serialize after the scale pass.  Scale-in-reduce and topk-stage
         // keep their N-chunk overlap.
         const bool needs_post_gemm_scale = !topk_stage && !scale_in_reduce;
+        const bool is_rs_nt = !active_weight_native_kn_;
+        const bool default_serial_fused =
+            chunk_major_output && world_size_ == 8 &&
+            (is_rs_nt || n_dim_ <= 4096 ||
+             (n_dim_ > 4096 && n_dim_ < 8192) ||
+             (n_dim_ >= 32768 && !a2a_cu_partition_enabled_));
+        const bool serial_fused_enabled =
+            chunk_major_output && world_size_ == 8 &&
+            get_bool_from_env("FTRAIN_MOE_RS_A2A_SERIAL_FUSED",
+                              default_serial_fused);
+        const int default_pipe_parts =
+            n_dim_ >= 32768
+                ? 8
+                : n_dim_ >= 16384
+                      ? 4
+                      : (n_dim_ > 4096 && n_dim_ < 8192 &&
+                         max_ntokens_ >= 16384)
+                            ? 2
+                            : 1;
+        const int serial_pipe_parts = serial_fused_enabled
+            ? std::max(
+                  1,
+                  std::min(a2a_cu_partition_enabled_ ? 1 : chunks.num_groups,
+                           get_int_from_env(
+                               "FTRAIN_MOE_RS_A2A_SERIAL_PIPE_PARTS",
+                               a2a_cu_partition_enabled_ ? 1 : default_pipe_parts)))
+            : 0;
+        const bool peer_stripe =
+            !serial_fused_enabled && chunk_major_output && world_size_ == 8 &&
+            get_bool_from_env(
+                "FTRAIN_MOE_RS_A2A_SCATTER_PEER_STRIPE",
+                n_dim_ >= 16384 && !a2a_cu_partition_enabled_);
+
         const bool deferred_full_sum =
             active_a2a_signal_pipeline && a2a_hardware_wait_enabled_ &&
             (get_bool_from_env("FTRAIN_MOE_RS_A2A_DEFERRED_FULL_SUM", true) ||
@@ -2406,6 +2464,13 @@ private:
             get_bool_from_env("FTRAIN_MOE_RS_SYNC_BEFORE_REDUCE", false))
         {
             CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, gemm_done_event_, 0));
+            if (serial_pipe_parts >= 2 && a2a_scatter_stream_ != nullptr)
+            {
+                // Event-gate scatter_stream on gemm_done_event_ so zero
+                // hipStreamWaitValue32 memory polling runs concurrently with GEMM.
+                CUDA_CHECK(hipStreamWaitEvent(
+                    a2a_scatter_stream_, gemm_done_event_, 0));
+            }
         }
 
         if (active_ragged_a2a_cooperative)
@@ -2425,7 +2490,9 @@ private:
                                             chunks,
                                             topk_stage,
                                             scale_in_reduce,
-                                            chunk_major_output);
+                                            chunk_major_output,
+                                            serial_pipe_parts,
+                                            peer_stripe);
         }
         else
         {
@@ -2436,7 +2503,9 @@ private:
                               chunks,
                               topk_stage,
                               scale_in_reduce,
-                              chunk_major_output);
+                              chunk_major_output,
+                              serial_pipe_parts,
+                              peer_stripe);
         }
         CUDA_CHECK(hipEventRecord(reduce_done_event_, reduce_stream_));
         if (defer_completion_wait)
@@ -2672,6 +2741,7 @@ private:
     hipEvent_t gemm_done_event_ = nullptr;
     hipEvent_t reduce_done_event_ = nullptr;
     hipEvent_t a2a_scatter_done_event_ = nullptr;
+    hipEvent_t pack_done_event_ = nullptr;
 };
 
 MoEReduceRS::MoEReduceRS(std::shared_ptr<Context> context,
