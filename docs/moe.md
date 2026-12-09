@@ -531,4 +531,4 @@ GEMM、通信及尾部处理仍计入。输出保存逐 rank 原始 GPU 时间�
 
 ## `MoEReduceRS` `gfx936` 性能优化说明
 
-基于 PR #71（`zhipu`）的 `MoEReduceRS`（`rs_nn` / `rs_nt`）已完成三阶段纯 BF16 优化（Stage 1 系统调度、CU 分区、`u32x4` 非临时 scatter/sum 与并行冷元数据；Stage 2 零屏障 Wave-Local LDS `dwordx4` 汇编尾段重构；Stage 3 私有 `gemm_output_` Chunk-Major 连续布局重构与混合 `buffer_store` 缓存策略），在 8× BW1000（`gfx936`）上通过 `13/13` MoE `ctest` 与 16 组零环境变量空闲 ABBA 验证（`16K×7168` `1.75×–1.88×`、`8K` `1.20×–1.32×`、`16K` `1.13×–1.16×`、`32K` `1.24×–1.28×` 达 **`308.7–324.8 TFLOPS`**）。完整优化机理、逐阶段演进数据、单卡 PMC 证据与证伪实验账本见 [MoEReduceRS gfx936 三阶段优化报告](moe_moereducers_gfx936_opt.md)。
+基于 PR #71（`zhipu`）的 `MoEReduceRS`（`rs_nn` / `rs_nt`）已完成四阶段纯 BF16 优化（Stage 1 系统调度、CU 分区、`u32x4` 非临时 scatter/sum 与并行冷元数据；Stage 2 零屏障 Wave-Local LDS `dwordx4` 汇编尾段重构；Stage 3 私有 `gemm_output_` Chunk-Major 连续布局重构与混合 `buffer_store` 缓存策略；Stage 4 动态 CU 回收、事件门控 80-CU 分段融合散射-求和与块级旋转 Peer 双射），在 8× BW1000（`gfx936`）上通过 `13/13` MoE `ctest` 与 16 组零环境变量空闲 ABBA 验证（`16K×7168` `1.81×–1.93×`、`8K` `1.26×–1.32×`、`16K` `1.14×–1.16×`、`32K` `1.24×–1.27×` 达 **`313.1–325.0 TFLOPS`**，快态 `rs_nt` 达 `319.1 TFLOPS`）。完整优化机理、逐阶段演进数据、硬件控变证据与证伪实验账本见 [MoEReduceRS gfx936 四阶段优化报告](moe_moereducers_gfx936_opt.md)。
