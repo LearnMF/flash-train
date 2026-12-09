@@ -4378,8 +4378,10 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
     const bool use_wave64_scatter =
         wave64_512_scatter && world_size == 8 && topk == 6;
     const bool use_wave64_sum = wave64_512_sum && world_size == 8;
+    const int default_scatter_opt =
+        (serial_pipe_parts > 0 && n_dim > 4096) ? 2 : 3;
     const int scatter_opt = get_env_int_rs_hip(
-        "FTRAIN_MOE_RS_A2A_SCATTER_OPT", serial_pipe_parts > 0 ? 2 : 3);
+        "FTRAIN_MOE_RS_A2A_SCATTER_OPT", default_scatter_opt);
     const bool fast_tail_scatter =
         get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_FAST_TAIL_SCATTER", true);
     const bool deferred_full_sum =
@@ -4419,10 +4421,11 @@ void launch_a2a_signal_pipeline_hardware_wait_impl(
         }
         if (active_count > 0)
         {
+            const int default_blocks = (ntokens <= 4096 && n_dim <= 4096) ? 256 : 320;
             const int fused_blocks = get_env_int_rs_hip(
-                "FTRAIN_MOE_RS_A2A_FUSED_TAIL_BLOCKS", 320);
+                "FTRAIN_MOE_RS_A2A_FUSED_TAIL_BLOCKS", default_blocks);
             const int sum_blks = get_env_int_rs_hip(
-                "FTRAIN_MOE_RS_A2A_FULL_SUM_BLOCKS", 320);
+                "FTRAIN_MOE_RS_A2A_FULL_SUM_BLOCKS", default_blocks);
             const int parts = max(1, min(active_count, serial_pipe_parts));
             if (parts == 1)
             {
@@ -5692,8 +5695,10 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
 {
     const int scatter_budget = max(1, min(64, scatter_block_budget));
     const int sum_budget = max(1, min(kReduceBlocks, sum_block_budget));
+    const int default_scatter_opt =
+        (serial_pipe_parts > 0 && n_dim > 4096) ? 2 : 3;
     const int scatter_opt = get_env_int_rs_hip(
-        "FTRAIN_MOE_RS_A2A_SCATTER_OPT", serial_pipe_parts > 0 ? 2 : 3);
+        "FTRAIN_MOE_RS_A2A_SCATTER_OPT", default_scatter_opt);
     const bool fast_tail_scatter =
         get_env_bool_rs_hip("FTRAIN_MOE_RS_A2A_FAST_TAIL_SCATTER", true);
     const bool deferred_full_sum =
@@ -5744,10 +5749,11 @@ void launch_a2a_signal_pipeline_ragged_hardware_wait_impl(
         }
         if (active_count > 0)
         {
+            const int default_blocks = (ntokens <= 4096 && n_dim <= 4096) ? 256 : 320;
             const int fused_blocks = get_env_int_rs_hip(
-                "FTRAIN_MOE_RS_A2A_FUSED_TAIL_BLOCKS", 320);
+                "FTRAIN_MOE_RS_A2A_FUSED_TAIL_BLOCKS", default_blocks);
             const int sum_blks = get_env_int_rs_hip(
-                "FTRAIN_MOE_RS_A2A_FULL_SUM_BLOCKS", 320);
+                "FTRAIN_MOE_RS_A2A_FULL_SUM_BLOCKS", default_blocks);
             const int parts = max(1, min(active_count, serial_pipe_parts));
             if (parts == 1)
             {

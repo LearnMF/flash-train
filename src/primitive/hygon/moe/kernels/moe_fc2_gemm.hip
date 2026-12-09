@@ -90,48 +90,183 @@ hipFunction_t get_fc2_function(bool weight_nk)
     return module.function;
 }
 
+using fc2_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
+template <bool Pow2Vpr>
 __global__ void fc2_pack_input_kernel(const uint4 *__restrict__ input,
-                                      uint4 *__restrict__ packed_input,
+                                      fc2_u32x4 *__restrict__ packed_input,
                                       const int *__restrict__ gather_index,
+                                      const int *__restrict__ tile_info,
                                       int sorted_capacity,
+                                      int problem_count,
                                       int input_rows,
-                                      int vectors_per_row)
+                                      int vectors_per_row,
+                                      int vpr_shift)
 {
+    int active_rows = sorted_capacity;
+    if (tile_info != nullptr && problem_count > 0)
+    {
+        const int *last_tile = tile_info + (problem_count - 1) * 5;
+        const int tile_end = last_tile[1] + last_tile[2];
+        if (tile_end > 0 && tile_end < active_rows)
+        {
+            active_rows = tile_end;
+        }
+    }
     const int64_t elements =
-        static_cast<int64_t>(sorted_capacity) * vectors_per_row;
+        static_cast<int64_t>(active_rows) * vectors_per_row;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const int mask = vectors_per_row - 1;
     for (int64_t index =
              static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          index < elements;
-         index += static_cast<int64_t>(blockDim.x) * gridDim.x)
+         index += stride)
     {
-        const int row = index / vectors_per_row;
-        const int column = index % vectors_per_row;
+        const int row = Pow2Vpr
+            ? static_cast<int>(index >> vpr_shift)
+            : static_cast<int>(index / vectors_per_row);
+        const int column = Pow2Vpr
+            ? static_cast<int>(index & mask)
+            : static_cast<int>(index % vectors_per_row);
         const int source_row = gather_index[row];
-        packed_input[index] =
-            source_row >= 0 && source_row < input_rows
+        const uint4 v =
+            (source_row >= 0 && source_row < input_rows)
                 ? input[static_cast<int64_t>(source_row) * vectors_per_row +
                         column]
                 : make_uint4(0, 0, 0, 0);
+        __builtin_nontemporal_store(
+            fc2_u32x4{v.x, v.y, v.z, v.w}, packed_input + index);
     }
 }
 
 __global__ void fc2_build_contract_kernel(const int *__restrict__ tile_info,
                                           int *__restrict__ contract,
-                                          int problem_count)
+                                          int problem_count,
+                                          int *__restrict__ chunk_done_flags,
+                                          int *__restrict__ chunk_done_counts,
+                                          int num_done_groups,
+                                          int *__restrict__ signal_buffer,
+                                          int signal_words)
 {
-    const int problem = blockIdx.x * blockDim.x + threadIdx.x;
-    if (problem < problem_count)
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < problem_count)
     {
-        const int *tile = tile_info + problem * 5;
-        contract[problem] = tile[0];
-        contract[problem_count + problem] = tile[1];
-        contract[2 * problem_count + problem] = -1;
-        contract[3 * problem_count + problem] = -1;
-        contract[4 * problem_count + problem] = tile[2];
+        const int *tile = tile_info + tid * 5;
+        contract[tid] = tile[0];
+        contract[problem_count + tid] = tile[1];
+        contract[2 * problem_count + tid] = -1;
+        contract[3 * problem_count + tid] = -1;
+        contract[4 * problem_count + tid] = tile[2];
+    }
+    if (blockIdx.x == 0)
+    {
+        for (int i = threadIdx.x; i < num_done_groups; i += blockDim.x)
+        {
+            if (chunk_done_flags != nullptr)
+            {
+                chunk_done_flags[i] = 0;
+            }
+            if (chunk_done_counts != nullptr)
+            {
+                chunk_done_counts[i] = 0;
+            }
+        }
+        if (signal_buffer != nullptr)
+        {
+            for (int i = threadIdx.x; i < signal_words; i += blockDim.x)
+            {
+                signal_buffer[i] = 0;
+            }
+        }
     }
 }
 
 } // namespace
+
+void moe_fc2_build_contract_and_reset(const int *rank_tile_info,
+                                      int *contract_tile_info,
+                                      int problem_count,
+                                      int *chunk_done_flags,
+                                      int *chunk_done_counts,
+                                      int num_done_groups,
+                                      int *signal_buffer,
+                                      int signal_words,
+                                      hipStream_t stream)
+{
+    const int blocks = std::max(1, (problem_count + 255) / 256);
+    hipLaunchKernelGGL(fc2_build_contract_kernel,
+                       dim3(blocks),
+                       dim3(256),
+                       0,
+                       stream,
+                       rank_tile_info,
+                       contract_tile_info,
+                       problem_count,
+                       chunk_done_flags,
+                       chunk_done_counts,
+                       num_done_groups,
+                       signal_buffer,
+                       signal_words);
+    CUDA_CHECK(hipGetLastError());
+}
+
+void moe_fc2_pack_input(const void *input,
+                        void *packed_input,
+                        const int *sorted_gather_index,
+                        const int *rank_tile_info,
+                        int sorted_capacity,
+                        int input_rows,
+                        int k_dim,
+                        int problem_count,
+                        hipStream_t stream)
+{
+    FTRAIN_CHECK(k_dim > 0 && k_dim % 8 == 0);
+    if (sorted_capacity <= 0 || problem_count <= 0)
+    {
+        return;
+    }
+    const int vectors_per_row = k_dim / 8;
+    const int64_t elements =
+        static_cast<int64_t>(sorted_capacity) * vectors_per_row;
+    const int blocks =
+        static_cast<int>(std::min<int64_t>((elements + 255) / 256, 4096));
+    if ((vectors_per_row & (vectors_per_row - 1)) == 0)
+    {
+        const int vpr_shift = __builtin_ctz(vectors_per_row);
+        hipLaunchKernelGGL((fc2_pack_input_kernel<true>),
+                           dim3(blocks),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(input),
+                           static_cast<fc2_u32x4 *>(packed_input),
+                           sorted_gather_index,
+                           rank_tile_info,
+                           sorted_capacity,
+                           problem_count,
+                           input_rows,
+                           vectors_per_row,
+                           vpr_shift);
+    }
+    else
+    {
+        hipLaunchKernelGGL((fc2_pack_input_kernel<false>),
+                           dim3(blocks),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(input),
+                           static_cast<fc2_u32x4 *>(packed_input),
+                           sorted_gather_index,
+                           rank_tile_info,
+                           sorted_capacity,
+                           problem_count,
+                           input_rows,
+                           vectors_per_row,
+                           0);
+    }
+    CUDA_CHECK(hipGetLastError());
+}
 
 void moe_fc2_prepare_input(const void *input,
                            void *packed_input,
@@ -144,30 +279,24 @@ void moe_fc2_prepare_input(const void *input,
                            int problem_count,
                            hipStream_t stream)
 {
-    FTRAIN_CHECK(k_dim > 0 && k_dim % 8 == 0);
-    const int64_t vectors = static_cast<int64_t>(sorted_capacity) * (k_dim / 8);
-    const int blocks =
-        static_cast<int>(std::min<int64_t>((vectors + 255) / 256, 4096));
-    hipLaunchKernelGGL(fc2_pack_input_kernel,
-                       dim3(blocks),
-                       dim3(256),
-                       0,
-                       stream,
-                       static_cast<const uint4 *>(input),
-                       static_cast<uint4 *>(packed_input),
+    moe_fc2_pack_input(input,
+                       packed_input,
                        sorted_gather_index,
+                       rank_tile_info,
                        sorted_capacity,
                        input_rows,
-                       k_dim / 8);
-    hipLaunchKernelGGL(fc2_build_contract_kernel,
-                       dim3((problem_count + 255) / 256),
-                       dim3(256),
-                       0,
-                       stream,
-                       rank_tile_info,
-                       contract_tile_info,
-                       problem_count);
-    CUDA_CHECK(hipGetLastError());
+                       k_dim,
+                       problem_count,
+                       stream);
+    moe_fc2_build_contract_and_reset(rank_tile_info,
+                                     contract_tile_info,
+                                     problem_count,
+                                     nullptr,
+                                     nullptr,
+                                     0,
+                                     nullptr,
+                                     0,
+                                     stream);
 }
 
 void moe_fc2_gemm_forward(const void *packed_input,

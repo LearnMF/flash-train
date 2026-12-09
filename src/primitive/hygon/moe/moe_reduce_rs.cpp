@@ -102,7 +102,7 @@ private:
     std::vector<std::pair<const char *, std::optional<std::string>>> old_values_;
 };
 
-ScopedEnvironmentValues make_gemm_contract_environment()
+ScopedEnvironmentValues make_gemm_contract_environment(int block_m = 256)
 {
     return {{
         {"FTRAIN_AG_GROUP_GEMM_ASM_MT256", "1"},
@@ -112,6 +112,7 @@ ScopedEnvironmentValues make_gemm_contract_environment()
         {"FTRAIN_AG_GROUP_GEMM_ASM_MT256_DIRECT_OUTPUT", "0"},
         {"FTRAIN_AG_GROUP_GEMM_ASM_MT256_DIRECT_OUTPUT_N_CHUNK_SIGNAL", "1"},
         {"FTRAIN_AG_GROUP_GEMM_RANK_TILE_ENABLE", "1"},
+        {"FTRAIN_MOE_RS_BLOCK_M", block_m == 128 ? "128" : "256"},
     }};
 }
 
@@ -224,12 +225,13 @@ ChunkConfig make_chunk_config(int n_dim,
         if (auto_shape_supported)
         {
             const int default_a2a_target =
-                n_dim >= 16384
+                (n_dim >= 16384 || (!is_rs_nt && n_dim >= 8192))
                     ? 2048
                     : (n_dim > 4096 && n_dim < 8192 && n_dim % 1024 == 0 &&
                        (n_dim / 2) % 512 == 0)
                           ? (n_dim / 2)
-                          : n_dim >= 4096 ? 1024 : n_dim >= 2048 ? 512 : 256;
+                          : n_dim >= 4096 ? 2048
+                          : n_dim >= 2048 ? 512 : 256;
             const int default_target = default_a2a_target;
             int target = get_int_from_env(
                 "FTRAIN_MOE_RS_HCU_AUTO_N_CHUNK_TARGET", default_target);
@@ -1203,6 +1205,7 @@ private:
 
     int prepare_metadata(const Tensor &chosen_experts,
                          int ntokens,
+                         int block_m,
                          hipStream_t stream)
     {
         const bool cache_enabled = get_bool_from_env(
@@ -1214,7 +1217,8 @@ private:
             metadata_topk_src_ == chosen_experts.data_ptr() &&
             metadata_topk_version_ == metadata_version &&
             metadata_topk_ntokens_ == ntokens &&
-            metadata_topk_dtype_ == chosen_experts.scalar_type();
+            metadata_topk_dtype_ == chosen_experts.scalar_type() &&
+            metadata_block_m_ == block_m;
 
         if (cache_hit)
         {
@@ -1266,6 +1270,7 @@ private:
         metadata_topk_version_ = metadata_version;
         metadata_topk_ntokens_ = ntokens;
         metadata_topk_dtype_ = chosen_experts.scalar_type();
+        metadata_block_m_ = block_m;
         metadata_rank_tile_count_ = rank_tile_count;
         return rank_tile_count;
     }
@@ -1279,7 +1284,11 @@ private:
                              const ChunkConfig &chunks,
                              bool n_chunk_signal,
                              bool topk_stage,
-                             bool chunk_major_output = false)
+                             bool chunk_major_output = false,
+                             bool fused_reset_done_in_contract = false,
+                             bool skip_gemm_nchunk_signal = false,
+                             int *signal_buffer_ptr = nullptr,
+                             int signal_buffer_words = 0)
     {
         (void)chosen_experts;
         if (n_chunk_signal)
@@ -1310,33 +1319,74 @@ private:
         const bool pack_on_full =
             a2a_cu_partition_enabled_ &&
             get_bool_from_env("FTRAIN_MOE_RS_PACK_ON_FULL_GPU", true);
-        hipStream_t pack_stream = pack_on_full ? reduce_stream_ : gemm_stream_;
-        moe_fc2_prepare_input(input.data_ptr(),
-                              fc2_packed_input_.data_ptr(),
-                              source_sorted_gather_index_.data_ptr<int>(),
-                              source_rank_tile_info_.data_ptr<int>(),
-                              fc2_contract_info_.data_ptr<int>(),
-                              source_sorted_capacity_,
-                              static_cast<int>(input.size(0)),
-                              k_dim_,
-                              rank_tile_count,
-                              pack_stream);
-        if (pack_on_full)
+        if (fused_reset_done_in_contract && !pack_on_full)
         {
-            CUDA_CHECK(hipEventRecord(pack_done_event_, reduce_stream_));
-            CUDA_CHECK(hipStreamWaitEvent(gemm_stream_, pack_done_event_, 0));
+            moe_fc2_build_contract_and_reset(
+                source_rank_tile_info_.data_ptr<int>(),
+                fc2_contract_info_.data_ptr<int>(),
+                rank_tile_count,
+                n_chunk_done_flags_.data_ptr<int>(),
+                n_chunk_done_counts_.data_ptr<int>(),
+                chunks.num_groups,
+                signal_buffer_ptr,
+                signal_buffer_words,
+                gemm_stream_);
+            CUDA_CHECK(hipEventRecord(flags_reset_event_, gemm_stream_));
+            CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, flags_reset_event_, 0));
+            moe_fc2_pack_input(input.data_ptr(),
+                               fc2_packed_input_.data_ptr(),
+                               source_sorted_gather_index_.data_ptr<int>(),
+                               source_rank_tile_info_.data_ptr<int>(),
+                               source_sorted_capacity_,
+                               static_cast<int>(input.size(0)),
+                               k_dim_,
+                               rank_tile_count,
+                               gemm_stream_);
         }
+        else
+        {
+            hipStream_t pack_stream = pack_on_full ? reduce_stream_ : gemm_stream_;
+            moe_fc2_pack_input(input.data_ptr(),
+                               fc2_packed_input_.data_ptr(),
+                               source_sorted_gather_index_.data_ptr<int>(),
+                               source_rank_tile_info_.data_ptr<int>(),
+                               source_sorted_capacity_,
+                               static_cast<int>(input.size(0)),
+                               k_dim_,
+                               rank_tile_count,
+                               pack_stream);
+            moe_fc2_build_contract_and_reset(
+                source_rank_tile_info_.data_ptr<int>(),
+                fc2_contract_info_.data_ptr<int>(),
+                rank_tile_count,
+                nullptr,
+                nullptr,
+                0,
+                nullptr,
+                0,
+                pack_stream);
+            if (pack_on_full)
+            {
+                CUDA_CHECK(hipEventRecord(pack_done_event_, reduce_stream_));
+                CUDA_CHECK(hipStreamWaitEvent(gemm_stream_, pack_done_event_, 0));
+            }
+        }
+        const bool pass_nchunk_ptrs = n_chunk_signal && !skip_gemm_nchunk_signal;
+        const int gemm_done_groups =
+            (n_chunk_signal && (chunk_major_output || pass_nchunk_ptrs))
+                ? chunks.num_groups
+                : 0;
         moe_fc2_gemm_forward(
             fc2_packed_input_.data_ptr(),
             weight.data_ptr(),
             source_sorted_token_ids_.data_ptr<int>(),
             fc2_contract_info_.data_ptr<int>(),
             gemm_output_.data_ptr(),
-            n_chunk_signal
+            pass_nchunk_ptrs
                 ? (topk_stage ? gemm_done_counts_.data_ptr<int>()
                               : n_chunk_done_counts_.data_ptr<int>())
                 : nullptr,
-            n_chunk_signal
+            pass_nchunk_ptrs
                 ? (topk_stage ? gemm_done_flags_.data_ptr<int>()
                               : n_chunk_done_flags_.data_ptr<int>())
                 : nullptr,
@@ -1345,7 +1395,7 @@ private:
             n_dim_,
             k_dim_,
             chunks.chunk_size_n,
-            n_chunk_signal ? chunks.num_groups : 0,
+            gemm_done_groups,
             gemm_stream_,
             !active_weight_native_kn_,
             chunk_major_output);
@@ -2092,10 +2142,11 @@ private:
     {
         FTRAIN_CHECK(!a2a_async_pending_)
             << "MoEReduceRS has a pending async A2A; call wait_a2a first";
-        ScopedEnvironmentValues gemm_contract_env = make_gemm_contract_environment();
         active_weight_native_kn_ = gemm_variant_ == "rs_nn";
         validate_inputs(input, weight, chosen_experts, expert_weight);
         const int ntokens = chosen_experts.size(0);
+        ScopedEnvironmentValues gemm_contract_env =
+            make_gemm_contract_environment(256);
         Tensor out = make_output(ntokens, std::move(output));
         const bool ragged_partition = has_ragged_partition(ntokens);
         // Normally an equal rank-M partition uses the lower-overhead fixed-M
@@ -2283,56 +2334,66 @@ private:
         CUDA_CHECK(hipStreamWaitEvent(gemm_stream_, input_ready_event_, 0));
         CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, input_ready_event_, 0));
 
-        // The old host implementation reset the signal state on the GEMM
-        // stream and published that reset before the reduce stream could
-        // inspect the flags. Keeping the reset on current_stream can race a
-        // later invocation and does not reproduce the old stream graph.
-        CUDA_CHECK(hipMemsetAsync(n_chunk_done_flags_.data_ptr<int>(),
-                                  0,
-                                  sizeof(int) * chunks.num_groups,
-                                  gemm_stream_));
-        CUDA_CHECK(hipMemsetAsync(n_chunk_done_counts_.data_ptr<int>(),
-                                  0,
-                                  sizeof(int) * chunks.num_groups,
-                                  gemm_stream_));
-        if (topk_stage)
+        const bool pack_on_full =
+            a2a_cu_partition_enabled_ &&
+            get_bool_from_env("FTRAIN_MOE_RS_PACK_ON_FULL_GPU", true);
+        const bool use_fused_reset =
+            !topk_stage && !v36_task_control_.defined() && !pack_on_full;
+
+        if (!use_fused_reset)
         {
-            CUDA_CHECK(hipMemsetAsync(gemm_done_flags_.data_ptr<int>(),
+            // The old host implementation reset the signal state on the GEMM
+            // stream and published that reset before the reduce stream could
+            // inspect the flags. Keeping the reset on current_stream can race a
+            // later invocation and does not reproduce the old stream graph.
+            CUDA_CHECK(hipMemsetAsync(n_chunk_done_flags_.data_ptr<int>(),
                                       0,
                                       sizeof(int) * chunks.num_groups,
                                       gemm_stream_));
-            CUDA_CHECK(hipMemsetAsync(gemm_done_counts_.data_ptr<int>(),
+            CUDA_CHECK(hipMemsetAsync(n_chunk_done_counts_.data_ptr<int>(),
                                       0,
                                       sizeof(int) * chunks.num_groups,
                                       gemm_stream_));
+            if (topk_stage)
+            {
+                CUDA_CHECK(hipMemsetAsync(gemm_done_flags_.data_ptr<int>(),
+                                          0,
+                                          sizeof(int) * chunks.num_groups,
+                                          gemm_stream_));
+                CUDA_CHECK(hipMemsetAsync(gemm_done_counts_.data_ptr<int>(),
+                                          0,
+                                          sizeof(int) * chunks.num_groups,
+                                          gemm_stream_));
+            }
+            if (v36_task_control_.defined())
+            {
+                CUDA_CHECK(hipMemsetAsync(v36_task_control_.data_ptr<int>(),
+                                          0,
+                                          sizeof(int) *
+                                              static_cast<size_t>(
+                                                  v36_task_control_capacity_),
+                                          gemm_stream_));
+            }
+            if (topk_stage)
+            {
+                CUDA_CHECK(hipMemsetAsync(topk_stage_.data_ptr(),
+                                          0,
+                                          sizeof(float) *
+                                              static_cast<size_t>(ntokens) *
+                                              n_dim_,
+                                          gemm_stream_));
+            }
+            if (active_a2a_signal_pipeline && !a2a_signal_buffers_.empty())
+            {
+                CUDA_CHECK(hipMemsetAsync(
+                    a2a_signal_buffers_[rank_].data_ptr<int>(),
+                    0,
+                    static_cast<size_t>(a2a_signal_stride_) * sizeof(int),
+                    gemm_stream_));
+            }
+            CUDA_CHECK(hipEventRecord(flags_reset_event_, gemm_stream_));
+            CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, flags_reset_event_, 0));
         }
-        if (v36_task_control_.defined())
-        {
-            CUDA_CHECK(hipMemsetAsync(v36_task_control_.data_ptr<int>(),
-                                      0,
-                                      sizeof(int) *
-                                          static_cast<size_t>(
-                                              v36_task_control_capacity_),
-                                      gemm_stream_));
-        }
-        if (topk_stage)
-        {
-            CUDA_CHECK(hipMemsetAsync(topk_stage_.data_ptr(),
-                                      0,
-                                      sizeof(float) *
-                                          static_cast<size_t>(ntokens) * n_dim_,
-                                      gemm_stream_));
-        }
-        if (active_a2a_signal_pipeline && !a2a_signal_buffers_.empty())
-        {
-            CUDA_CHECK(hipMemsetAsync(
-                a2a_signal_buffers_[rank_].data_ptr<int>(),
-                0,
-                static_cast<size_t>(a2a_signal_stride_) * sizeof(int),
-                gemm_stream_));
-        }
-        CUDA_CHECK(hipEventRecord(flags_reset_event_, gemm_stream_));
-        CUDA_CHECK(hipStreamWaitEvent(reduce_stream_, flags_reset_event_, 0));
 
         const bool scatter_opt_enabled =
             get_int_from_env("FTRAIN_MOE_RS_A2A_SCATTER_OPT", 3) > 0;
@@ -2353,9 +2414,36 @@ private:
               a2a_adaptive_admission_enabled_) &&
             chunk_major_scatter_ready &&
             get_bool_from_env("FTRAIN_MOE_RS_CHUNK_MAJOR_OUTPUT", true);
+        const bool single_group_serial_ready =
+            !upstream_only && !topk_stage && scale_in_reduce &&
+            chunks.n_chunk_signal && chunks.num_groups == 1 &&
+            n_dim_ <= 4096 && !active_ragged_a2a_cooperative &&
+            (active_ragged_a2a_signal || active_a2a_signal_pipeline) &&
+            a2a_hardware_wait_enabled_ && !a2a_split_pipeline_enabled_ &&
+            !(a2a_paced_scatter_enabled_ || a2a_admitted_scatter_enabled_ ||
+              a2a_adaptive_admission_enabled_) &&
+            chunk_major_scatter_ready;
+        const bool is_rs_nt = !active_weight_native_kn_;
+        const bool default_serial_fused =
+            (chunk_major_output || single_group_serial_ready) &&
+            world_size_ == 8 &&
+            (is_rs_nt || n_dim_ <= 4096 ||
+             (n_dim_ > 4096 && n_dim_ < 8192) ||
+             (n_dim_ >= 32768 && !a2a_cu_partition_enabled_));
+        const bool serial_fused_enabled =
+            (chunk_major_output || single_group_serial_ready) &&
+            world_size_ == 8 &&
+            get_bool_from_env("FTRAIN_MOE_RS_A2A_SERIAL_FUSED",
+                              default_serial_fused);
+        const bool skip_gemm_nchunk_signal =
+            serial_fused_enabled && !upstream_only && !topk_stage;
+        int *const signal_buf_ptr =
+            (active_a2a_signal_pipeline && !a2a_signal_buffers_.empty())
+                ? a2a_signal_buffers_[rank_].data_ptr<int>()
+                : nullptr;
 
-        const int rank_tile_count =
-            prepare_metadata(chosen_experts, ntokens, gemm_stream_);
+        const int rank_tile_count = prepare_metadata(
+            chosen_experts, ntokens, block_m_, gemm_stream_);
         launch_grouped_gemm(input,
                             gemm_weight,
                             chosen_experts,
@@ -2365,7 +2453,11 @@ private:
                             chunks,
                             n_chunk_signal,
                             topk_stage,
-                            chunk_major_output);
+                            chunk_major_output,
+                            use_fused_reset,
+                            skip_gemm_nchunk_signal,
+                            signal_buf_ptr,
+                            signal_buf_ptr ? a2a_signal_stride_ : 0);
         if (upstream_only)
         {
             // Diagnostic contract: expose the routed, unscaled grouped-GEMM
@@ -2423,16 +2515,6 @@ private:
         // must serialize after the scale pass.  Scale-in-reduce and topk-stage
         // keep their N-chunk overlap.
         const bool needs_post_gemm_scale = !topk_stage && !scale_in_reduce;
-        const bool is_rs_nt = !active_weight_native_kn_;
-        const bool default_serial_fused =
-            chunk_major_output && world_size_ == 8 &&
-            (is_rs_nt || n_dim_ <= 4096 ||
-             (n_dim_ > 4096 && n_dim_ < 8192) ||
-             (n_dim_ >= 32768 && !a2a_cu_partition_enabled_));
-        const bool serial_fused_enabled =
-            chunk_major_output && world_size_ == 8 &&
-            get_bool_from_env("FTRAIN_MOE_RS_A2A_SERIAL_FUSED",
-                              default_serial_fused);
         const int default_pipe_parts =
             n_dim_ >= 32768
                 ? 8
@@ -2454,7 +2536,7 @@ private:
             !serial_fused_enabled && chunk_major_output && world_size_ == 8 &&
             get_bool_from_env(
                 "FTRAIN_MOE_RS_A2A_SCATTER_PEER_STRIPE",
-                n_dim_ >= 16384 && !a2a_cu_partition_enabled_);
+                n_dim_ >= 8192 && !a2a_cu_partition_enabled_);
 
         const bool deferred_full_sum =
             active_a2a_signal_pipeline && a2a_hardware_wait_enabled_ &&
@@ -2727,6 +2809,7 @@ private:
     int64_t metadata_topk_version_ = -1;
     int metadata_topk_ntokens_ = 0;
     ScalarType metadata_topk_dtype_ = ScalarType::Undefined;
+    int metadata_block_m_ = 0;
     int metadata_rank_tile_count_ = 0;
 
     void **d_reduce_buffer_ptrs_ = nullptr;

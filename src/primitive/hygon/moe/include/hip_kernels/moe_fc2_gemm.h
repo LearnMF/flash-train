@@ -8,6 +8,26 @@ namespace ftrain
 namespace moe
 {
 
+void moe_fc2_build_contract_and_reset(const int *rank_tile_info,
+                                      int *contract_tile_info,
+                                      int problem_count,
+                                      int *chunk_done_flags,
+                                      int *chunk_done_counts,
+                                      int num_done_groups,
+                                      int *signal_buffer,
+                                      int signal_words,
+                                      hipStream_t stream);
+
+void moe_fc2_pack_input(const void *input,
+                        void *packed_input,
+                        const int *sorted_gather_index,
+                        const int *rank_tile_info,
+                        int sorted_capacity,
+                        int input_rows,
+                        int k_dim,
+                        int problem_count,
+                        hipStream_t stream);
+
 void moe_fc2_prepare_input(const void *input,
                            void *packed_input,
                            const int *sorted_gather_index,
