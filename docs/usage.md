@@ -321,7 +321,8 @@ FTRAIN_KDA_DEV=1 KDA_G2_S4_HF=0 python3 bench.py
 | 定长索引器与 Top-K | `DSA.indexer_forward_wrapper`、`DSA.indexer_top_k_wrapper` | Q `[B,Sq,H,D]`、K `[B,Sk,1,D]`、权重 `[B,Sq,H]`。将 `scores[B,Sq,Sk]` 展平为 `[B*Sq,Sk]` 交给 Top-K，另传每行可见键数。返回 INT32 索引和可选 FP32 分数。 |
 | 变长索引器与 Top-K | `DSA.indexer_forward_wrapper`、`DSA.indexer_top_k_thd_wrapper`、`indexer_top_k_thd_chunked` | Q `[Tq,H,D]`、K `[Tk,1,D]`、权重 `[Tq,H]`，传入 `cu_seqlens_q/kv`、`max_seqlen_kv` 及可选 `q_causal_offsets`。分块入口按 `max_score_bytes` 限制中间分数张量。 |
 | 压紧与普通注意力 | `DSA.compactify_wrapper`、`sparse_attn_forward`、`DSA.sparse_attention_backward_wrapper` | 将全局 INT32 索引的有效项压紧，随后把 `indices, topk_length` 传给前反向。Q 与 KV 使用连续的展平 token 维。前向返回 `out, lse`，反向用它们计算 `dq, dkv, d_sink`。 |
-| 稀疏辅助损失 | `sparse_attn_fwd_indexer`、`DSA.sparse_attn_target`、`DSA.sparse_indexer_predict`、`DSA.indexer_backward_sparse` | 索引器候选占最前面的 `indexer_topk` 列，空位用 `-1`，随后接滑窗索引。前向额外返回 `max_logits, lse_indexer`。用 `lse_indexer` 及压缩候选生成教师分布，索引器预测与之对齐。反向把教师缓冲区覆盖为分数梯度并返回 Q、权重和 K 的梯度。 |
+| 稀疏辅助损失（Drop-in 分步） | `sparse_attn_fwd_indexer`、`DSA.sparse_attn_target`、`DSA.sparse_indexer_predict`、`DSA.indexer_backward_sparse` | 索引器候选占最前面的 `indexer_topk` 列，空位用 `-1`，随后接滑窗索引。前向额外返回 `max_logits, lse_indexer`。用 `lse_indexer` 及压缩候选生成教师分布，索引器预测与之对齐。反向把教师缓冲区覆盖为分数梯度并返回 Q、权重和 K 的梯度。 |
+| 跨算子融合快路径（Fused） | `DSA.indexer_fwd_topk_wrapper`、`DSA.sparse_attn_fwd_indexer_wrapper(..., return_scores=...)`、`DSA.sparse_attention_backward_wrapper(..., index_lse=..., attn_scores=...)`、`DSA.indexer_predict_and_kl_loss` | 在同一套库中提供可选融合入口：① 流式在线 Radix Top-K 直接产出 `indices, values, attn_indices`（消除 64K 下 4 GiB `scores` 落地与 `torch.cat`）；② 前向可选缓存 FP16 得分 `attn_scores`（仅 `TP=1 & S<=32K` 启用，`TP>=2` 与 `64K` 自动返回 `None`），反向传入 `index_lse` 时顺带融合产出 `target` 省去 `sparse_attn_target` 重算；③ 复用 `values` 单核完成 `predict + KL loss`。开启 `USE_DETERMINISTIC=1`、传入 `topk_length` 或非标准形状时自动回退至通用路径。 |
 | 密集辅助损失 | `DSA.dense_indexer_score`、`DSA.dense_attn_score`、`DSA.dense_indexer_backward_wrapper` | 前两项返回 FP32 的 `out, denom`。反向使用教师分数及 L1 范数、索引器 logits 及 LSE。BSHD 也可以直接调用 `DSA.indexer_backward_dense`。反向会覆盖 logits 缓冲区。 |
 
 稀疏注意力使用 Q `[Tq,H,D]`、共享 KV `[Tk,D]` 或 `[Tk,1,D]`、FP32 sink `[H]` 和 INT32 候选 `[Tq,K]`。输出的 value 维为 512。已有候选索引时可独立调用普通注意力。
@@ -467,6 +468,258 @@ def flash_train_dsa_forward(q, kv, topk_idxs, softmax_scale, d_v=512,
 - 在 `megatron/core/transformer/hyper_connection.py` 的 `HyperConnectionModule.__init__` 中，为 HIP 的 `use_fused_mhc` 分支绑定 `fused_proj_rms_compute_h`、`fused_proj_rms`、`fused_sinkhorn`、`fused_h_aggregate`、`fused_h_post_bda`，对应设置现有的五个 `self._*_op`。启用 `enable_hyper_connections` 和 `use_fused_mhc`，并使用 V4-Flash 配方中的流数和 Sinkhorn 迭代数。Megatron 的 checkpoint、通信和参数精度逻辑继续由框架管理。
 
 本页验证的是 HCU 上的算子链、THD 布局和上述前向适配函数。接入具体的 Megatron 训练分支时，用同一 microbatch 比较融合与 PyTorch 路径的 loss 和梯度，再启用该分支支持的并行配置。
+
+#### Megatron-LM 中 DSA 的两种接入方案（Drop-in vs Fused 跨算子融合）
+
+`feat/dsa-opt` 在**同一个 `flash-train` 包**内同时支持两种 Megatron-LM 接入方案，二者共享全部底层单算子优化（P0-A 长序列有界显存反向、P0-B `TP=2/4/8` Split-D 与 32× 减原子、64K 32-bit 索引修复、Compressor 18.1× 向量化反向），区别在于是否跨越原 `zhipu` API 边界做 3 处算子融合：
+
+| 对比项 | 方案一：DSA Drop-in（零改接口） | 方案二：最优 DSA（Fused 跨算子融合） |
+|---|---|---|
+| **Megatron 侧改动量** | **零业务代码改动**：仅按上文把后端绑定到 `flash_train.torch.DSA` 并替换安装 wheel | 在 CSA2 Attention 的 `autograd.Function` 与 `dsa_kernels.py` 中修改 **3 处边界调用（约 10 行）**，并在 `ctx.save_for_backward` 多传递 `vals`（及可选 `attn_scores`） |
+| **3 处边界差异** | ① `indexer_forward_wrapper` → `indexer_top_k_wrapper` → PyTorch 滑窗拼接<br>② `sparse_attention_backward_wrapper` 后再单独调 `sparse_attn_target`<br>③ `sparse_indexer_predict` + PyTorch 拼接 KL loss | ① 替换为 `DSA.indexer_fwd_topk_wrapper(..., window_size=W, return_val=True)`<br>② 前向可选 `return_scores=True`，反向多传 `index_lse` / `attn_scores` 直接返回 `target`<br>③ 替换为 `DSA.indexer_predict_and_kl_loss(vals, ids, target)` |
+| **`8k–64k × TP=1..8` 加速比（vs `zhipu`）** | `1.12×–2.47×`（4K `1.60×–2.79×`），修复 64K 崩溃与 TP 倒挂 | **`1.42×–3.34×`**（4K `2.02×–3.94×`），在 Drop-in 基础上再快 `25%–38%` |
+| **相对 `zhipu` 跨层常驻增量** | 严格 **`+0.000 GiB/层`** | `TP=2/4/8` 及 `TP=1@64k` 仅 **`+0.016 ~ +0.125 GiB/层`**（仅 `vals`，占全层常驻 `1.3%–4.7%`）；`TP=1@8k–32k` 开 `return_scores=True` 时为 `+0.641 / +1.281 / +2.563 GiB/层`，设为 `return_scores=False` 即降回仅 `vals` |
+| **64K `scores` 单层峰值** | 仍需临时落地 `4.00 GiB` FP32 `scores` 矩阵 | 流式在线 Radix Top-K 彻底抹零（`64K/TP=8` 单层峰值再省 `1.10 GiB`） |
+| **回退与并行边界** | 全形状、变长 `THD/CP`、`USE_DETERMINISTIC=1` 原样生效 | 标准 CSA2（`D=512, K=512, W=128, H ∈ {64,32,16,8}`）命中融合快路径；开启 `USE_DETERMINISTIC=1`、传入 `topk_length` 或非标准形状时自动回退通用实现；变长打包 `THD/CP` 沿用 `indexer_top_k_thd_chunked` + `build_attention_indices` |
+
+##### 1. 方案一：DSA Drop-in（零改 Megatron 调用链）
+
+在 Megatron Core 的 `megatron/core/transformer/experimental_attention_variant/dsa_kernels.py` 中保持原有 `_ensure_dsa_namespace()` 指向 `flash_train.torch.DSA` 及上文 `flash_train_dsa_forward` 适配即可，**Compressor 与稀疏注意力的 `autograd.Function` 无需任何接口修改**。若需在 Megatron 自定义层里显式封装，Drop-in 的标准前反向骨架如下：
+
+```python
+import torch
+from flash_train.torch import DSA
+
+
+class CSACompressorFunction(torch.autograd.Function):
+    """Drop-in 与 Fused 两种方案完全共用的 Compressor 封装（TP/CP 外围逻辑留在 Megatron）。"""
+
+    @staticmethod
+    def forward(ctx, kv, score, ape, prefix, comp_prefix, ratio, head_dim, coff, total_comp):
+        out = DSA.csa_compressor_forward_wrapper(
+            kv, score, ape, prefix, comp_prefix, ratio, head_dim, coff, total_comp,
+        )["out"]
+        ctx.save_for_backward(kv, score, ape, prefix, comp_prefix)
+        ctx.meta = (ratio, head_dim, coff)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        kv, score, ape, prefix, comp_prefix = ctx.saved_tensors
+        ratio, head_dim, coff = ctx.meta
+        gkv, gs, gape = DSA.csa_compressor_backward_wrapper(
+            kv, score, ape, prefix, comp_prefix, grad_out.contiguous(), ratio, head_dim, coff,
+        )
+        return gkv, gs, gape, None, None, None, None, None, None
+
+
+class MegatronCSADropInFunction(torch.autograd.Function):
+    """方案一（Drop-in）：严格沿用 zhipu 原 9 算子边界，跨层常驻增量为 0。"""
+
+    @staticmethod
+    def forward(
+        ctx, q, kv, sink, iq, iw, ck, ik,
+        ratio, top_k, window_size, scale_attn, scale_idx, loss_coeff,
+    ):
+        S, S_k = q.size(0), ck.size(0)
+        rows = torch.arange(S, dtype=torch.int32, device=q.device)
+        limits = (rows + 1) // ratio
+        offs = torch.arange(window_size - 1, -1, -1, dtype=torch.int32, device=q.device)
+
+        with torch.no_grad():
+            scores = DSA.indexer_forward_wrapper(
+                iq[None], ik[None, :, None], iw[None], ratio=ratio, sm_scale=scale_idx,
+            )["scores"][0]
+            ids = DSA.indexer_top_k_wrapper(scores, limits, top_k, return_val=True)["indices"]
+            del scores  # 立即释放 scores，不跨层常驻
+            sliding = rows[:, None] - offs[None, :]
+            sliding = (sliding + S_k).masked_fill(sliding < 0, -1)
+            indices = torch.cat((ids, sliding), dim=1)
+
+        pool = torch.cat((ck, kv), dim=0)
+        out, _, lse, index_lse = DSA.sparse_attn_fwd_indexer_wrapper(
+            q, pool, sink, indices,
+            softmax_scale=scale_attn, indexer_topk=top_k, return_scores=False,
+        )
+        ctx.save_for_backward(q, pool, out, lse, index_lse, sink, indices, ids, ck, iq, iw, ik)
+        ctx.meta = (S_k, scale_attn, scale_idx, loss_coeff)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, pool, out, lse, index_lse, sink, indices, ids, ck, iq, iw, ik = ctx.saved_tensors
+        S_k, scale_attn, scale_idx, loss_coeff = ctx.meta
+        S = q.size(0)
+
+        attn_grads = DSA.sparse_attention_backward_wrapper(
+            q, pool, out, dout, lse, sink, indices, softmax_scale=scale_attn,
+        )
+        target = DSA.sparse_attn_target(
+            q[None], ck[None], index_lse[None], ids[None], softmax_scale=scale_attn,
+        )["target"]
+        predict = DSA.sparse_indexer_predict(
+            iq[None], ik[None], iw[None], ids[None], softmax_scale=scale_idx,
+        )["predict"]
+        _kl_loss = (
+            target * (target.clamp_min(1e-30).log() - predict.clamp_min(1e-30).log())
+        ).sum() / S
+        idx_grads = DSA.indexer_backward_sparse(
+            iq[None], iw[None], ik[None], target, predict, ids[None],
+            sm_scale=scale_idx, loss_coeff=loss_coeff,
+        )
+        dkv = attn_grads["dkv"]
+        return (
+            attn_grads["dq"], dkv[S_k:], attn_grads["d_sink"],
+            idx_grads["d_index_q"][0], idx_grads["d_weights"][0],
+            dkv[:S_k], idx_grads["d_index_k"][0],
+            None, None, None, None, None, None,
+        )
+```
+
+##### 2. 方案二：最优 DSA（Fused 跨算子融合）
+
+在 Megatron Core 侧接入 Fused 方案只需两步：
+1. 若使用 `dsa_kernels.py` 的统一前向包装函数，给 `flash_train_dsa_forward` 增加可选 `return_scores: bool = False`，在 `0 < indexer_topk < topk_idxs.shape[-1]` 分支透传给 `DSA.sparse_attn_fwd_indexer_wrapper(..., return_scores=return_scores)` 并将第 4 个返回值 `attn_scores`（`TP>=2` 或 `S=64K` 时自动为 `None`）传给反向；
+2. 在 CSA2 的 `autograd.Function` 中替换上述 3 处边界调用（其余 QKV 线性投影、RoPE、Compressor、TP/SP 通信与 Activation Recompute 逻辑保持原样）：
+
+```python
+import torch
+from flash_train.torch import DSA
+
+
+class MegatronCSAFusedFunction(torch.autograd.Function):
+    """方案二（Fused 跨算子融合）：在 Drop-in 基础上改 3 处调用，端到端再提速 25%-38%。"""
+
+    @staticmethod
+    def forward(
+        ctx, q, kv, sink, iq, iw, ck, ik,
+        ratio, top_k, window_size, scale_attn, scale_idx, loss_coeff,
+        save_attn_scores=True,
+    ):
+        S_k = ck.size(0)
+
+        # 融合点 ①：单核流式在线 Radix Top-K，直接输出 ids / vals / 含滑窗的 attn_indices
+        # 不再落地 4 GiB scores 矩阵，也无需 PyTorch 手动拼接滑窗
+        with torch.no_grad():
+            idx_out = DSA.indexer_fwd_topk_wrapper(
+                iq, ik, iw,
+                ratio=ratio, sm_scale=scale_idx,
+                top_k=top_k, window_size=window_size, return_val=True,
+            )
+            ids = idx_out["indices"]
+            vals = idx_out["values"]          # [S, K] FP32，仅 +0.016~0.125 GiB/层
+            indices = idx_out["attn_indices"] # [S, K+W] INT32
+
+        pool = torch.cat((ck, kv), dim=0)
+
+        # 融合点 ②（前向）：return_scores=True 时返回 5 元组，仅在 TP=1(H=64) 且 S<=32K 时分配 FP16 scores；
+        # TP=2/4/8 或 S=64K 自动返回 None（零显存开销）。
+        # 若 TP=1 多层无重算场景需严控跨层显存，可传 save_attn_scores=False（返回 4 元组）。
+        if save_attn_scores:
+            out, _, lse, index_lse, attn_scores = DSA.sparse_attn_fwd_indexer_wrapper(
+                q, pool, sink, indices,
+                softmax_scale=scale_attn, indexer_topk=top_k, return_scores=True,
+            )
+        else:
+            out, _, lse, index_lse = DSA.sparse_attn_fwd_indexer_wrapper(
+                q, pool, sink, indices,
+                softmax_scale=scale_attn, indexer_topk=top_k, return_scores=False,
+            )
+            attn_scores = None
+
+        # PyTorch save_for_backward 支持保存 None 占位
+        ctx.save_for_backward(
+            q, pool, out, lse, index_lse, sink, indices, ids, vals, attn_scores, iq, iw, ik,
+        )
+        ctx.meta = (S_k, top_k, scale_attn, scale_idx, loss_coeff)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        (
+            q, pool, out, lse, index_lse, sink,
+            indices, ids, vals, attn_scores, iq, iw, ik,
+        ) = ctx.saved_tensors
+        S_k, top_k, scale_attn, scale_idx, loss_coeff = ctx.meta
+
+        # 融合点 ②（反向）：传入 index_lse (+ 可选 attn_scores)，直接返回 target，
+        # 彻底省掉独立的 DSA.sparse_attn_target 重算
+        attn_grads = DSA.sparse_attention_backward_wrapper(
+            q, pool, out, dout, lse, sink, indices,
+            softmax_scale=scale_attn,
+            index_lse=index_lse,
+            indexer_topk=top_k,
+            attn_scores=attn_scores,
+        )
+        target = attn_grads["target"][None]
+
+        # 融合点 ③：复用前向 vals，单核完成 predict softmax 与 KL loss（快 10.8x）
+        pk = DSA.indexer_predict_and_kl_loss(vals[None], ids[None], target)
+        predict, _kl_loss = pk["predict"], pk["loss"]
+
+        idx_grads = DSA.indexer_backward_sparse(
+            iq[None], iw[None], ik[None], target, predict, ids[None],
+            sm_scale=scale_idx, loss_coeff=loss_coeff,
+        )
+        dkv = attn_grads["dkv"]
+        return (
+            attn_grads["dq"], dkv[S_k:], attn_grads["d_sink"],
+            idx_grads["d_index_q"][0], idx_grads["d_weights"][0],
+            dkv[:S_k], idx_grads["d_index_k"][0],
+            None, None, None, None, None, None, None,
+        )
+
+
+# Megatron Self-Attention forward 侧通过配置开关在两种方案之间无痛切换：
+def megatron_csa_core_attention(
+    q, kv, sink, iq, iw, akv, ascore, aape, ikv, iscore, iape,
+    prefix, comp_prefix, *, ratio=4, top_k=512, window_size=128,
+    d_attn=512, d_idx=128, coff=2, loss_coeff=1.0,
+    use_fused_dsa=True, save_attn_scores=True,
+):
+    total_comp = q.size(0) // ratio
+    ck = CSACompressorFunction.apply(
+        akv, ascore, aape, prefix, comp_prefix, ratio, d_attn, coff, total_comp,
+    )
+    ik = CSACompressorFunction.apply(
+        ikv, iscore, iape, prefix, comp_prefix, ratio, d_idx, coff, total_comp,
+    )
+    scale_attn, scale_idx = d_attn ** -0.5, d_idx ** -0.5
+    if use_fused_dsa:
+        return MegatronCSAFusedFunction.apply(
+            q, kv, sink, iq, iw, ck, ik,
+            ratio, top_k, window_size, scale_attn, scale_idx, loss_coeff, save_attn_scores,
+        )
+    return MegatronCSADropInFunction.apply(
+        q, kv, sink, iq, iw, ck, ik,
+        ratio, top_k, window_size, scale_attn, scale_idx, loss_coeff,
+    )
+```
+
+> **落地建议**：① 先替换 wheel 走 `use_fused_dsa=False`（Drop-in）完成零改动精度与集群稳定性基线验证；② 在主力定长 CSA2 训练配置中打开 `use_fused_dsa=True` 吃满融合收益；③ 若开启 Megatron 全层激活重算（`--recompute-granularity full`），`MegatronCSAFusedFunction.forward` 仅在重算阶段短暂持有 `vals`/`attn_scores`，不存在跨层叠加，可直接保持 `save_attn_scores=True`；若 `TP=1` 且关闭重算、显存吃紧，将 `save_attn_scores=False` 即可把跨层常驻增量压回仅 `vals`（`+0.016 ~ +0.063 GiB/层`）。
+
+##### 3. `gfx936`（BW1000）全矩阵性能与显存对照（`feat/dsa-opt` vs `origin/zhipu`）
+
+CSA2 标准配置（`R=4, K=512, W=128, D=512, IH=64, ID=128, H=64/TP`），单层峰值由 `torch.cuda.max_memory_allocated() / 1024**3`（GiB）实测，跨层常驻增量以 `origin/zhipu = 0.000 GiB/层` 为基准（绝对全层 `saved_for_backward` 见下表末列）：
+
+| TP | S | Fused (ms) | Drop-in (ms) | `zhipu` (ms) | Fused 加速 | Drop-in 加速 | Fused / Drop-in / `zhipu` 单层峰值 (GiB) | Fused 跨层常驻增量 (GiB/层) | Fused / `zhipu` 全层常驻 (GiB/层) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 8k | 20.25 | 24.95 | 36.05 | 1.780× | 1.445× | 4.19 / 3.54 / 3.51 | +0.641 | 1.849 / 1.208 |
+| 1 | 16k | 51.63 | 62.06 | 74.02 | 1.434× | 1.193× | 6.45 / 5.14 / 7.02 | +1.281 | 3.698 / 2.417 |
+| 1 | 32k | 112.03 | 141.75 | 159.12 | 1.420× | 1.123× | 12.27 / 9.75 / 14.04 | +2.563 | 7.396 / 4.834 |
+| 1 | 64k | 286.95 | 353.66 | CRASH | 修复崩溃 | 修复崩溃 | 19.59 / 19.49 / CRASH (P0前 35.29) | +0.125 | 9.793 / 9.668 |
+| 2 | 8k | 17.70 | 23.87 | 54.36 | 3.071× | 2.277× | 1.61 / 1.58 / 1.88 | +0.016 | 0.722 / 0.707 |
+| 2 | 16k | 44.44 | 57.60 | 108.48 | 2.441× | 1.883× | 2.91 / 2.87 / 3.76 | +0.031 | 1.444 / 1.413 |
+| 2 | 32k | 98.13 | 131.74 | 243.73 | 2.484× | 1.850× | 5.78 / 5.74 / 7.53 | +0.063 | 2.889 / 2.826 |
+| 2 | 64k | 229.99 | 320.83 | 522.59 | 2.272× | 1.629× | 11.56 / 11.47 / 15.05 | +0.125 | 5.777 / 5.652 |
+| 4 | 8k | 15.73 | 21.23 | 52.46 | 3.335× | 2.471× | 0.95 / 0.93 / 1.07 | +0.016 | 0.471 / 0.456 |
+| 4 | 16k | 39.14 | 51.16 | 105.12 | 2.686× | 2.055× | 1.89 / 1.87 / 2.13 | +0.031 | 0.942 / 0.911 |
+| 4 | 32k | 91.96 | 121.85 | 226.84 | 2.467× | 1.862× | 3.78 / 3.73 / 4.27 | +0.063 | 1.885 / 1.822 |
+| 4 | 64k | 227.24 | 303.71 | 490.75 | 2.160× | 1.616× | 7.55 / 7.65 / 8.54 | +0.125 | 3.770 / 3.645 |
+| 8 | 8k | 15.39 | 21.18 | 51.07 | 3.318× | 2.411× | 0.70 / 0.68 / 0.68 | +0.016 | 0.346 / 0.330 |
+| 8 | 16k | 38.87 | 50.63 | 101.92 | 2.622× | 2.013× | 1.39 / 1.36 / 1.36 | +0.031 | 0.691 / 0.660 |
+| 8 | 32k | 91.30 | 120.05 | 219.55 | 2.405× | 1.829× | 2.77 / 2.73 / 2.73 | +0.063 | 1.383 / 1.320 |
+| 8 | 64k | 223.52 | 300.20 | 480.29 | 2.149× | 1.600× | 5.55 / 6.65 / 6.65 | +0.125 | 2.766 / 2.641 |
 
 ### 复现 DSA / mHC 组合基准
 
