@@ -318,6 +318,25 @@ void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,
                                             ScalarType dtype,
                                             hipStream_t stream);
 
+void ag_group_gemm_pack_weight_kslice_impl(const void *weight_nk,
+                                           void *dst_slice,
+                                           int num_experts,
+                                           int n_dim,
+                                           int k_dim,
+                                           int k_offset,
+                                           int slice_k,
+                                           ScalarType dtype,
+                                           hipStream_t stream);
+
+void ag_group_gemm_copy_input_kslice_impl(const void *src,
+                                          void *dst,
+                                          int rows,
+                                          int k_dim,
+                                          int k_offset,
+                                          int slice_k,
+                                          ScalarType dtype,
+                                          hipStream_t stream);
+
 void ag_group_gemm_splitk2_local_input_impl(const void *src,
                                             void *dst_half0,
                                             void *dst_half1,
@@ -336,13 +355,24 @@ void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
 
 void ag_group_gemm_set_splitk2_context(int mode,
                                        void *fp32_buf,
-                                       bool halfk_contiguous_b = false);
+                                       bool halfk_contiguous_b = false,
+                                       bool strided_splitk2_weight = false,
+                                       uint32_t slice_k = 0);
 bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
                                         void *out_bf16,
                                         void *fp32_buf,
                                         hipStream_t stream,
                                         const void *slice1_input = nullptr,
                                         bool keep_wait_signal = false);
+bool ag_group_gemm_launch_splitk_pass(int pass_mode,
+                                      const void *slice_weight,
+                                      void *out_ptr,
+                                      void *fp32_buf,
+                                      hipStream_t stream,
+                                      const void *slice_input = nullptr,
+                                      uint32_t k_slice = 0,
+                                      bool keep_wait_signal = false,
+                                      bool retain_plan = false);
 
 void ag_group_gemm_wait_rank_signals_impl(const int *rank_signals,
                                           int world_size,

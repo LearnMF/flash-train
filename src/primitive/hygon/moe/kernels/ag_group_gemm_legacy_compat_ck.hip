@@ -4425,6 +4425,8 @@ thread_local AgMt256StreamingPackContext g_mt256_streaming_pack_context;
 thread_local int g_mt256_splitk2_mode = 0;
 thread_local void *g_mt256_splitk2_fp32_buf = nullptr;
 thread_local bool g_mt256_splitk2_halfk_b = false;
+thread_local bool g_mt256_splitk2_strided_weight = false;
+thread_local uint32_t g_mt256_splitk2_slice_k = 0;
 struct AgMt256SplitK2Pass1Plan
 {
     bool valid = false;
@@ -8271,9 +8273,13 @@ bool ag_mt256_launch_native_contract(
         const int req_splitk2_mode = g_mt256_splitk2_mode;
         void *req_splitk2_fp32_buf = g_mt256_splitk2_fp32_buf;
         const bool req_splitk2_halfk_b = g_mt256_splitk2_halfk_b;
+        const bool req_splitk2_strided_weight = g_mt256_splitk2_strided_weight;
+        const uint32_t req_splitk2_slice_k = g_mt256_splitk2_slice_k;
         g_mt256_splitk2_mode = 0;
         g_mt256_splitk2_fp32_buf = nullptr;
         g_mt256_splitk2_halfk_b = false;
+        g_mt256_splitk2_strided_weight = false;
+        g_mt256_splitk2_slice_k = 0;
         const int active_splitk2_mode =
             (nk_32k_loader_body && req_splitk2_mode != 0 &&
              (k_dim % 128 == 0) && !direct_output_nchunk_signal)
@@ -8281,7 +8287,13 @@ bool ag_mt256_launch_native_contract(
                 : 0;
         const bool active_splitk2_halfk_b =
             (active_splitk2_mode != 0) && req_splitk2_halfk_b;
-        if (active_splitk2_halfk_b)
+        const bool active_splitk2_strided_weight =
+            (active_splitk2_mode != 0) && req_splitk2_strided_weight;
+        if (active_splitk2_mode != 0 && req_splitk2_slice_k > 0)
+        {
+            args.k_dim = req_splitk2_slice_k;
+        }
+        else if (active_splitk2_halfk_b)
         {
             args.k_dim = static_cast<uint32_t>(k_dim / 2);
         }
@@ -8306,6 +8318,7 @@ bool ag_mt256_launch_native_contract(
                         (active_splitk2_mode == 1 ? (1u << 9) : 0u) |
                         (active_splitk2_mode == 2 ? (1u << 10) : 0u) |
                         (active_splitk2_halfk_b ? (1u << 11) : 0u) |
+                        (active_splitk2_strided_weight ? (1u << 12) : 0u) |
                         (native_chunk_metadata
                              ? (static_cast<uint32_t>(native_chunks_per_rank)
                                 << 16)
@@ -10083,46 +10096,265 @@ void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
     CUDA_CHECK(hipGetLastError());
 }
 
+__global__ void copy_strided_kslice_vec4_kernel(
+    const uint4 *__restrict__ src,
+    uint4 *__restrict__ dst,
+    int64_t total_rows,
+    int src_k_vec4,
+    int offset_vec4,
+    int slice_k_vec4,
+    bool nontemporal)
+{
+    using nt_v4u32 = unsigned int __attribute__((__vector_size__(16)));
+    // Stagger starting column across workgroups so power-of-two src row strides
+    // (e.g. 64 KiB at K=32768) do not serialize all blocks onto one HBM/L2 channel.
+    const int col_shift = (static_cast<int>(blockIdx.x) * 64) & (slice_k_vec4 - 1);
+    const nt_v4u32 *__restrict__ s_nt =
+        reinterpret_cast<const nt_v4u32 *>(src);
+    nt_v4u32 *__restrict__ d_nt = reinterpret_cast<nt_v4u32 *>(dst);
+    const int step4 = blockDim.x * 4;
+    for (int64_t row = blockIdx.x; row < total_rows; row += gridDim.x)
+    {
+        if (nontemporal)
+        {
+            const nt_v4u32 *s = s_nt + row * src_k_vec4 + offset_vec4;
+            nt_v4u32 *d = d_nt + row * slice_k_vec4;
+            int idx = threadIdx.x;
+            for (; idx + step4 - blockDim.x < slice_k_vec4; idx += step4)
+            {
+                const int c0 = (idx + col_shift) & (slice_k_vec4 - 1);
+                const int c1 = (idx + blockDim.x + col_shift) & (slice_k_vec4 - 1);
+                const int c2 = (idx + blockDim.x * 2 + col_shift) & (slice_k_vec4 - 1);
+                const int c3 = (idx + blockDim.x * 3 + col_shift) & (slice_k_vec4 - 1);
+                nt_v4u32 v0 = __builtin_nontemporal_load(s + c0);
+                nt_v4u32 v1 = __builtin_nontemporal_load(s + c1);
+                nt_v4u32 v2 = __builtin_nontemporal_load(s + c2);
+                nt_v4u32 v3 = __builtin_nontemporal_load(s + c3);
+                __builtin_nontemporal_store(v0, d + c0);
+                __builtin_nontemporal_store(v1, d + c1);
+                __builtin_nontemporal_store(v2, d + c2);
+                __builtin_nontemporal_store(v3, d + c3);
+            }
+            for (; idx < slice_k_vec4; idx += blockDim.x)
+            {
+                const int c = (idx + col_shift) & (slice_k_vec4 - 1);
+                nt_v4u32 v = __builtin_nontemporal_load(s + c);
+                __builtin_nontemporal_store(v, d + c);
+            }
+        }
+        else
+        {
+            const uint4 *s = src + row * src_k_vec4 + offset_vec4;
+            uint4 *d = dst + row * slice_k_vec4;
+            int idx = threadIdx.x;
+            for (; idx + step4 - blockDim.x < slice_k_vec4; idx += step4)
+            {
+                const int c0 = (idx + col_shift) & (slice_k_vec4 - 1);
+                const int c1 = (idx + blockDim.x + col_shift) & (slice_k_vec4 - 1);
+                const int c2 = (idx + blockDim.x * 2 + col_shift) & (slice_k_vec4 - 1);
+                const int c3 = (idx + blockDim.x * 3 + col_shift) & (slice_k_vec4 - 1);
+                uint4 v0 = s[c0];
+                uint4 v1 = s[c1];
+                uint4 v2 = s[c2];
+                uint4 v3 = s[c3];
+                d[c0] = v0;
+                d[c1] = v1;
+                d[c2] = v2;
+                d[c3] = v3;
+            }
+            for (; idx < slice_k_vec4; idx += blockDim.x)
+            {
+                const int c = (idx + col_shift) & (slice_k_vec4 - 1);
+                d[c] = s[c];
+            }
+        }
+    }
+}
+
+static inline bool is_pow2_positive(int v)
+{
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+__global__ void copy_strided_kslice_vec4_generic_kernel(
+    const uint4 *__restrict__ src,
+    uint4 *__restrict__ dst,
+    int64_t total_rows,
+    int src_k_vec4,
+    int offset_vec4,
+    int slice_k_vec4)
+{
+    for (int64_t row = blockIdx.x; row < total_rows; row += gridDim.x)
+    {
+        const uint4 *s = src + row * src_k_vec4 + offset_vec4;
+        uint4 *d = dst + row * slice_k_vec4;
+        for (int c = threadIdx.x; c < slice_k_vec4; c += blockDim.x)
+        {
+            d[c] = s[c];
+        }
+    }
+}
+
+void ag_group_gemm_pack_weight_kslice_impl(const void *weight_nk,
+                                           void *dst_slice,
+                                           int num_experts,
+                                           int n_dim,
+                                           int k_dim,
+                                           int k_offset,
+                                           int slice_k,
+                                           ScalarType dtype,
+                                           hipStream_t stream)
+{
+    FTRAIN_CHECK(dtype == ScalarType::BFloat16 &&
+                 (k_dim % 8 == 0) && (k_offset % 8 == 0) && (slice_k % 8 == 0));
+    const int64_t total_rows = static_cast<int64_t>(num_experts) * n_dim;
+    if (total_rows <= 0 || slice_k <= 0)
+        return;
+    const int slice_k_vec4 = slice_k / 8;
+    const int default_grid = get_env_int_local("FTRAIN_AG_KSLICE_PACK_GRID_X", 4096);
+    const int grid_x = static_cast<int>(
+        std::min<int64_t>(total_rows, std::max(1, default_grid)));
+    const bool use_nt = get_env_bool_local("FTRAIN_AG_KSLICE_PACK_NT", false);
+    if (is_pow2_positive(slice_k_vec4))
+    {
+        hipLaunchKernelGGL(copy_strided_kslice_vec4_kernel,
+                           dim3(grid_x),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(weight_nk),
+                           static_cast<uint4 *>(dst_slice),
+                           total_rows,
+                           k_dim / 8,
+                           k_offset / 8,
+                           slice_k_vec4,
+                           use_nt);
+    }
+    else
+    {
+        hipLaunchKernelGGL(copy_strided_kslice_vec4_generic_kernel,
+                           dim3(grid_x),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(weight_nk),
+                           static_cast<uint4 *>(dst_slice),
+                           total_rows,
+                           k_dim / 8,
+                           k_offset / 8,
+                           slice_k_vec4);
+    }
+    CUDA_CHECK(hipGetLastError());
+}
+
+void ag_group_gemm_copy_input_kslice_impl(const void *src,
+                                          void *dst,
+                                          int rows,
+                                          int k_dim,
+                                          int k_offset,
+                                          int slice_k,
+                                          ScalarType dtype,
+                                          hipStream_t stream)
+{
+    FTRAIN_CHECK(dtype == ScalarType::BFloat16 &&
+                 (k_dim % 8 == 0) && (k_offset % 8 == 0) && (slice_k % 8 == 0));
+    if (rows <= 0 || slice_k <= 0)
+        return;
+    const int slice_k_vec4 = slice_k / 8;
+    const int grid_x = std::min(rows, 1024);
+    const bool use_nt = get_env_bool_local("FTRAIN_AG_KSLICE_COPY_NT", false);
+    if (is_pow2_positive(slice_k_vec4))
+    {
+        hipLaunchKernelGGL(copy_strided_kslice_vec4_kernel,
+                           dim3(grid_x),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(src),
+                           static_cast<uint4 *>(dst),
+                           static_cast<int64_t>(rows),
+                           k_dim / 8,
+                           k_offset / 8,
+                           slice_k_vec4,
+                           use_nt);
+    }
+    else
+    {
+        hipLaunchKernelGGL(copy_strided_kslice_vec4_generic_kernel,
+                           dim3(grid_x),
+                           dim3(256),
+                           0,
+                           stream,
+                           static_cast<const uint4 *>(src),
+                           static_cast<uint4 *>(dst),
+                           static_cast<int64_t>(rows),
+                           k_dim / 8,
+                           k_offset / 8,
+                           slice_k_vec4);
+    }
+    CUDA_CHECK(hipGetLastError());
+}
+
 void ag_group_gemm_set_splitk2_context(int mode,
                                        void *fp32_buf,
-                                       bool halfk_contiguous_b)
+                                       bool halfk_contiguous_b,
+                                       bool strided_splitk2_weight,
+                                       uint32_t slice_k)
 {
     g_mt256_splitk2_mode = mode;
     g_mt256_splitk2_fp32_buf = fp32_buf;
     g_mt256_splitk2_halfk_b = halfk_contiguous_b;
+    g_mt256_splitk2_strided_weight = strided_splitk2_weight;
+    g_mt256_splitk2_slice_k = slice_k;
     if (mode == 1)
     {
         g_mt256_splitk2_pass1_plan.valid = false;
     }
 }
 
-bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
-                                        void *out_bf16,
-                                        void *fp32_buf,
-                                        hipStream_t stream,
-                                        const void *slice1_input,
-                                        bool keep_wait_signal)
+bool ag_group_gemm_launch_splitk_pass(int pass_mode,
+                                      const void *slice_weight,
+                                      void *out_ptr,
+                                      void *fp32_buf,
+                                      hipStream_t stream,
+                                      const void *slice_input,
+                                      uint32_t k_slice,
+                                      bool keep_wait_signal,
+                                      bool retain_plan)
 {
     auto &plan = g_mt256_splitk2_pass1_plan;
     if (!plan.valid || plan.function == nullptr)
     {
         return false;
     }
-    plan.valid = false;
+    if (!retain_plan)
+    {
+        plan.valid = false;
+    }
     if (plan.v36_direct_control != nullptr && plan.v36_direct_control_bytes > 0)
     {
         CUDA_CHECK(hipMemsetAsync(
             plan.v36_direct_control, 0, plan.v36_direct_control_bytes, stream));
     }
     AgMt256ContractRankTileArgs args = plan.args;
-    if (slice1_input != nullptr)
+    if (slice_input != nullptr)
     {
-        args.input_buffer = static_cast<const uint16_t *>(slice1_input);
+        args.input_buffer = static_cast<const uint16_t *>(slice_input);
     }
-    args.weight = static_cast<const uint16_t *>(slice1_weight);
-    args.output = static_cast<uint16_t *>(out_bf16);
+    args.weight = static_cast<const uint16_t *>(slice_weight);
+    args.output = static_cast<uint16_t *>(out_ptr);
     args.chunk_done_flags = static_cast<int32_t *>(fp32_buf);
-    args.reserved = (args.reserved & ~(1u << 9)) | (1u << 10);
+    if (k_slice > 0)
+    {
+        args.k_dim = k_slice;
+    }
+    const uint32_t mode_bit = (pass_mode == 1)
+                                  ? (1u << 9)
+                              : (pass_mode == 3)
+                                  ? (1u << 13)
+                                  : (1u << 10);
+    args.reserved =
+        (args.reserved & ~((1u << 9) | (1u << 10) | (1u << 13))) | mode_bit;
     if (!keep_wait_signal)
     {
         args.wait_signal_value = 0u;
@@ -10149,6 +10381,24 @@ bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
         0,
         0));
     return true;
+}
+
+bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
+                                        void *out_bf16,
+                                        void *fp32_buf,
+                                        hipStream_t stream,
+                                        const void *slice1_input,
+                                        bool keep_wait_signal)
+{
+    return ag_group_gemm_launch_splitk_pass(2,
+                                            slice1_weight,
+                                            out_bf16,
+                                            fp32_buf,
+                                            stream,
+                                            slice1_input,
+                                            0,
+                                            keep_wait_signal,
+                                            false);
 }
 
 void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,
@@ -10614,12 +10864,42 @@ void ag_group_gemm_unsplitk2_input_impl(const void *src_half0,
         src_half0, src_half1, dst, rows, k_dim, dtype, stream);
 }
 
+void ag_group_gemm_pack_weight_kslice_impl(const void *weight_nk,
+                                           void *dst_slice,
+                                           int num_experts,
+                                           int n_dim,
+                                           int k_dim,
+                                           int k_offset,
+                                           int slice_k,
+                                           ScalarType dtype,
+                                           hipStream_t stream)
+{
+    moe_compat::ag_group_gemm_pack_weight_kslice_impl(
+        weight_nk, dst_slice, num_experts, n_dim, k_dim, k_offset, slice_k,
+        dtype, stream);
+}
+
+void ag_group_gemm_copy_input_kslice_impl(const void *src,
+                                          void *dst,
+                                          int rows,
+                                          int k_dim,
+                                          int k_offset,
+                                          int slice_k,
+                                          ScalarType dtype,
+                                          hipStream_t stream)
+{
+    moe_compat::ag_group_gemm_copy_input_kslice_impl(
+        src, dst, rows, k_dim, k_offset, slice_k, dtype, stream);
+}
+
 void ag_group_gemm_set_splitk2_context(int mode,
                                        void *fp32_buf,
-                                       bool halfk_contiguous_b)
+                                       bool halfk_contiguous_b,
+                                       bool strided_splitk2_weight,
+                                       uint32_t slice_k)
 {
     moe_compat::ag_group_gemm_set_splitk2_context(
-        mode, fp32_buf, halfk_contiguous_b);
+        mode, fp32_buf, halfk_contiguous_b, strided_splitk2_weight, slice_k);
 }
 
 bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
@@ -10631,6 +10911,21 @@ bool ag_group_gemm_launch_splitk2_pass1(const void *slice1_weight,
 {
     return moe_compat::ag_group_gemm_launch_splitk2_pass1(
         slice1_weight, out_bf16, fp32_buf, stream, slice1_input, keep_wait_signal);
+}
+
+bool ag_group_gemm_launch_splitk_pass(int pass_mode,
+                                      const void *slice_weight,
+                                      void *out_ptr,
+                                      void *fp32_buf,
+                                      hipStream_t stream,
+                                      const void *slice_input,
+                                      uint32_t k_slice,
+                                      bool keep_wait_signal,
+                                      bool retain_plan)
+{
+    return moe_compat::ag_group_gemm_launch_splitk_pass(
+        pass_mode, slice_weight, out_ptr, fp32_buf, stream, slice_input,
+        k_slice, keep_wait_signal, retain_plan);
 }
 
 void ag_group_gemm_pack_weight_splitk2_impl(const void *weight_nk,

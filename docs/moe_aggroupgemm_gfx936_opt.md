@@ -220,3 +220,40 @@ ctest --test-dir build/moe -R '^ftrain_moe_' --output-on-failure
 
 1. **框架层 Expert-Aware Token Bucketing**：在进入 AllGather 前按 `(owner_rank, expert_bucket)` 对 token 预分桶，消除 `ag_nt` 单个 256 行 tile 横跨 `chunk 0..7` 的跨块依赖，把 `16K ag_nt` 有效隐藏率从 `23.5%` 推向 `ag_nn` 的 `55%–65%` 水平（目标 `43.6 → ~34–36 ms`）。
 2. **FP8 AllGather（结合精度分析评估）**：将跨卡通信字节直接减半（32K `11.27 → 5.64 GB`、16K `2.95 → 1.48 GB`），同时压缩 Phase-B 尾等与 SDMA/L2 硬件争用（32K 目标 `~215–225 ms` / `~1.9×`，16K 目标 `~33–35 ms` / `~1.5×`）。
+
+---
+
+## 8. Round 4：32K 显存-速度协同优化（`Quarter-K Ping-Pong` + 跨层共享工作空间池）
+
+针对 Round 2/3 中 `32768³` `Split-K=2` 虽然冲上 `~270 ms`，但单层算子额外显存占用达到 `31.002 GiB`（其中 `12.000 GiB` 全量输入缓冲区 + `16.000 GiB` 双半程预打包权重 + `3.000 GiB` FP32 部分和，叠加调用侧 `19.001 GiB` 后单卡总峰值高达 `50.003 GiB`；且即便是 `zhipu` 基线每层仍常驻 `12.002 GiB`）这一工程不可接受的问题，Round 4 从算子微内核与上下文显存池双层同时重构：
+
+### 优化 ⑨：汇编 `Split-K=4`（`Quarter-K`）中段累加 Epilogue + 2-Slot 乒乓通信
+- **涉及文件**：`ftrain_ag_grouped_gemm_contract_rank_tile_x64_ag_nt_a2a_chunk_32k_direct_output_nchunk_signal.s`、`ag_group_gemm_legacy_compat_ck.hip`、`ag_group_gemm.cpp`、`ag_group_gemm_kernels.h`
+- **优化手段**：
+  - 在 `32k.s` 新增 `bit 13`（`GW_B0_DIRECT_SPLITK2_PASS_MID` / `SPLITK2_PASS_MID_ROW`）中段 FP32 累加分支，支持任意段数的 `Pass 0 (写 FP32) → Pass 1/2 (读加写 FP32) → Pass 3 (读加转 BF16 写终值)` 无额外核函数开销的 K 切片融合；
+  - 将 `32K`（`K=32768`）切为 `4 × K_slice=8192`：
+    - `input_buffers_` 分配为 **Half-K 尺寸的 2 槽乒乓区（`6.000 GiB`）**（`slot 0` 交替服务 Slice 0 / 2，`slot 1` 交替服务 Slice 1 / 3），配合单调 `signal_value` 与独立 `completion0..3`、`credit2..3` 信号槽，保证 Ring 与 A2A 双路径零竞态复用；
+    - 采用 **1-Slice 权重缓存区（`4.000 GiB`）**，通过 `4× uint4` ILP + 通道错位 `copy_strided_kslice_vec4_kernel` 解决 `64 KiB` 步长 HBM/TCC 通道冲撞；并在 `Pass 0` 中把 `W_slice0` 打包放在 `Slice 0` 通信起跑之后重叠执行，同时对 `Pass 1/2` 使用 `credit` 后置避免与 `Ring Slice 2/3` SDMA 抢占 HBM 带宽（Ring 调度使用 `pyramid3` 将 `remWait` 从 `16 ms` 压至 `0.015 ms`）。
+  - 训练回退安全：当检测到 `requires_grad()`、`BENCHMARK_PRELOADED_INPUT=1` 或禁用 `SPLITK4` 时，`ensure_fullk_input_buffers()` 按需将集体 `input_buffers_` 升级为全量 `K` 以保障反向 `wgrad` 完整读取。
+- **实机验证（`m09r2n09` 8× `gfx936`）**：
+  - 单层算子峰值显存：**`31.002 GiB → 13.002 GiB`（`-18.000 GiB` / `-58.1%`）**；总峰值（含调用侧 `19.001 GiB`）：**`50.003 GiB → 32.003 GiB`**；
+  - 实测端到端耗时（严格 ABBA 对比）：
+    - `ag_nt_ring_chunk_32k`：`286.316 ms` pool mean / `290.877 ms` crit mean（较 `zhipu` `~421 ms` 仍加速约 `1.47×`，仅比 `31 GiB` 版本慢 `6.46%`）；
+    - `ag_nt_a2a_chunk_32k`：`288.973 ms` pool mean / `293.144 ms` crit mean（较 `zhipu` `~427 ms` 仍加速约 `1.46×`）；
+    - `CACHE=0`（冷路由元数据）：`285.963 ms` pool / `288.745 ms` crit，`max_abs = 0.0001218`；
+    - `16384³` 与 `8192³` 路线无任何回归（`ag_nt 16K` `+0.45%`，`ag_nn 16K` `+0.10%`，`ag_nt 8K` `+0.03%`，`ag_nn 8K` `-1.87%`）。
+
+### 优化 ⑩：进程级 `SharedAgWorkspace` 跨层显存共享池（多卡拓扑安全）
+- **涉及文件**：`ag_group_gemm.cpp`
+- **优化手段**：
+  - 基于 `(device, rank, world_size, peer_devices_hash)` 拓扑键与 `std::weak_ptr<SharedAgWorkspace>` 管理 `input_buffers_`、`splitk2_fp32_buf_` 与 `splitk2_weight_` 三大高显存工作区，并在构造函数内通过 1 字节集体校验保障多卡 IPC 分配与复用严格同步；
+  - 通过 `SharedAgWorkspace::wait_last_done` / `record_done` 对跨流、跨层访存建立 HIP 事件有序保护；所有实例析构后 `weak_ptr` 自动释放，不遗留长期驻留显存。
+- **实机验证（`m09r2n09` 双层同时存活实测）**：
+  - 两个独立 `FTrainCollectiveContext` 携带独立 `16.000 GiB` 权重同时存活时，Layer 0 分配 `13.002 GiB` 算子工作区，**Layer 1 新增边际常驻显存仅 `0.0098 GiB`（约 `10 MiB`）**（对比 `zhipu` 每层新增 `12.002 GiB` 与旧 `r3` 每层新增 `31.002 GiB`）。
+
+| 环境变量开关（Round 4 新增） | 默认值 | 说明 |
+|---|---|---|
+| `FTRAIN_AG_NT_32K_SPLITK4` | `1`（32K Equal 自动开启） | 启用 `Quarter-K`（`Split-K=4` Ping-Pong），将 32K 算子峰值压至 `13.002 GiB`；设为 `0` 可切回 `31 GiB` `Split-K=2` 极速模式 |
+| `FTRAIN_AG_NT_32K_SPLITK4_WEIGHT_PINGPONG` | `0`（1-slice `4.0 GiB`） | 设为 `1` 可切为 2-slice 权重区（`8.0 GiB`） |
+| `FTRAIN_AG_KSLICE_PACK_GRID_X` | `4096` | `K` 切片权重拷贝网格大小 |
+| `FTRAIN_AG_GROUP_GEMM_SHARED_POOL` | `1` | 启用同拓扑跨层 `SharedAgWorkspace` 共享显存池 |

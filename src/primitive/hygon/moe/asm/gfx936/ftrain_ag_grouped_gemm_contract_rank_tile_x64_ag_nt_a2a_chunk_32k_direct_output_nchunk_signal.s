@@ -2361,6 +2361,70 @@ s_or_b64 exec, exec, s[54:55]
 .endif
 .endm
 
+.macro SPLITK2_ADD_STORE_FP32_COL valuIndex:req, loadVgpr:req, nOffset:req
+.if !ENK_N128_K64_DIRECT || (\nOffset < ENK_PHYSICAL_N)
+.if \nOffset == 0
+v_mov_b32 v132, v128
+.elseif \nOffset == 16
+_v_add_co_u32 v132, vcc, v128, 16
+.elseif \nOffset == 64
+_v_add_co_u32 v132, vcc, v128, 64
+.elseif \nOffset == 80
+_v_add_co_u32 v132, vcc, v128, s66
+.elseif \nOffset == 128
+_v_add_co_u32 v132, vcc, v128, s67
+.elseif \nOffset == 144
+_v_add_co_u32 v132, vcc, v128, s68
+.elseif \nOffset == 192
+_v_add_co_u32 v132, vcc, v128, s69
+.elseif \nOffset == 208
+_v_add_co_u32 v132, vcc, v128, s70
+.endif
+v_cmp_lt_u32 s[62:63], v132, s[sgprSizeI]
+s_and_b64 s[62:63], s[60:61], s[62:63]
+v_add_f32 v[vgprValuC+\valuIndex], v[vgprValuC+\valuIndex], v[\loadVgpr]
+v_lshlrev_b32 v252, 2, v132
+_v_add_co_u32 v252, vcc, v136, v252
+_v_addc_co_u32 v253, vcc, v137, 0, vcc
+s_and_saveexec_b64 s[54:55], s[62:63]
+global_store_dword v[252:253], v[vgprValuC+\valuIndex], off
+s_or_b64 exec, exec, s[54:55]
+.endif
+.endm
+
+.macro SPLITK2_PASS_MID_ROW rowToken:req, rowOffset:req, baseValu:req
+s_mov_b32 s56, \rowOffset
+_v_add_co_u32 v133, vcc, v129, s56
+v_cmp_lt_u32 s[60:61], v133, s[sgprSizeJ]
+v_mov_b32 v252, v[\rowToken]
+v_cmp_gt_i32 vcc, v252, -1
+s_and_b64 s[60:61], s[60:61], vcc
+v_mul_lo_u32 v134, s[sgprStrideD1J], v252
+v_mul_hi_u32 v135, s[sgprStrideD1J], v252
+v_lshlrev_b64 v[136:137], 2, v[134:135]
+v_mov_b32 v253, s72
+v_mov_b32 v254, s73
+_v_add_co_u32 v136, vcc, v136, v253
+_v_addc_co_u32 v137, vcc, v137, v254, vcc
+SPLITK2_LOAD_FP32_COL 196, 0
+SPLITK2_LOAD_FP32_COL 197, 16
+SPLITK2_LOAD_FP32_COL 198, 64
+SPLITK2_LOAD_FP32_COL 199, 80
+SPLITK2_LOAD_FP32_COL 200, 128
+SPLITK2_LOAD_FP32_COL 201, 144
+SPLITK2_LOAD_FP32_COL 202, 192
+SPLITK2_LOAD_FP32_COL 203, 208
+s_waitcnt vmcnt(0)
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 0), 196, 0
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 4), 197, 16
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 8), 198, 64
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 12), 199, 80
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 16), 200, 128
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 20), 201, 144
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 24), 202, 192
+SPLITK2_ADD_STORE_FP32_COL (\baseValu + 28), 203, 208
+.endm
+
 .macro SPLITK2_PASS1_ROW rowToken:req, rowOffset:req, baseValu:req
 s_mov_b32 s56, \rowOffset
 _v_add_co_u32 v133, vcc, v129, s56
@@ -2910,6 +2974,8 @@ s_cmp_lg_u32 s66, 0
 s_cbranch_scc1 .L_v12_claim_advance
 s_bitcmp1_b32 s77, 10
 s_cbranch_scc1 .L_v12_try_claim
+s_bitcmp1_b32 s77, 13
+s_cbranch_scc1 .L_v12_try_claim
 s_mul_i32 s66, s[sgprSizeK], 5
 s_add_u32 s66, s66, s97
 s_lshl_b32 s66, s66, 2
@@ -3090,12 +3156,15 @@ s_lshl_b32 s65, s[sgprWorkGroup0], 8
 
 .L_moe_after_wait:
 
-/* D offset: Pass 0 (s77 bit 9) is FP32 (<<2); BF16 otherwise (<<1). */
+/* D offset: Pass 0 (s77 bit 9) and Mid Pass (s77 bit 13) are FP32 (<<2); BF16 otherwise (<<1). */
 s_mov_b32 s66, s64
 s_mov_b32 s67, 0
 s_lshl_b64 s[66:67], s[66:67], 1
 s_bitcmp1_b32 s77, 9
+s_cbranch_scc1 .L_d_off_fp32
+s_bitcmp1_b32 s77, 13
 s_cbranch_scc0 .L_d_off_bf16
+.L_d_off_fp32:
 s_lshl_b64 s[66:67], s[66:67], 1
 .L_d_off_bf16:
 s_add_u32 s[sgprAddressD+0], s[sgprAddressD+0], s66
@@ -3113,11 +3182,19 @@ s_add_u32 s66, s66, s64
 s_mul_hi_u32 s67, s66, s[sgprSizeL]
 s_mul_i32 s66, s66, s[sgprSizeL]
 s_bitcmp1_b32 s77, 11
+s_cbranch_scc1 .L_a_off_halfk_k
+s_bitcmp1_b32 s77, 12
 s_cbranch_scc1 .L_a_off_shift1
 s_bitcmp1_b32 s77, 9
 s_cbranch_scc1 .L_a_off_splitk2
 s_bitcmp1_b32 s77, 10
 s_cbranch_scc1 .L_a_off_splitk2
+s_branch .L_a_off_shift1
+.L_a_off_halfk_k:
+s_bitcmp1_b32 s77, 12
+s_cbranch_scc0 .L_a_off_shift1
+s_lshl_b64 s[66:67], s[66:67], 2
+s_branch .L_a_off_splitk2
 .L_a_off_shift1:
 s_lshl_b64 s[66:67], s[66:67], 1
 .L_a_off_splitk2:
@@ -4173,7 +4250,9 @@ v_readfirstlane_b32 s73, v4
 s_mov_b64 s[8:9], s[sgprAddressA:sgprAddressA+1]
 s_mov_b32 s65, s[sgprSizeL]
 s_bitcmp1_b32 s77, 11
-s_cbranch_scc1 .L_lw_k_full
+s_cbranch_scc1 .L_lw_halfk_k
+s_bitcmp1_b32 s77, 12
+s_cbranch_scc1 .L_lw_k_strided_full
 s_bitcmp1_b32 s77, 9
 s_cbranch_scc1 .L_lw_k_half
 s_bitcmp1_b32 s77, 10
@@ -4181,11 +4260,21 @@ s_cbranch_scc0 .L_lw_k_full
 .L_lw_k_half:
 s_lshr_b32 s65, s65, 1
 .L_lw_k_full:
+s_lshr_b32 s5, s65, 6
+s_branch .L_lw_k_ready
+.L_lw_k_strided_full:
+s_lshr_b32 s5, s65, 7
+s_branch .L_lw_k_ready
+.L_lw_halfk_k:
+s_lshr_b32 s5, s65, 6
+s_bitcmp1_b32 s77, 12
+s_cbranch_scc0 .L_lw_k_ready
+s_lshl_b32 s65, s65, 1
+.L_lw_k_ready:
 s_mul_i32 s10, s[sgprSizeI], s65
 s_lshl_b32 s10, s10, 1
 s_mov_b32 s11, 0x20000
 s_or_b32 s9, s9, 0x60000000
-s_lshr_b32 s5, s65, 6
 s_mov_b32 s6, 0
 v_add_u32 v4, 0, s73
 v_and_b32 v2, 3, v4
@@ -9263,6 +9352,8 @@ s_bitcmp1_b32 s77, 9
 s_cbranch_scc1 GW_B0_DIRECT_SPLITK2_PASS0
 s_bitcmp1_b32 s77, 10
 s_cbranch_scc1 GW_B0_DIRECT_SPLITK2_PASS1
+s_bitcmp1_b32 s77, 13
+s_cbranch_scc1 GW_B0_DIRECT_SPLITK2_PASS_MID
 s_and_b32 s56, s77, 2
 s_cmp_eq_u32 s56, 2
 s_cbranch_scc1 GW_B0_DIRECT_FAST_BUFFER_102
@@ -9484,6 +9575,33 @@ SPLITK2_PASS1_ROW 192, 144, 96
 SPLITK2_PASS1_ROW 193, 148, 97
 SPLITK2_PASS1_ROW 194, 152, 98
 SPLITK2_PASS1_ROW 195, 156, 99
+s_waitcnt vmcnt(0)
+s_branch .L_nn_moe_nchunk_signal_end
+
+GW_B0_DIRECT_SPLITK2_PASS_MID:
+s_load_dwordx2 s[72:73], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x68
+s_load_dwordx2 s[74:75], s[sgprKernArgAddress:sgprKernArgAddress+1], 0x18
+s_waitcnt lgkmcnt(0)
+s_sub_u32 s74, s[sgprSrdD+0], s74
+s_mov_b32 s75, 0
+s_add_u32 s72, s72, s74
+s_addc_u32 s73, s73, s75
+SPLITK2_PASS_MID_ROW 180, 0, 0
+SPLITK2_PASS_MID_ROW 181, 4, 1
+SPLITK2_PASS_MID_ROW 182, 8, 2
+SPLITK2_PASS_MID_ROW 183, 12, 3
+SPLITK2_PASS_MID_ROW 184, 16, 32
+SPLITK2_PASS_MID_ROW 185, 20, 33
+SPLITK2_PASS_MID_ROW 186, 24, 34
+SPLITK2_PASS_MID_ROW 187, 28, 35
+SPLITK2_PASS_MID_ROW 188, 128, 64
+SPLITK2_PASS_MID_ROW 189, 132, 65
+SPLITK2_PASS_MID_ROW 190, 136, 66
+SPLITK2_PASS_MID_ROW 191, 140, 67
+SPLITK2_PASS_MID_ROW 192, 144, 96
+SPLITK2_PASS_MID_ROW 193, 148, 97
+SPLITK2_PASS_MID_ROW 194, 152, 98
+SPLITK2_PASS_MID_ROW 195, 156, 99
 s_waitcnt vmcnt(0)
 s_branch .L_nn_moe_nchunk_signal_end
 

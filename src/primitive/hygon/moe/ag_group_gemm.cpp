@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <string>
 #include <dlfcn.h>
 #include <filesystem>
@@ -51,6 +52,166 @@ void all_ranks_sync(hipStream_t stream,
         barrier_all_on_stream(stream, sync_buffers, rank);
 #endif
     }
+}
+
+struct SharedAgWorkspace
+{
+    std::mutex mutex;
+    int device = -1;
+    std::vector<Tensor> input_buffers;
+    size_t input_bytes = 0;
+    Tensor splitk2_fp32_buf;
+    size_t splitk2_fp32_bytes = 0;
+    Tensor splitk2_weight;
+    size_t splitk2_weight_bytes = 0;
+    const void *splitk2_weight_src = nullptr;
+    int64_t splitk2_weight_version = -1;
+    bool splitk_weight_dirty = true;
+    hipEvent_t last_done_event = nullptr;
+    hipStream_t last_stream = nullptr;
+
+    ~SharedAgWorkspace()
+    {
+        if (last_done_event != nullptr)
+        {
+            int previous = 0;
+            if (hipGetDevice(&previous) == hipSuccess)
+            {
+                if (device >= 0 && previous != device)
+                {
+                    hipSetDevice(device);
+                }
+                hipEventDestroy(last_done_event);
+                if (device >= 0 && previous != device)
+                {
+                    hipSetDevice(previous);
+                }
+            }
+            last_done_event = nullptr;
+        }
+    }
+
+    Tensor ensure_splitk2_fp32_buf(size_t needed_bytes, const TensorOptions &byte_opts)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!splitk2_fp32_buf.defined() || splitk2_fp32_bytes < needed_bytes)
+        {
+            splitk2_fp32_buf = empty({static_cast<int64_t>(needed_bytes)},
+                                     byte_opts.dtype(ScalarType::Byte));
+            splitk2_fp32_bytes = needed_bytes;
+        }
+        return splitk2_fp32_buf;
+    }
+
+    Tensor ensure_splitk2_weight(size_t needed_bytes, const TensorOptions &byte_opts)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!splitk2_weight.defined() || splitk2_weight_bytes < needed_bytes)
+        {
+            splitk2_weight = empty({static_cast<int64_t>(needed_bytes)},
+                                   byte_opts.dtype(ScalarType::Byte));
+            splitk2_weight_bytes = needed_bytes;
+            splitk2_weight_src = nullptr;
+            splitk2_weight_version = -1;
+            splitk_weight_dirty = true;
+        }
+        return splitk2_weight;
+    }
+
+    void wait_last_done(hipStream_t stream)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (last_done_event != nullptr && last_stream != nullptr && last_stream != stream)
+        {
+            CUDA_CHECK(hipStreamWaitEvent(stream, last_done_event, 0));
+        }
+    }
+
+    void record_done(hipStream_t stream)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (last_done_event == nullptr)
+        {
+            CUDA_CHECK(hipEventCreateWithFlags(&last_done_event, hipEventDisableTiming));
+        }
+        CUDA_CHECK(hipEventRecord(last_done_event, stream));
+        last_stream = stream;
+    }
+};
+
+uint64_t compute_topology_pool_key(const std::shared_ptr<Context> &context)
+{
+    const int world_size = context->world_size();
+    const int rank = context->rank();
+    const int device = context->device();
+    std::vector<int> peer_devices(world_size, device);
+    context->allgather(&device, peer_devices.data(), sizeof(int));
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(device));
+    mix(static_cast<uint64_t>(rank));
+    mix(static_cast<uint64_t>(world_size));
+    for (int d : peer_devices)
+    {
+        mix(static_cast<uint64_t>(d));
+    }
+    return h;
+}
+
+std::mutex &shared_ag_pool_mutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::map<uint64_t, std::weak_ptr<SharedAgWorkspace>> &shared_ag_pool_map()
+{
+    static std::map<uint64_t, std::weak_ptr<SharedAgWorkspace>> m;
+    return m;
+}
+
+std::shared_ptr<SharedAgWorkspace> acquire_shared_ag_workspace(
+    const std::shared_ptr<Context> &context,
+    uint64_t topology_key,
+    size_t req_input_bytes,
+    bool reuse_pool)
+{
+    std::shared_ptr<SharedAgWorkspace> existing;
+    if (reuse_pool)
+    {
+        std::lock_guard<std::mutex> lock(shared_ag_pool_mutex());
+        auto it = shared_ag_pool_map().find(topology_key);
+        if (it != shared_ag_pool_map().end())
+        {
+            existing = it->second.lock();
+        }
+    }
+    const uint8_t local_ok =
+        (reuse_pool && existing && existing->input_bytes >= req_input_bytes) ? 1 : 0;
+    std::vector<uint8_t> all_ok(context->world_size(), 0);
+    context->allgather(&local_ok, all_ok.data(), 1);
+    const bool all_reuse = std::all_of(all_ok.begin(), all_ok.end(),
+                                       [](uint8_t v) { return v != 0; });
+    if (all_reuse && existing)
+    {
+        return existing;
+    }
+    // Release undersized local handle before allocating a larger pooled arena.
+    existing.reset();
+    auto ws = std::make_shared<SharedAgWorkspace>();
+    ws->device = context->device();
+    ws->input_bytes = std::max<size_t>(1, req_input_bytes);
+    ws->input_buffers = create_tensor_list(
+        {static_cast<int64_t>(ws->input_bytes)}, ScalarType::Byte, context);
+    if (reuse_pool)
+    {
+        std::lock_guard<std::mutex> lock(shared_ag_pool_mutex());
+        shared_ag_pool_map()[topology_key] = ws;
+    }
+    return ws;
 }
 
 std::vector<std::pair<int, int>> get_ring_chunk_schedule(const char *env_name, const char *default_name)
@@ -802,21 +963,26 @@ public:
                 signal_capacity_, std::min(required_signal_capacity, 4096));
         }
 
-        input_buffers_ =
-            create_tensor_list(
-                {capacity_full_m_, reduction_dim_}, input_dtype_, context_);
-        input_buffer_ = input_buffers_[local_rank_];
-        void *input_ptrs[MAX_LOCAL_WORLD_SIZE] = {nullptr};
-        for (int i = 0; i < world_size_; ++i)
-        {
-            input_ptrs[i] = input_buffers_[i].data_ptr();
-        }
-        CUDA_CHECK(
-            hipMalloc(&d_input_ptrs_, MAX_LOCAL_WORLD_SIZE * sizeof(void *)));
-        CUDA_CHECK(hipMemcpy(d_input_ptrs_,
-                             input_ptrs,
-                             MAX_LOCAL_WORLD_SIZE * sizeof(void *),
-                             hipMemcpyHostToDevice));
+        const bool use_shared_pool =
+            get_bool_from_env("FTRAIN_AG_GROUP_GEMM_SHARED_POOL", true);
+        const bool splitk4_init_candidate =
+            world_size_ == 8 && !ragged_m_ &&
+            input_dtype_ == ScalarType::BFloat16 &&
+            output_dtype_ == ScalarType::BFloat16 &&
+            reduction_dim_ >= 24576 && (reduction_dim_ % 256 == 0) &&
+            (output_dim_ % 256 == 0) &&
+            (route_spec_.nk_32k || route_spec_.enk_ring_chunk_ready ||
+             route_spec_.nk_new_a2a_chunk) &&
+            get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK2", true) &&
+            get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK4", true) &&
+            get_bool_from_env("FTRAIN_AG_NT_32K_HALFK_AG", true) &&
+            !get_bool_from_env("FTRAIN_AG_GROUP_GEMM_BENCHMARK_PRELOADED_INPUT",
+                               false);
+        shared_pool_enabled_ = use_shared_pool;
+        shared_topology_key_ = compute_topology_pool_key(context_);
+        const int64_t init_input_cols =
+            splitk4_init_candidate ? (reduction_dim_ / 2) : reduction_dim_;
+        init_input_buffers_for_cols(init_input_cols);
 
         if (allocate_output_on_init_)
         {
@@ -959,6 +1125,12 @@ public:
             hipEventCreateWithFlags(&remote_ready_event_, hipEventDisableTiming));
         CUDA_CHECK(hipEventCreateWithFlags(&chunk_bootstrap_event_,
                                            hipEventDisableTiming));
+        CUDA_CHECK(hipEventCreateWithFlags(&splitk_gemm_slot_done_event_,
+                                           hipEventDisableTiming));
+        CUDA_CHECK(hipEventCreateWithFlags(&splitk_w_pack_event2_,
+                                           hipEventDisableTiming));
+        CUDA_CHECK(hipEventCreateWithFlags(&splitk_w_pack_event3_,
+                                           hipEventDisableTiming));
         push_streams_.resize(world_size_, nullptr);
         push_done_events_.resize(world_size_, nullptr);
         int push_stream_priority = get_int_from_env_local(
@@ -1017,6 +1189,21 @@ public:
         {
             hipEventDestroy(chunk_bootstrap_event_);
             chunk_bootstrap_event_ = nullptr;
+        }
+        if (splitk_gemm_slot_done_event_ != nullptr)
+        {
+            hipEventDestroy(splitk_gemm_slot_done_event_);
+            splitk_gemm_slot_done_event_ = nullptr;
+        }
+        if (splitk_w_pack_event2_ != nullptr)
+        {
+            hipEventDestroy(splitk_w_pack_event2_);
+            splitk_w_pack_event2_ = nullptr;
+        }
+        if (splitk_w_pack_event3_ != nullptr)
+        {
+            hipEventDestroy(splitk_w_pack_event3_);
+            splitk_w_pack_event3_ = nullptr;
         }
         if (wgrad_stream_ != nullptr)
         {
@@ -1258,148 +1445,52 @@ public:
             a2a_submit_thread_.join();
     }
 
-    void launch_chunk_a2a(const Tensor &input,
-                          int signal_value,
-                          hipStream_t compute_stream,
-                          bool use_halfk_ag = false)
+    void init_input_buffers_for_cols(int64_t cols)
     {
-        const int raw_h0_chunks = use_halfk_ag
-            ? get_int_from_env_local("FTRAIN_AG_NT_32K_H0_CHUNKS", 2)
-            : 8;
-        const int chunks = (use_halfk_ag &&
-                            (raw_h0_chunks == 1 || raw_h0_chunks == 2 ||
-                             raw_h0_chunks == 4 || raw_h0_chunks == 8))
-            ? raw_h0_chunks
-            : 8;
-        const int h0_group = 8 / chunks;
-        const int prefix = std::max(0, std::min(chunks, get_int_from_env_local(
-            "FTRAIN_AG_A2A_PREFIX", route_spec_.nk_32k ? 1 : 2)));
-        constexpr int inflight = 4;
-        const int asm_chunk_rows = (local_m_ + 7) / 8;
-        const int chunk_rows = asm_chunk_rows * h0_group;
-        const size_t row_bytes = static_cast<size_t>(
-            use_halfk_ag ? (reduction_dim_ / 2) : reduction_dim_) * input.element_size();
-        const size_t half_local_bytes = static_cast<size_t>(local_m_) * row_bytes;
-        const size_t half_total_bytes = static_cast<size_t>(full_m_) * row_bytes;
-        const size_t owner_offset = static_cast<size_t>(local_m_offset_) * row_bytes;
-        const char *local_half0_src = use_halfk_ag
-            ? static_cast<const char *>(input_buffer_.data_ptr()) + owner_offset
-            : static_cast<const char *>(input.data_ptr());
-        const char *local_half1_src = use_halfk_ag
-            ? static_cast<const char *>(input_buffer_.data_ptr()) + half_total_bytes + owner_offset
-            : nullptr;
-        int *local_signal_base = barrier_buffer_.data_ptr<int>();
-        int *completion = local_signal_base + 128;
-        auto submit = [this, input, signal_value, chunks, h0_group, chunk_rows, row_bytes,
-                       half_local_bytes, half_total_bytes, owner_offset, use_halfk_ag,
-                       local_half0_src, local_half1_src, local_signal_base,
-                       completion, destinations = std::vector<int>{}]
-            (int first_chunk, int final_chunk, bool finish,
-             const std::vector<hipStream_t> &transfer_streams) mutable {
-            for (int chunk = first_chunk; chunk < final_chunk; ++chunk)
-            {
-                for (int step = 1; step < world_size_; ++step)
-                {
-                    const int distance = (step + 1) / 2;
-                    const int destination = (rank_ + ((step & 1) ? -distance : distance) +
-                                             world_size_) % world_size_;
-                    hipStream_t push_stream = transfer_streams[destination];
-                    CUDA_CHECK(hipStreamWaitEvent(push_stream, ready_event_, 0));
-                    if (destinations.size() >= inflight)
-                    {
-                        const int prior = destinations[destinations.size() - inflight];
-                        CUDA_CHECK(hipStreamWaitEvent(push_stream, push_done_events_[prior], 0));
-                    }
-                    const int first_row = chunk * chunk_rows;
-                    const int rows = std::max(0, std::min(chunk_rows, local_m_ - first_row));
-                    const size_t offset = static_cast<size_t>(first_row) * row_bytes;
-                    if (rows > 0)
-                    {
-                        CUDA_CHECK(hipMemcpyPeerAsync(
-                            static_cast<char *>(input_buffers_[destination].data_ptr()) +
-                                owner_offset + offset, destination,
-                            local_half0_src + offset, rank_,
-                            static_cast<size_t>(rows) * row_bytes, push_stream));
-                    }
-                    int *signals = barrier_buffers_[destination].data_ptr<int>();
-                    for (int g = 0; g < h0_group; ++g)
-                    {
-                        CUDA_CHECK(hipStreamWriteValue32(push_stream,
-                            signals + 64 + rank_ * 8 + chunk * h0_group + g,
-                            static_cast<uint32_t>(signal_value), 0));
-                    }
-                    if (!use_halfk_ag && chunk == chunks - 1)
-                        CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + rank_,
-                            static_cast<uint32_t>(signal_value), 0));
-                    CUDA_CHECK(hipEventRecord(push_done_events_[destination], push_stream));
-                    destinations.push_back(destination);
-                }
-            }
-            if (finish && use_halfk_ag)
-            {
-                constexpr int h1_base = 192;
-                for (int step = 1; step < world_size_; ++step)
-                {
-                    const int distance = (step + 1) / 2;
-                    const int destination = (rank_ + ((step & 1) ? -distance : distance) +
-                                             world_size_) % world_size_;
-                    hipStream_t push_stream = transfer_streams[destination];
-                    if (destinations.size() >= inflight)
-                    {
-                        const int prior = destinations[destinations.size() - inflight];
-                        CUDA_CHECK(hipStreamWaitEvent(push_stream, push_done_events_[prior], 0));
-                    }
-                    if (half_local_bytes > 0)
-                    {
-                        CUDA_CHECK(hipMemcpyPeerAsync(
-                            static_cast<char *>(input_buffers_[destination].data_ptr()) +
-                                half_total_bytes + owner_offset, destination,
-                            local_half1_src, rank_,
-                            half_local_bytes, push_stream));
-                    }
-                    int *signals = barrier_buffers_[destination].data_ptr<int>();
-                    CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + h1_base + rank_,
-                        static_cast<uint32_t>(signal_value), 0));
-                    CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + rank_,
-                        static_cast<uint32_t>(signal_value), 0));
-                    CUDA_CHECK(hipEventRecord(push_done_events_[destination], push_stream));
-                    destinations.push_back(destination);
-                }
-            }
-            if (finish)
-            {
-                hipStream_t finish_stream = transfer_streams[(rank_ - 1 + world_size_) % world_size_];
-                for (int destination = 0; destination < world_size_; ++destination)
-                {
-                    if (destination != rank_)
-                        CUDA_CHECK(hipStreamWaitEvent(finish_stream, push_done_events_[destination], 0));
-                }
-                if (use_halfk_ag)
-                {
-                    constexpr int h1_base = 192;
-                    for (int peer = 0; peer < world_size_; ++peer)
-                    {
-                        if (peer != rank_)
-                            CUDA_CHECK(hipStreamWaitValue32(
-                                finish_stream, local_signal_base + h1_base + peer,
-                                static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
-                    }
-                }
-                CUDA_CHECK(hipStreamWriteValue32(finish_stream, completion,
-                    static_cast<uint32_t>(signal_value), 0));
-            }
-        };
-        if (prefix > 0)
+        const size_t elem_size = element_size(input_dtype_);
+        const size_t needed_bytes =
+            static_cast<size_t>(capacity_full_m_) * static_cast<size_t>(cols) *
+            elem_size;
+        shared_workspace_ = acquire_shared_ag_workspace(
+            context_, shared_topology_key_, needed_bytes, shared_pool_enabled_);
+        input_buffers_.clear();
+        input_buffers_.reserve(world_size_);
+        const std::vector<int64_t> typed_shape{capacity_full_m_, cols};
+        const TensorOptions opts =
+            context_->tensor_options().dtype(input_dtype_).device_index(context_->device());
+        void *input_ptrs[MAX_LOCAL_WORLD_SIZE] = {nullptr};
+        for (int i = 0; i < world_size_; ++i)
         {
-            submit(0, prefix, false, push_streams_);
+            void *ptr = shared_workspace_->input_buffers[i].data_ptr();
+            input_buffers_.push_back(
+                Tensor::from_blob(ptr, typed_shape, opts, shared_workspace_));
+            input_ptrs[i] = ptr;
         }
-        else
+        input_buffer_ = input_buffers_[local_rank_];
+        allocated_input_cols_ = cols;
+        if (d_input_ptrs_ == nullptr)
         {
-            for (int peer = 0; peer < world_size_; ++peer)
-                if (peer != rank_)
-                    CUDA_CHECK(hipEventRecord(chunk_bootstrap_event_, push_streams_[peer]));
+            CUDA_CHECK(
+                hipMalloc(&d_input_ptrs_, MAX_LOCAL_WORLD_SIZE * sizeof(void *)));
         }
-        auto transfer_streams = push_streams_;
+        CUDA_CHECK(hipMemcpy(d_input_ptrs_,
+                             input_ptrs,
+                             MAX_LOCAL_WORLD_SIZE * sizeof(void *),
+                             hipMemcpyHostToDevice));
+    }
+
+    void ensure_fullk_input_buffers()
+    {
+        if (allocated_input_cols_ >= reduction_dim_)
+        {
+            return;
+        }
+        init_input_buffers_for_cols(reduction_dim_);
+    }
+
+    std::vector<hipStream_t> resolve_chunk_a2a_streams(hipStream_t compute_stream)
+    {
+        std::vector<hipStream_t> transfer_streams = push_streams_;
         using GetHardwareQueue = hipError_t (*)(hipStream_t, uint64_t *);
         static auto get_hardware_queue = reinterpret_cast<GetHardwareQueue>(
             dlsym(RTLD_DEFAULT, "duStreamGetHwQueue"));
@@ -1440,6 +1531,239 @@ public:
                 }
             }
         }
+        return transfer_streams;
+    }
+
+    void launch_chunk_a2a_kslice(hipStream_t compute_stream,
+                                 int signal_value,
+                                 size_t slot_byte_offset,
+                                 size_t slice_local_bytes,
+                                 size_t slice_owner_offset,
+                                 int credit_slot_base,
+                                 int ready_slot_base,
+                                 int comp_slot)
+    {
+        constexpr int inflight = 4;
+        auto transfer_streams = resolve_chunk_a2a_streams(compute_stream);
+        int *local_signal_base = barrier_buffer_.data_ptr<int>();
+        const char *local_src =
+            static_cast<const char *>(input_buffer_.data_ptr()) +
+            slot_byte_offset + slice_owner_offset;
+        CUDA_CHECK(hipEventRecord(ready_event_, compute_stream));
+        for (int peer = 0; peer < world_size_; ++peer)
+        {
+            if (peer != rank_)
+            {
+                CUDA_CHECK(hipStreamWriteValue32(
+                    compute_stream,
+                    barrier_buffers_[peer].data_ptr<int>() + credit_slot_base + rank_,
+                    static_cast<uint32_t>(signal_value), 0));
+            }
+        }
+        std::vector<int> destinations;
+        destinations.reserve(world_size_);
+        for (int step = 1; step < world_size_; ++step)
+        {
+            const int distance = (step + 1) / 2;
+            const int destination = (rank_ + ((step & 1) ? -distance : distance) +
+                                     world_size_) % world_size_;
+            hipStream_t push_stream = transfer_streams[destination];
+            CUDA_CHECK(hipStreamWaitEvent(push_stream, ready_event_, 0));
+            CUDA_CHECK(hipStreamWaitValue32(
+                push_stream,
+                local_signal_base + credit_slot_base + destination,
+                static_cast<uint32_t>(signal_value),
+                hipStreamWaitValueGte));
+            if (destinations.size() >= inflight)
+            {
+                const int prior = destinations[destinations.size() - inflight];
+                CUDA_CHECK(hipStreamWaitEvent(push_stream, push_done_events_[prior], 0));
+            }
+            if (slice_local_bytes > 0)
+            {
+                CUDA_CHECK(hipMemcpyPeerAsync(
+                    static_cast<char *>(input_buffers_[destination].data_ptr()) +
+                        slot_byte_offset + slice_owner_offset,
+                    destination,
+                    local_src,
+                    rank_,
+                    slice_local_bytes,
+                    push_stream));
+            }
+            int *signals = barrier_buffers_[destination].data_ptr<int>();
+            CUDA_CHECK(hipStreamWriteValue32(
+                push_stream, signals + ready_slot_base + rank_,
+                static_cast<uint32_t>(signal_value), 0));
+            CUDA_CHECK(hipEventRecord(push_done_events_[destination], push_stream));
+            destinations.push_back(destination);
+        }
+        hipStream_t finish_stream =
+            transfer_streams[(rank_ - 1 + world_size_) % world_size_];
+        for (int destination = 0; destination < world_size_; ++destination)
+        {
+            if (destination != rank_)
+            {
+                CUDA_CHECK(hipStreamWaitEvent(
+                    finish_stream, push_done_events_[destination], 0));
+            }
+        }
+        for (int peer = 0; peer < world_size_; ++peer)
+        {
+            if (peer != rank_)
+            {
+                CUDA_CHECK(hipStreamWaitValue32(
+                    finish_stream, local_signal_base + ready_slot_base + peer,
+                    static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+            }
+        }
+        CUDA_CHECK(hipStreamWriteValue32(
+            finish_stream, local_signal_base + comp_slot,
+            static_cast<uint32_t>(signal_value), 0));
+    }
+
+    void launch_chunk_a2a(const Tensor &input,
+                          int signal_value,
+                          hipStream_t compute_stream,
+                          int splitk_slices = 1)
+    {
+        const bool use_split_ag = splitk_slices > 1;
+        const int raw_h0_chunks = use_split_ag
+            ? get_int_from_env_local("FTRAIN_AG_NT_32K_H0_CHUNKS", 2)
+            : 8;
+        const int chunks = (use_split_ag &&
+                            (raw_h0_chunks == 1 || raw_h0_chunks == 2 ||
+                             raw_h0_chunks == 4 || raw_h0_chunks == 8))
+            ? raw_h0_chunks
+            : 8;
+        const int h0_group = 8 / chunks;
+        const int prefix = std::max(0, std::min(chunks, get_int_from_env_local(
+            "FTRAIN_AG_A2A_PREFIX", route_spec_.nk_32k ? 1 : 2)));
+        constexpr int inflight = 4;
+        const int asm_chunk_rows = (local_m_ + 7) / 8;
+        const int chunk_rows = asm_chunk_rows * h0_group;
+        const size_t row_bytes = static_cast<size_t>(
+            reduction_dim_ / std::max(1, splitk_slices)) * input.element_size();
+        const size_t half_local_bytes = static_cast<size_t>(local_m_) * row_bytes;
+        const size_t half_total_bytes = static_cast<size_t>(full_m_) * row_bytes;
+        const size_t owner_offset = static_cast<size_t>(local_m_offset_) * row_bytes;
+        const char *local_half0_src = use_split_ag
+            ? static_cast<const char *>(input_buffer_.data_ptr()) + owner_offset
+            : static_cast<const char *>(input.data_ptr());
+        const char *local_half1_src = use_split_ag
+            ? static_cast<const char *>(input_buffer_.data_ptr()) + half_total_bytes + owner_offset
+            : nullptr;
+        int *local_signal_base = barrier_buffer_.data_ptr<int>();
+        int *completion = local_signal_base + 128;
+        auto submit = [this, input, signal_value, chunks, h0_group, chunk_rows, row_bytes,
+                       half_local_bytes, half_total_bytes, owner_offset, use_split_ag,
+                       local_half0_src, local_half1_src, local_signal_base,
+                       completion, destinations = std::vector<int>{}]
+            (int first_chunk, int final_chunk, bool finish,
+             const std::vector<hipStream_t> &transfer_streams) mutable {
+            for (int chunk = first_chunk; chunk < final_chunk; ++chunk)
+            {
+                for (int step = 1; step < world_size_; ++step)
+                {
+                    const int distance = (step + 1) / 2;
+                    const int destination = (rank_ + ((step & 1) ? -distance : distance) +
+                                             world_size_) % world_size_;
+                    hipStream_t push_stream = transfer_streams[destination];
+                    CUDA_CHECK(hipStreamWaitEvent(push_stream, ready_event_, 0));
+                    if (destinations.size() >= inflight)
+                    {
+                        const int prior = destinations[destinations.size() - inflight];
+                        CUDA_CHECK(hipStreamWaitEvent(push_stream, push_done_events_[prior], 0));
+                    }
+                    const int first_row = chunk * chunk_rows;
+                    const int rows = std::max(0, std::min(chunk_rows, local_m_ - first_row));
+                    const size_t offset = static_cast<size_t>(first_row) * row_bytes;
+                    if (rows > 0)
+                    {
+                        CUDA_CHECK(hipMemcpyPeerAsync(
+                            static_cast<char *>(input_buffers_[destination].data_ptr()) +
+                                owner_offset + offset, destination,
+                            local_half0_src + offset, rank_,
+                            static_cast<size_t>(rows) * row_bytes, push_stream));
+                    }
+                    int *signals = barrier_buffers_[destination].data_ptr<int>();
+                    for (int g = 0; g < h0_group; ++g)
+                    {
+                        CUDA_CHECK(hipStreamWriteValue32(push_stream,
+                            signals + 64 + rank_ * 8 + chunk * h0_group + g,
+                            static_cast<uint32_t>(signal_value), 0));
+                    }
+                    if (!use_split_ag && chunk == chunks - 1)
+                        CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + rank_,
+                            static_cast<uint32_t>(signal_value), 0));
+                    CUDA_CHECK(hipEventRecord(push_done_events_[destination], push_stream));
+                    destinations.push_back(destination);
+                }
+            }
+            if (finish && use_split_ag)
+            {
+                constexpr int h1_base = 192;
+                for (int step = 1; step < world_size_; ++step)
+                {
+                    const int distance = (step + 1) / 2;
+                    const int destination = (rank_ + ((step & 1) ? -distance : distance) +
+                                             world_size_) % world_size_;
+                    hipStream_t push_stream = transfer_streams[destination];
+                    if (destinations.size() >= inflight)
+                    {
+                        const int prior = destinations[destinations.size() - inflight];
+                        CUDA_CHECK(hipStreamWaitEvent(push_stream, push_done_events_[prior], 0));
+                    }
+                    if (half_local_bytes > 0)
+                    {
+                        CUDA_CHECK(hipMemcpyPeerAsync(
+                            static_cast<char *>(input_buffers_[destination].data_ptr()) +
+                                half_total_bytes + owner_offset, destination,
+                            local_half1_src, rank_,
+                            half_local_bytes, push_stream));
+                    }
+                    int *signals = barrier_buffers_[destination].data_ptr<int>();
+                    CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + h1_base + rank_,
+                        static_cast<uint32_t>(signal_value), 0));
+                    CUDA_CHECK(hipStreamWriteValue32(push_stream, signals + rank_,
+                        static_cast<uint32_t>(signal_value), 0));
+                    CUDA_CHECK(hipEventRecord(push_done_events_[destination], push_stream));
+                    destinations.push_back(destination);
+                }
+            }
+            if (finish)
+            {
+                hipStream_t finish_stream = transfer_streams[(rank_ - 1 + world_size_) % world_size_];
+                for (int destination = 0; destination < world_size_; ++destination)
+                {
+                    if (destination != rank_)
+                        CUDA_CHECK(hipStreamWaitEvent(finish_stream, push_done_events_[destination], 0));
+                }
+                if (use_split_ag)
+                {
+                    constexpr int h1_base = 192;
+                    for (int peer = 0; peer < world_size_; ++peer)
+                    {
+                        if (peer != rank_)
+                            CUDA_CHECK(hipStreamWaitValue32(
+                                finish_stream, local_signal_base + h1_base + peer,
+                                static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                    }
+                }
+                CUDA_CHECK(hipStreamWriteValue32(finish_stream, completion,
+                    static_cast<uint32_t>(signal_value), 0));
+            }
+        };
+        if (prefix > 0)
+        {
+            submit(0, prefix, false, push_streams_);
+        }
+        else
+        {
+            for (int peer = 0; peer < world_size_; ++peer)
+                if (peer != rank_)
+                    CUDA_CHECK(hipEventRecord(chunk_bootstrap_event_, push_streams_[peer]));
+        }
+        auto transfer_streams = resolve_chunk_a2a_streams(compute_stream);
         a2a_deferred_submit_ = [this, submit = std::move(submit), completion, signal_value,
                                 prefix, chunks,
                                 transfer_streams = std::move(transfer_streams)]() mutable {
@@ -1465,7 +1789,7 @@ public:
                                      bool native_kn_weight,
                                      bool native_kn_chunk,
                                      bool v36_rank_chunk_signal,
-                                     bool use_halfk_ag = false)
+                                     int splitk_slices = 1)
     {
         if (get_bool_from_env(
                 "FTRAIN_AG_GROUP_GEMM_BENCHMARK_PRELOADED_INPUT", false))
@@ -1841,7 +2165,8 @@ public:
                             static_cast<uint32_t>(signal_value - 1), hipStreamWaitValueGte));
                 }
             }
-            if (start_remote_before_local && !use_halfk_ag)
+            const bool use_split_ag = splitk_slices > 1;
+            if (start_remote_before_local && !use_split_ag)
             {
                 CUDA_CHECK(hipEventRecord(ready_event_, stream));
             }
@@ -1860,7 +2185,7 @@ public:
                     copy_kind,
                     stream));
             }
-            if (use_halfk_ag)
+            if (splitk_slices == 2)
             {
                 const size_t half_row_bytes =
                     static_cast<size_t>(reduction_dim_ / 2) * input.element_size();
@@ -1882,6 +2207,37 @@ public:
                     stream, local_signal_base + 192 + rank_,
                     static_cast<uint32_t>(signal_value), 0));
                 (void)half_local_bytes;
+            }
+            else if (splitk_slices == 4)
+            {
+                const int slice_k = reduction_dim_ / 4;
+                const size_t slice_row_bytes =
+                    static_cast<size_t>(slice_k) * input.element_size();
+                const size_t slice_total_bytes =
+                    static_cast<size_t>(full_m_) * slice_row_bytes;
+                const size_t slice_owner_offset =
+                    static_cast<size_t>(local_m_offset_) * slice_row_bytes;
+                ag_group_gemm_copy_input_kslice_impl(
+                    src,
+                    local_input_base + slice_owner_offset,
+                    local_m_,
+                    reduction_dim_,
+                    0,
+                    slice_k,
+                    input_dtype_,
+                    stream);
+                ag_group_gemm_copy_input_kslice_impl(
+                    src,
+                    local_input_base + slice_total_bytes + slice_owner_offset,
+                    local_m_,
+                    reduction_dim_,
+                    slice_k,
+                    slice_k,
+                    input_dtype_,
+                    stream);
+                CUDA_CHECK(hipStreamWriteValue32(
+                    stream, local_signal_base + 192 + rank_,
+                    static_cast<uint32_t>(signal_value), 0));
             }
             else
             {
@@ -1948,7 +2304,7 @@ public:
                                             stream);
             }
 
-            if (!start_remote_before_local || use_halfk_ag)
+            if (!start_remote_before_local || use_split_ag)
             {
                 CUDA_CHECK(hipEventRecord(ready_event_, stream));
             }
@@ -1959,7 +2315,7 @@ public:
                            local_m_ >= (supports_ragged_chunk_a2a() ? 1 : 8) && world_size_ == 8 &&
                            use_peer_api && !use_chunk_signal && !v36_rank_chunk_signal &&
                            !v40_true_ring && !push_ring_gate);
-                launch_chunk_a2a(input, signal_value, stream, use_halfk_ag);
+                launch_chunk_a2a(input, signal_value, stream, splitk_slices);
                 return signal_value;
             }
             if (v36_rank_chunk_ring)
@@ -2270,23 +2626,27 @@ public:
                 auto *destination_input = static_cast<char *>(input_buffers_[destination].data_ptr());
                 auto *destination_signals = static_cast<int *>(barrier_buffers_[destination].data_ptr());
                 int *completion = local_signal_base + (signal_capacity_ - 2);
-                if (use_halfk_ag)
+                if (use_split_ag)
                 {
-                    FTRAIN_CHECK(signal_capacity_ >= 208);
-                    auto h0_sched = get_ring_chunk_schedule("FTRAIN_AG_RING_CHUNK_SCHEDULE", "uniform8");
-                    const size_t half_row_bytes =
-                        static_cast<size_t>(reduction_dim_ / 2) * input.element_size();
-                    const size_t half_local_bytes =
-                        static_cast<size_t>(local_m_) * half_row_bytes;
-                    const size_t half_total_bytes =
-                        static_cast<size_t>(full_m_) * half_row_bytes;
+                    FTRAIN_CHECK(signal_capacity_ >= 256);
+                    auto h0_sched = get_ring_chunk_schedule(
+                        "FTRAIN_AG_RING_CHUNK_SCHEDULE",
+                        splitk_slices == 4 ? "pyramid3" : "uniform8");
+                    const size_t slice_row_bytes =
+                        static_cast<size_t>(reduction_dim_ / splitk_slices) *
+                        input.element_size();
+                    const size_t slice_local_bytes =
+                        static_cast<size_t>(local_m_) * slice_row_bytes;
+                    const size_t slice_total_bytes =
+                        static_cast<size_t>(full_m_) * slice_row_bytes;
                     constexpr int h1_base = 192;
                     const int last_recv_owner = (rank_ + world_size_ - 1) % world_size_;
                     auto submit_halfk_body = [this, ring_stream, destination, destination_input,
                                               destination_signals, local_input_base, local_signal_base,
-                                              h0_sched, chunk_rows, half_row_bytes,
-                                              half_local_bytes, half_total_bytes, signal_value,
-                                              use_stage_signal_layout, completion, last_recv_owner]
+                                              h0_sched, chunk_rows, slice_row_bytes,
+                                              slice_local_bytes, slice_total_bytes, signal_value,
+                                              use_stage_signal_layout, completion, last_recv_owner,
+                                              splitk_slices]
                         (bool boot_done, bool write_completion) {
                         if (!boot_done)
                         {
@@ -2298,7 +2658,7 @@ public:
                             const int s_cnt = h0_sched[seg].second;
                             const int first_row = s_start * chunk_rows;
                             const int rows = std::max(0, std::min(s_cnt * chunk_rows, local_m_ - first_row));
-                            const size_t chunk_offset = static_cast<size_t>(first_row) * half_row_bytes;
+                            const size_t chunk_offset = static_cast<size_t>(first_row) * slice_row_bytes;
                             for (int stage = ((boot_done && seg == 0) ? 2 : 1);
                                  stage < world_size_; ++stage)
                             {
@@ -2309,13 +2669,13 @@ public:
                                     CUDA_CHECK(hipStreamWaitValue32(ring_stream,
                                         local_signal_base + slot_last,
                                         static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
-                                const size_t owner_offset = static_cast<size_t>(owner) * half_local_bytes;
+                                const size_t owner_offset = static_cast<size_t>(owner) * slice_local_bytes;
                                 if (rows > 0)
                                     CUDA_CHECK(hipMemcpyPeerAsync(
                                         destination_input + owner_offset + chunk_offset,
                                         destination,
                                         local_input_base + owner_offset + chunk_offset,
-                                        rank_, static_cast<size_t>(rows) * half_row_bytes,
+                                        rank_, static_cast<size_t>(rows) * slice_row_bytes,
                                         ring_stream));
                                 for (int g = 0; g < s_cnt; ++g)
                                 {
@@ -2324,6 +2684,14 @@ public:
                                         static_cast<uint32_t>(signal_value), 0));
                                 }
                             }
+                        }
+                        if (splitk_slices == 4 && write_completion)
+                        {
+                            CUDA_CHECK(hipStreamWaitValue32(ring_stream,
+                                local_signal_base + 64 + last_recv_owner * 8 + 7,
+                                static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                            CUDA_CHECK(hipStreamWriteValue32(ring_stream, completion,
+                                static_cast<uint32_t>(signal_value), 0));
                         }
                         for (int stage = 1; stage < world_size_; ++stage)
                         {
@@ -2334,13 +2702,13 @@ public:
                                     local_signal_base + h1_slot,
                                     static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
                             const size_t owner_offset =
-                                half_total_bytes + static_cast<size_t>(owner) * half_local_bytes;
-                            if (half_local_bytes > 0)
+                                slice_total_bytes + static_cast<size_t>(owner) * slice_local_bytes;
+                            if (slice_local_bytes > 0)
                                 CUDA_CHECK(hipMemcpyPeerAsync(
                                     destination_input + owner_offset,
                                     destination,
                                     local_input_base + owner_offset,
-                                    rank_, half_local_bytes,
+                                    rank_, slice_local_bytes,
                                     ring_stream));
                             CUDA_CHECK(hipStreamWriteValue32(ring_stream,
                                 destination_signals + h1_slot,
@@ -2355,7 +2723,56 @@ public:
                         CUDA_CHECK(hipStreamWaitValue32(ring_stream,
                             local_signal_base + h1_base + last_recv_owner,
                             static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
-                        if (write_completion)
+                        if (splitk_slices == 4)
+                        {
+                            CUDA_CHECK(hipStreamWriteValue32(ring_stream,
+                                local_signal_base + (signal_capacity_ - 3),
+                                static_cast<uint32_t>(signal_value), 0));
+                            auto push_tail_ring_slice = [&](int h_base,
+                                                            size_t slot_offset,
+                                                            int credit_slot,
+                                                            int local_ready_slot,
+                                                            int comp_slot) {
+                                CUDA_CHECK(hipStreamWaitValue32(ring_stream,
+                                    local_signal_base + credit_slot,
+                                    static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                                CUDA_CHECK(hipStreamWaitValue32(ring_stream,
+                                    local_signal_base + local_ready_slot,
+                                    static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                                for (int stage = 1; stage < world_size_; ++stage)
+                                {
+                                    const int owner = (rank_ + stage - 1) % world_size_;
+                                    const int h_slot = h_base + owner;
+                                    if (stage > 1)
+                                        CUDA_CHECK(hipStreamWaitValue32(ring_stream,
+                                            local_signal_base + h_slot,
+                                            static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                                    const size_t off =
+                                        slot_offset + static_cast<size_t>(owner) * slice_local_bytes;
+                                    if (slice_local_bytes > 0)
+                                        CUDA_CHECK(hipMemcpyPeerAsync(
+                                            destination_input + off,
+                                            destination,
+                                            local_input_base + off,
+                                            rank_, slice_local_bytes,
+                                            ring_stream));
+                                    CUDA_CHECK(hipStreamWriteValue32(ring_stream,
+                                        destination_signals + h_slot,
+                                        static_cast<uint32_t>(signal_value), 0));
+                                }
+                                CUDA_CHECK(hipStreamWaitValue32(ring_stream,
+                                    local_signal_base + h_base + last_recv_owner,
+                                    static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                                CUDA_CHECK(hipStreamWriteValue32(ring_stream,
+                                    local_signal_base + comp_slot,
+                                    static_cast<uint32_t>(signal_value), 0));
+                            };
+                            push_tail_ring_slice(200, 0, signal_capacity_ - 4,
+                                                 200 + rank_, signal_capacity_ - 5);
+                            push_tail_ring_slice(208, slice_total_bytes, signal_capacity_ - 6,
+                                                 208 + rank_, signal_capacity_ - 7);
+                        }
+                        else if (write_completion)
                         {
                             CUDA_CHECK(hipStreamWriteValue32(ring_stream, completion,
                                 static_cast<uint32_t>(signal_value), 0));
@@ -2374,11 +2791,11 @@ public:
                         const int s0_cnt = h0_sched[0].second;
                         const int rows0 = std::max(0, std::min(s0_cnt * chunk_rows, local_m_));
                         const int slot0 = 64 + owner0 * 8;
-                        const size_t owner_offset0 = static_cast<size_t>(owner0) * half_local_bytes;
+                        const size_t owner_offset0 = static_cast<size_t>(owner0) * slice_local_bytes;
                         if (rows0 > 0)
                             CUDA_CHECK(hipMemcpyPeerAsync(destination_input + owner_offset0,
                                 destination, local_input_base + owner_offset0, rank_,
-                                static_cast<size_t>(rows0) * half_row_bytes, ring_stream));
+                                static_cast<size_t>(rows0) * slice_row_bytes, ring_stream));
                         for (int g = 0; g < s0_cnt; ++g)
                             CUDA_CHECK(hipStreamWriteValue32(ring_stream,
                                 destination_signals + slot0 + g,
@@ -2386,7 +2803,7 @@ public:
                         enk_chunk_transport_ = [this, submit_halfk_body = std::move(submit_halfk_body),
                                                 completion, signal_value]() mutable {
                             CUDA_CHECK(hipStreamWaitValue32(comm_stream_, completion,
-                                static_cast<uint32_t>(signal_value), hipStreamWaitValueEq));
+                                static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
                             CUDA_CHECK(hipEventRecord(remote_ready_event_, comm_stream_));
                             dispatch_async_submit([submit_halfk_body = std::move(submit_halfk_body)]() mutable {
                                 submit_halfk_body(true, true);
@@ -2394,8 +2811,19 @@ public:
                         };
                         return signal_value;
                     }
-                    enk_chunk_transport_ = [submit_halfk_body = std::move(submit_halfk_body)]() mutable {
-                        submit_halfk_body(false, false);
+                    enk_chunk_transport_ = [this, submit_halfk_body = std::move(submit_halfk_body),
+                                            splitk_slices, completion, signal_value]() mutable {
+                        if (splitk_slices == 4)
+                        {
+                            CUDA_CHECK(hipStreamWaitValue32(comm_stream_, completion,
+                                static_cast<uint32_t>(signal_value), hipStreamWaitValueGte));
+                            CUDA_CHECK(hipEventRecord(remote_ready_event_, comm_stream_));
+                            submit_halfk_body(false, true);
+                        }
+                        else
+                        {
+                            submit_halfk_body(false, false);
+                        }
                     };
                     if (!get_bool_from_env("FTRAIN_ENK_RING_EARLY_SUBMIT", false))
                     {
@@ -3742,6 +4170,10 @@ public:
         }
 
         hipStream_t stream = context_->stream();
+        if (shared_workspace_)
+        {
+            shared_workspace_->wait_last_done(stream);
+        }
         if (ragged_m_ && rank_m_offsets_dirty_)
         {
             // Kernel arguments capture the host offsets by value. The device
@@ -4280,52 +4712,130 @@ public:
             use_push_copy && world_size_ == 8 && !ragged_m_ &&
             (enk_ring_chunk_ready_ || route_spec_.nk_new_a2a_chunk) &&
             get_bool_from_env("FTRAIN_AG_NT_32K_HALFK_AG", true);
+        const bool use_splitk4 =
+            use_splitk2 && use_halfk_ag &&
+            (reduction_dim_ % 256 == 0) &&
+            !input.requires_grad() && !weight.requires_grad() &&
+            get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK4", true);
+        if (!use_splitk4)
+        {
+            ensure_fullk_input_buffers();
+        }
+        const int splitk_slices = use_splitk4 ? 4 : (use_halfk_ag ? 2 : 1);
+        const bool splitk4_weight_pingpong = use_splitk4 &&
+            get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK4_WEIGHT_PINGPONG", false);
+        const bool pack_splitk2_weight = use_splitk2 &&
+            (use_splitk4
+                 ? get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK4_PACK_WEIGHT", true)
+                 : get_bool_from_env("FTRAIN_AG_NT_32K_SPLITK2_PACK_WEIGHT", true));
+        const bool strided_splitk2_weight = use_splitk2 && !pack_splitk2_weight;
+        bool splitk4_pass0_launched = false;
         last_forward_halfk_input_ = use_halfk_ag;
         if (use_splitk2)
         {
-            const bool force_training_repack = weight.requires_grad() &&
-                !get_bool_from_env(
-                    "FTRAIN_AG_GROUP_GEMM_ASSUME_TRAINING_WEIGHT_IMMUTABLE",
-                    false);
-            const int64_t weight_version = weight.version();
-            if (!splitk2_weight_.defined())
+            const TensorOptions ws_opts =
+                weight.options().device_index(context_->device());
+            const size_t fp32_buf_bytes =
+                static_cast<size_t>(capacity_full_m_) *
+                static_cast<size_t>(topk_) *
+                static_cast<size_t>(output_dim_) * sizeof(float);
+            Tensor pooled_fp32 =
+                shared_workspace_->ensure_splitk2_fp32_buf(fp32_buf_bytes, ws_opts);
+            splitk2_fp32_buf_ = Tensor::from_blob(
+                pooled_fp32.data_ptr(),
+                {capacity_full_m_ * topk_, output_dim_},
+                ws_opts.dtype(ScalarType::Float),
+                shared_workspace_);
+            if (pack_splitk2_weight)
             {
-                splitk2_weight_ = empty(
-                    {2, num_experts_, output_dim_, reduction_dim_ / 2},
-                    weight.options());
-                splitk2_weight_src_ = nullptr;
-                splitk2_weight_version_ = -1;
+                const bool force_training_repack = weight.requires_grad() &&
+                    !get_bool_from_env(
+                        "FTRAIN_AG_GROUP_GEMM_ASSUME_TRAINING_WEIGHT_IMMUTABLE",
+                        false);
+                const int64_t weight_version = weight.version();
+                const int weight_slice_count =
+                    use_splitk4 ? (splitk4_weight_pingpong ? 2 : 1) : 2;
+                const int weight_slice_k =
+                    use_splitk4 ? (reduction_dim_ / 4) : (reduction_dim_ / 2);
+                const size_t needed_weight_bytes =
+                    static_cast<size_t>(weight_slice_count) *
+                    static_cast<size_t>(num_experts_) *
+                    static_cast<size_t>(output_dim_) *
+                    static_cast<size_t>(weight_slice_k) *
+                    element_size(input_dtype_);
+                Tensor pooled_weight =
+                    shared_workspace_->ensure_splitk2_weight(
+                        needed_weight_bytes, ws_opts);
+                splitk2_weight_ = Tensor::from_blob(
+                    pooled_weight.data_ptr(),
+                    {weight_slice_count, num_experts_, output_dim_, weight_slice_k},
+                    ws_opts,
+                    shared_workspace_);
+                if (use_splitk4)
+                {
+                    // Defer Slice 0 weight pack until after launch_rank_signal_allgather
+                    // & transport submit in 1-slice mode so local input copy and XGMI
+                    // Chunk 0 kick-off run uncontended, overlapping W_slice0 pack behind
+                    // Slice 0 communication.
+                    if (splitk4_weight_pingpong &&
+                        (shared_workspace_->splitk_weight_dirty ||
+                         shared_workspace_->splitk2_weight_src != gemm_weight ||
+                         shared_workspace_->splitk2_weight_version != weight_version ||
+                         force_training_repack))
+                    {
+                        CUDA_CHECK(hipEventRecord(weight_pack_start_event_, stream));
+                        CUDA_CHECK(hipStreamWaitEvent(weight_pack_stream_.get(),
+                                                      weight_pack_start_event_,
+                                                      0));
+                        ag_group_gemm_pack_weight_kslice_impl(
+                            gemm_weight,
+                            splitk2_weight_.data_ptr(),
+                            num_experts_,
+                            output_dim_,
+                            reduction_dim_,
+                            0,
+                            weight_slice_k,
+                            input_dtype_,
+                            weight_pack_stream_.get());
+                        CUDA_CHECK(hipEventRecord(weight_pack_done_event_,
+                                                  weight_pack_stream_.get()));
+                        weight_repacked = true;
+                        weight_pack_in_flight = true;
+                        shared_workspace_->splitk2_weight_src = gemm_weight;
+                        shared_workspace_->splitk2_weight_version = weight_version;
+                        shared_workspace_->splitk_weight_dirty = false;
+                    }
+                }
+                else
+                {
+                    if (shared_workspace_->splitk_weight_dirty ||
+                        shared_workspace_->splitk2_weight_src != gemm_weight ||
+                        shared_workspace_->splitk2_weight_version != weight_version ||
+                        force_training_repack)
+                    {
+                        CUDA_CHECK(hipEventRecord(weight_pack_start_event_, stream));
+                        CUDA_CHECK(hipStreamWaitEvent(weight_pack_stream_.get(),
+                                                      weight_pack_start_event_,
+                                                      0));
+                        ag_group_gemm_pack_weight_splitk2_impl(
+                            gemm_weight,
+                            splitk2_weight_.data_ptr(),
+                            num_experts_,
+                            output_dim_,
+                            reduction_dim_,
+                            input_dtype_,
+                            weight_pack_stream_.get());
+                        CUDA_CHECK(hipEventRecord(weight_pack_done_event_,
+                                                  weight_pack_stream_.get()));
+                        weight_repacked = true;
+                        weight_pack_in_flight = true;
+                        shared_workspace_->splitk2_weight_src = gemm_weight;
+                        shared_workspace_->splitk2_weight_version = weight_version;
+                        shared_workspace_->splitk_weight_dirty = false;
+                    }
+                }
+                gemm_weight = splitk2_weight_.data_ptr();
             }
-            if (!splitk2_fp32_buf_.defined())
-            {
-                splitk2_fp32_buf_ = empty(
-                    {capacity_full_m_ * topk_, output_dim_},
-                    weight.options().dtype(ScalarType::Float));
-            }
-            if (splitk2_weight_src_ != gemm_weight ||
-                splitk2_weight_version_ != weight_version ||
-                force_training_repack)
-            {
-                CUDA_CHECK(hipEventRecord(weight_pack_start_event_, stream));
-                CUDA_CHECK(hipStreamWaitEvent(weight_pack_stream_.get(),
-                                              weight_pack_start_event_,
-                                              0));
-                ag_group_gemm_pack_weight_splitk2_impl(
-                    gemm_weight,
-                    splitk2_weight_.data_ptr(),
-                    num_experts_,
-                    output_dim_,
-                    reduction_dim_,
-                    input_dtype_,
-                    weight_pack_stream_.get());
-                CUDA_CHECK(hipEventRecord(weight_pack_done_event_,
-                                          weight_pack_stream_.get()));
-                weight_repacked = true;
-                weight_pack_in_flight = true;
-                splitk2_weight_src_ = gemm_weight;
-                splitk2_weight_version_ = weight_version;
-            }
-            gemm_weight = splitk2_weight_.data_ptr();
         }
         if (profile_this_forward)
         {
@@ -4346,7 +4856,7 @@ public:
             use_native_kn_weight,
             use_native_kn_chunk,
             use_v36_rank_chunk_signal,
-            use_halfk_ag);
+            splitk_slices);
         int v40_bootstrap_stages = v40_true_ring
             ? get_int_from_env_local(
                   "FTRAIN_AG_GROUP_GEMM_V40_BOOTSTRAP_STAGES", 0)
@@ -4810,6 +5320,41 @@ public:
             }
             const int launch_max_tiles =
                 strict_rank_tile ? max_tiles_ : aggregate_max_tiles_;
+            if (use_splitk4)
+            {
+                if (a2a_deferred_submit_)
+                {
+                    auto submit = std::move(a2a_deferred_submit_);
+                    a2a_deferred_submit_ = nullptr;
+                    submit();
+                    if (profile_this_forward)
+                        CUDA_CHECK(hipEventRecord(prof_remote_done, comm_stream_));
+                }
+                if (enk_chunk_transport_)
+                {
+                    auto submit = std::move(enk_chunk_transport_);
+                    enk_chunk_transport_ = nullptr;
+                    submit();
+                    if (profile_this_forward)
+                        CUDA_CHECK(hipEventRecord(prof_remote_done, comm_stream_));
+                }
+                if (pack_splitk2_weight && !splitk4_weight_pingpong)
+                {
+                    ag_group_gemm_pack_weight_kslice_impl(
+                        base_gemm_weight,
+                        splitk2_weight_.data_ptr(),
+                        num_experts_,
+                        output_dim_,
+                        reduction_dim_,
+                        0,
+                        reduction_dim_ / 4,
+                        input_dtype_,
+                        stream);
+                    shared_workspace_->splitk2_weight_src = base_gemm_weight;
+                    shared_workspace_->splitk2_weight_version = weight.version();
+                    shared_workspace_->splitk_weight_dirty = false;
+                }
+            }
             if (weight_pack_in_flight)
             {
                 CUDA_CHECK(
@@ -4919,13 +5464,21 @@ public:
             else if (use_mt256_native_contract)
             {
                 const bool run_splitk2_here = use_splitk2 && !use_n_chunk_done;
+                const bool run_splitk4_here = run_splitk2_here && use_splitk4;
                 if (run_splitk2_here)
                 {
-                    ag_group_gemm_set_splitk2_context(1, nullptr, use_halfk_ag);
+                    ag_group_gemm_set_splitk2_context(
+                        1,
+                        nullptr,
+                        use_halfk_ag,
+                        strided_splitk2_weight,
+                        run_splitk4_here ? static_cast<uint32_t>(reduction_dim_ / 4) : 0u);
                 }
                 ag_group_gemm_legacy_tn_tiled_forward_impl(
                     input_buffer_.data_ptr(),
-                    run_splitk2_here ? splitk2_weight_.data_ptr() : base_gemm_weight,
+                    (run_splitk2_here && pack_splitk2_weight)
+                        ? splitk2_weight_.data_ptr()
+                        : base_gemm_weight,
                     sorted_token_ids_.data_ptr<int>(),
                     sorted_gather_index_.data_ptr<int>(),
                     rank_tile_info_.data_ptr<int>(),
@@ -4962,7 +5515,31 @@ public:
                 {
                     ag_group_gemm_set_splitk2_context(0, nullptr);
                     splitk2_pass0_launched = true;
+                    splitk4_pass0_launched = run_splitk4_here;
                     splitk2_launch_max_tiles = launch_max_tiles;
+                    if (run_splitk4_here && splitk4_weight_pingpong && pack_splitk2_weight)
+                    {
+                        const int slice_k = reduction_dim_ / 4;
+                        const size_t weight_slice_bytes =
+                            static_cast<size_t>(num_experts_) *
+                            static_cast<size_t>(output_dim_) *
+                            static_cast<size_t>(slice_k) *
+                            element_size(input_dtype_);
+                        void *w_slot1 = static_cast<char *>(splitk2_weight_.data_ptr()) +
+                                        weight_slice_bytes;
+                        ag_group_gemm_pack_weight_kslice_impl(
+                            base_gemm_weight,
+                            w_slot1,
+                            num_experts_,
+                            output_dim_,
+                            reduction_dim_,
+                            slice_k,
+                            slice_k,
+                            input_dtype_,
+                            weight_pack_stream_.get());
+                        CUDA_CHECK(hipEventRecord(weight_pack_done_event_,
+                                                  weight_pack_stream_.get()));
+                    }
                 }
             }
             else
@@ -5073,14 +5650,263 @@ public:
                 CUDA_CHECK(hipEventRecord(prof_remote_done, comm_stream_));
         }
         CUDA_CHECK(hipStreamWaitEvent(stream, remote_ready_event_, 0));
-        if (splitk2_pass0_launched)
+        if (splitk4_pass0_launched)
         {
-            const void *slice1_weight =
-                static_cast<const char *>(splitk2_weight_.data_ptr()) +
+            const int slice_k = reduction_dim_ / 4;
+            const size_t elem_size = input.element_size();
+            const size_t slice_row_bytes =
+                static_cast<size_t>(slice_k) * elem_size;
+            const size_t slice_local_bytes =
+                static_cast<size_t>(local_m_) * slice_row_bytes;
+            const size_t slice_total_bytes =
+                static_cast<size_t>(full_m_) * slice_row_bytes;
+            const size_t slice_owner_offset =
+                static_cast<size_t>(local_m_offset_) * slice_row_bytes;
+            const size_t weight_slice_bytes =
                 static_cast<size_t>(num_experts_) *
-                    static_cast<size_t>(output_dim_) *
-                    static_cast<size_t>(reduction_dim_ / 2) *
-                    sizeof(uint16_t);
+                static_cast<size_t>(output_dim_) *
+                static_cast<size_t>(slice_k) * elem_size;
+            char *local_input_base = static_cast<char *>(input_buffer_.data_ptr());
+            int *local_signal_base = barrier_buffer_.data_ptr<int>();
+            const char *src_input = static_cast<const char *>(input.data_ptr());
+            void *w_slot0 = splitk2_weight_.data_ptr();
+            void *w_slot1 = splitk4_weight_pingpong
+                ? static_cast<char *>(w_slot0) + weight_slice_bytes
+                : w_slot0;
+            const void *slot0_input = local_input_base;
+            const void *slot1_input = local_input_base + slice_total_bytes;
+
+            // --- Pass 1: Slice 1 (input slot 1) while overlapping AG Slice 2 (input slot 0) ---
+            if (pack_splitk2_weight && !splitk4_weight_pingpong)
+            {
+                if (enk_ring_chunk_ready_)
+                {
+                    CUDA_CHECK(hipStreamWaitValue32(
+                        stream,
+                        local_signal_base + (signal_capacity_ - 3),
+                        static_cast<uint32_t>(signal_value),
+                        hipStreamWaitValueGte));
+                }
+                ag_group_gemm_pack_weight_kslice_impl(
+                    base_gemm_weight,
+                    w_slot0,
+                    num_experts_,
+                    output_dim_,
+                    reduction_dim_,
+                    slice_k,
+                    slice_k,
+                    input_dtype_,
+                    stream);
+            }
+            ag_group_gemm_copy_input_kslice_impl(
+                src_input,
+                local_input_base + slice_owner_offset,
+                local_m_,
+                reduction_dim_,
+                2 * slice_k,
+                slice_k,
+                input_dtype_,
+                stream);
+            if (enk_ring_chunk_ready_)
+            {
+                const int sender_rank = (rank_ + 1) % world_size_;
+                CUDA_CHECK(hipStreamWriteValue32(
+                    stream, local_signal_base + 200 + rank_,
+                    static_cast<uint32_t>(signal_value), 0));
+                CUDA_CHECK(hipStreamWriteValue32(
+                    stream,
+                    barrier_buffers_[sender_rank].data_ptr<int>() +
+                        (signal_capacity_ - 4),
+                    static_cast<uint32_t>(signal_value), 0));
+                if (!pack_splitk2_weight || splitk4_weight_pingpong)
+                {
+                    CUDA_CHECK(hipStreamWaitValue32(
+                        stream,
+                        local_signal_base + (signal_capacity_ - 3),
+                        static_cast<uint32_t>(signal_value),
+                        hipStreamWaitValueGte));
+                }
+            }
+            else
+            {
+                launch_chunk_a2a_kslice(
+                    stream,
+                    signal_value,
+                    0,
+                    slice_local_bytes,
+                    slice_owner_offset,
+                    137,
+                    200,
+                    signal_capacity_ - 5);
+            }
+            if (pack_splitk2_weight && splitk4_weight_pingpong)
+            {
+                CUDA_CHECK(hipEventRecord(splitk_gemm_slot_done_event_, stream));
+                CUDA_CHECK(hipStreamWaitEvent(weight_pack_stream_.get(),
+                                              splitk_gemm_slot_done_event_, 0));
+                ag_group_gemm_pack_weight_kslice_impl(
+                    base_gemm_weight,
+                    w_slot0,
+                    num_experts_,
+                    output_dim_,
+                    reduction_dim_,
+                    2 * slice_k,
+                    slice_k,
+                    input_dtype_,
+                    weight_pack_stream_.get());
+                CUDA_CHECK(hipEventRecord(splitk_w_pack_event2_,
+                                          weight_pack_stream_.get()));
+                CUDA_CHECK(hipStreamWaitEvent(stream, weight_pack_done_event_, 0));
+            }
+            const void *w1 = pack_splitk2_weight
+                ? w_slot1
+                : static_cast<const char *>(base_gemm_weight) +
+                      static_cast<size_t>(slice_k) * elem_size;
+            FTRAIN_CHECK(ag_group_gemm_launch_splitk_pass(
+                3, w1, splitk2_fp32_buf_.data_ptr(), splitk2_fp32_buf_.data_ptr(),
+                stream, slot1_input, static_cast<uint32_t>(slice_k),
+                false, true));
+
+            // --- Pass 2: Slice 2 (input slot 0) while overlapping AG Slice 3 (input slot 1) ---
+            if (pack_splitk2_weight && !splitk4_weight_pingpong)
+            {
+                CUDA_CHECK(hipStreamWaitValue32(
+                    stream,
+                    local_signal_base + (signal_capacity_ - 5),
+                    static_cast<uint32_t>(signal_value),
+                    hipStreamWaitValueGte));
+                ag_group_gemm_pack_weight_kslice_impl(
+                    base_gemm_weight,
+                    w_slot0,
+                    num_experts_,
+                    output_dim_,
+                    reduction_dim_,
+                    2 * slice_k,
+                    slice_k,
+                    input_dtype_,
+                    stream);
+            }
+            ag_group_gemm_copy_input_kslice_impl(
+                src_input,
+                local_input_base + slice_total_bytes + slice_owner_offset,
+                local_m_,
+                reduction_dim_,
+                3 * slice_k,
+                slice_k,
+                input_dtype_,
+                stream);
+            if (enk_ring_chunk_ready_)
+            {
+                const int sender_rank = (rank_ + 1) % world_size_;
+                CUDA_CHECK(hipStreamWriteValue32(
+                    stream, local_signal_base + 208 + rank_,
+                    static_cast<uint32_t>(signal_value), 0));
+                CUDA_CHECK(hipStreamWriteValue32(
+                    stream,
+                    barrier_buffers_[sender_rank].data_ptr<int>() +
+                        (signal_capacity_ - 6),
+                    static_cast<uint32_t>(signal_value), 0));
+                if (!pack_splitk2_weight || splitk4_weight_pingpong)
+                {
+                    CUDA_CHECK(hipStreamWaitValue32(
+                        stream,
+                        local_signal_base + (signal_capacity_ - 5),
+                        static_cast<uint32_t>(signal_value),
+                        hipStreamWaitValueGte));
+                }
+            }
+            else
+            {
+                if (!pack_splitk2_weight || splitk4_weight_pingpong)
+                {
+                    CUDA_CHECK(hipStreamWaitValue32(
+                        stream,
+                        local_signal_base + (signal_capacity_ - 5),
+                        static_cast<uint32_t>(signal_value),
+                        hipStreamWaitValueGte));
+                }
+                launch_chunk_a2a_kslice(
+                    stream,
+                    signal_value,
+                    slice_total_bytes,
+                    slice_local_bytes,
+                    slice_owner_offset,
+                    145,
+                    208,
+                    signal_capacity_ - 7);
+            }
+            if (pack_splitk2_weight && splitk4_weight_pingpong)
+            {
+                CUDA_CHECK(hipEventRecord(splitk_gemm_slot_done_event_, stream));
+                CUDA_CHECK(hipStreamWaitEvent(weight_pack_stream_.get(),
+                                              splitk_gemm_slot_done_event_, 0));
+                ag_group_gemm_pack_weight_kslice_impl(
+                    base_gemm_weight,
+                    w_slot1,
+                    num_experts_,
+                    output_dim_,
+                    reduction_dim_,
+                    3 * slice_k,
+                    slice_k,
+                    input_dtype_,
+                    weight_pack_stream_.get());
+                CUDA_CHECK(hipEventRecord(splitk_w_pack_event3_,
+                                          weight_pack_stream_.get()));
+                CUDA_CHECK(hipStreamWaitEvent(stream, splitk_w_pack_event2_, 0));
+            }
+            const void *w2 = pack_splitk2_weight
+                ? w_slot0
+                : static_cast<const char *>(base_gemm_weight) +
+                      static_cast<size_t>(2 * slice_k) * elem_size;
+            FTRAIN_CHECK(ag_group_gemm_launch_splitk_pass(
+                3, w2, splitk2_fp32_buf_.data_ptr(), splitk2_fp32_buf_.data_ptr(),
+                stream, slot0_input, static_cast<uint32_t>(slice_k),
+                false, true));
+
+            // --- Pass 3: Slice 3 (input slot 1) final BF16 accumulate ---
+            CUDA_CHECK(hipStreamWaitValue32(
+                stream,
+                local_signal_base + (signal_capacity_ - 7),
+                static_cast<uint32_t>(signal_value),
+                hipStreamWaitValueGte));
+            if (pack_splitk2_weight && splitk4_weight_pingpong)
+            {
+                CUDA_CHECK(hipStreamWaitEvent(stream, splitk_w_pack_event3_, 0));
+            }
+            else if (pack_splitk2_weight)
+            {
+                ag_group_gemm_pack_weight_kslice_impl(
+                    base_gemm_weight,
+                    w_slot0,
+                    num_experts_,
+                    output_dim_,
+                    reduction_dim_,
+                    3 * slice_k,
+                    slice_k,
+                    input_dtype_,
+                    stream);
+            }
+            const void *w3 = pack_splitk2_weight
+                ? w_slot1
+                : static_cast<const char *>(base_gemm_weight) +
+                      static_cast<size_t>(3 * slice_k) * elem_size;
+            FTRAIN_CHECK(ag_group_gemm_launch_splitk_pass(
+                2, w3, out.data_ptr(), splitk2_fp32_buf_.data_ptr(),
+                stream, slot1_input, static_cast<uint32_t>(slice_k),
+                false, false));
+            shared_workspace_->splitk_weight_dirty = true;
+        }
+        else if (splitk2_pass0_launched)
+        {
+            const void *slice1_weight = pack_splitk2_weight
+                ? static_cast<const char *>(splitk2_weight_.data_ptr()) +
+                      static_cast<size_t>(num_experts_) *
+                          static_cast<size_t>(output_dim_) *
+                          static_cast<size_t>(reduction_dim_ / 2) *
+                          sizeof(uint16_t)
+                : static_cast<const char *>(base_gemm_weight) +
+                      static_cast<size_t>(reduction_dim_ / 2) *
+                          sizeof(uint16_t);
             const void *slice1_input = use_halfk_ag
                 ? static_cast<const char *>(input_buffer_.data_ptr()) +
                       static_cast<size_t>(full_m_) *
@@ -5147,6 +5973,10 @@ public:
         }
         if (route_spec_.nk_new_a2a_chunk || enk_ring_chunk_ready_ || route_spec_.kn_ring_chunk_ready)
             CUDA_CHECK(hipEventRecord(a2a_consumer_done_event_, stream));
+        if (shared_workspace_)
+        {
+            shared_workspace_->record_done(stream);
+        }
         return out.slice(0, 0, full_m_ * topk_);
     }
 
@@ -5329,6 +6159,10 @@ public:
                "previous wgrad is still pending; call wait_wgrad() first";
 
         hipStream_t stream = context_->stream();
+        if (shared_workspace_)
+        {
+            shared_workspace_->wait_last_done(stream);
+        }
         // Inputs are prepared by the Python adapter on the current stream.
         // Hand that dependency to the private wgrad stream explicitly before
         // queueing metadata and GEMM work there.
@@ -5626,6 +6460,10 @@ private:
                      MAX_NUM_SIGNAL),
                  4096));
 
+    std::shared_ptr<SharedAgWorkspace> shared_workspace_;
+    bool shared_pool_enabled_ = true;
+    uint64_t shared_topology_key_ = 0;
+    int64_t allocated_input_cols_ = 0;
     std::vector<Tensor> input_buffers_;
     Tensor input_buffer_;
     void **d_input_ptrs_ = nullptr;
@@ -5710,6 +6548,9 @@ private:
     hipEvent_t remote_ready_event_ = nullptr;
     hipEvent_t a2a_consumer_done_event_ = nullptr;
     hipEvent_t chunk_bootstrap_event_ = nullptr;
+    hipEvent_t splitk_gemm_slot_done_event_ = nullptr;
+    hipEvent_t splitk_w_pack_event2_ = nullptr;
+    hipEvent_t splitk_w_pack_event3_ = nullptr;
     std::vector<hipEvent_t> push_done_events_;
 #ifndef FTRAIN_SHM_USE_NVSHMEM
     std::vector<Tensor> sync_buffers_;
