@@ -35,6 +35,24 @@ DECAY_LOWER_BOUND = -5.0
 # TP1, 1.03-1.08x over T 1K-32K); at H = 96 the forward's extra h store does not pay and the backward
 # recomputes (or takes the keep-state hand-over).
 SAVE_H_MAX_HEADS = 64
+SAVE_H_MAX_HEADS_946 = 96
+_SAVE_H_LIMIT_CACHE = {}
+
+
+def _save_h_max_heads(device):
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    limit = _SAVE_H_LIMIT_CACHE.get(idx)
+    if limit is None:
+        limit = SAVE_H_MAX_HEADS
+        try:
+            prop = torch.cuda.get_device_properties(idx)
+            arch = getattr(prop, "gcnArchName", "") or ""
+            if arch.startswith("gfx946") and prop.total_memory >= (96 << 30):
+                limit = SAVE_H_MAX_HEADS_946
+        except Exception:
+            pass
+        _SAVE_H_LIMIT_CACHE[idx] = limit
+    return limit
 
 
 def _thd(x, name):
@@ -64,16 +82,18 @@ def _keep_state(needs_bwd):
             and torch._C._autograd._top_saved_tensors_default_hooks(False) is None)
 
 
-def _save_h(needs_bwd, heads):
+def _save_h(needs_bwd, heads, device=None):
     """Should the forward save its recurrent state h (512 B per token and head) so the backward
     runs no recurrence (bit-identical either way)?
 
-    FTRAIN_KDA_SAVE_H=auto (default): whenever a backward follows and heads <= SAVE_H_MAX_HEADS;
-    it then also replaces the keep-state hand-over. 1: whenever a backward follows; 0: never."""
+    FTRAIN_KDA_SAVE_H=auto (default): whenever a backward follows and heads <= SAVE_H_MAX_HEADS
+    (96 on 144 GB gfx946, 64 on gfx936/gfx938); it then also replaces the keep-state hand-over.
+    1: whenever a backward follows; 0: never."""
     mode = os.environ.get("FTRAIN_KDA_SAVE_H", "auto").strip()
     if mode == "0" or not needs_bwd:
         return False
-    return mode == "1" or heads <= SAVE_H_MAX_HEADS
+    limit = _save_h_max_heads(device) if device is not None else SAVE_H_MAX_HEADS
+    return mode == "1" or heads <= limit
 
 
 def _save_qkn(needs_bwd, l2norm):
@@ -92,7 +112,7 @@ class _KdaFunction(torch.autograd.Function):
         needs_bwd = grad_mode and any(ctx.needs_input_grad)
         gate = a_log is not None
         if disable_recompute is None:   # the measured policy (FTRAIN_KDA_* in env.h override it)
-            save_h = _save_h(needs_bwd, q.shape[1])
+            save_h = _save_h(needs_bwd, q.shape[1], q.device)
             save_qkn = _save_qkn(needs_bwd, l2norm)
             keep = _keep_state(needs_bwd) and not save_h
         else:   # the caller's choice: True saves h (no backward recurrence), False the minimal set
@@ -281,7 +301,7 @@ class _KdaCpFunction(torch.autograd.Function):
         needs_bwd = grad_mode and any(ctx.needs_input_grad)
         gate = a_log is not None
         if disable_recompute is None:
-            save_h = _save_h(needs_bwd, q.shape[1])
+            save_h = _save_h(needs_bwd, q.shape[1], q.device)
             save_qkn = _save_qkn(needs_bwd, l2norm)
             keep = _keep_state(needs_bwd) and not save_h
         else:

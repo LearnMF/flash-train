@@ -152,8 +152,13 @@ __device__ __forceinline__ int wu_nat(int j, int v) {
 // tile 1024 -> 256.
 template <bool L16 = false>
 __device__ __forceinline__ int wu_slab_col(int r, int j) {
+#if G2_ARCH_946
+    const int h = (r & 15) ^ ((r >> 4) & 7);
+    return ((((j >> 2) ^ h) & 15) << 2) | (j & 3);
+#else
     const int h = L16 ? ((r & 15) ^ (((r >> 4) & 3) << 2)) : (((r >> 4) & 7) << 1);
     return ((((j >> 2) ^ h) & 15) << 2) | (j & 3);
+#endif
 }
 __device__ __forceinline__ int wu_tile_idx(int e) {
     return (((e >> 2) ^ ((e >> 10) & 7) ^ ((e >> 6) & 3)) << 2) | (e & 3);
@@ -212,10 +217,17 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
     const int wv = tid >> 6, l = tid & 63;
     // kra P-938w4: L16 = unpadded slab (columns already XOR-swizzled by wu_slab_col) and unpadded natural vb rows,
     // beta / the chunk-last g row read from global where used: 16384 B of LDS (the 4th CTA per CU fits).  Layout only.
+#if G2_ARCH_946
+    constexpr int PJ = 64, PN = L16 ? 128 : kPadN;
+    __shared__ __align__(16) char wu_lds[L16 ? 128 * 64 * 2 : 64 * kPadN * 2 + (kBT + kK) * 4];
+    short* const slab = reinterpret_cast<short*>(wu_lds);
+    float* const sBeta = reinterpret_cast<float*>(wu_lds + 64 * kPadN * 2);   // unused when L16
+#else
     constexpr int PJ = L16 ? 64 : kPadJ2, PN = L16 ? 128 : kPadN;
     __shared__ __align__(16) char wu_lds[L16 ? 128 * 64 * 2 : 128 * kPadJ2 * 2 + (kBT + kK) * 4];
     short* const slab = reinterpret_cast<short*>(wu_lds);
     float* const sBeta = reinterpret_cast<float*>(wu_lds + 128 * kPadJ2 * 2);   // unused when L16
+#endif
     float* const sGl = sBeta + kBT;                    // chunk-last g row: kg = k * 2^(gl-g)
 #if !G2_WU_LEAN
     __shared__ __align__(16) short sA[kBT * kPadA];

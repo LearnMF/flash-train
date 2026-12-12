@@ -1128,7 +1128,10 @@ extern "C" int g2_fwd_h_v8o2(const void* Wn, const void* Kn, const void* Un, con
     // kra P-938wd: gfx938 at H >= 64 (>= 128 wide CTAs): wide at every NT -- the hand-off-free ceiling showed fwd_h's
     // K-side reads at 30-55% of its time there; wide 1.04x (2K) .. 1.16x (16K).  At H = 32 (64 CTAs) it loses 0.74-0.79x.
     const long wmin_nt = g2_env_long("KDA_G2_V8O4W_MIN_NT", g2_cur_gfx938() && H >= 64 ? 0 : 512);
-    if (narrow938 || (r1a && !kp && wst && !sum && H >= g2_env_long("KDA_G2_V8O4W_MIN_H", 40) && T / kBT >= wmin_nt)) {
+    // gfx946 96-CU: at H=48 wide 64-col launches only 2*48=96 CTAs (1 CTA/CU, 2x step latency), whereas 32-col v8o4
+    // launches 4*48=192 CTAs (2 CTAs/CU) and is 1.144x faster on 32K/48 & 64K/48; wide wins from H>=64 on.
+    const long wmin_h = g2_env_long("KDA_G2_V8O4W_MIN_H", is946 ? 64 : 40);
+    if (narrow938 || (r1a && !kp && wst && !sum && H >= wmin_h && T / kBT >= wmin_nt)) {
         const int nvh = (int)g2_env_long("KDA_G2_V8O4W_NVH", narrow938 ? 1 : 4);   // kra P-938z: 1 = 16-column slabs
         const dim3 gridw(kK / (16 * nvh), (unsigned)nseg * H);
         auto v8o4w = [&](auto vl) {

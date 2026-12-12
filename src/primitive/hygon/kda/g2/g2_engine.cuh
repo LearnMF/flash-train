@@ -847,7 +847,11 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
     const long dhu4_max = g2_env_long("KDA_G2_DHU4_MAX_CTAS", 127);
     const long dhu_th_min = g2_env_long("KDA_G2_DHU_THROTTLE_MIN_CTAS", is946 ? 256 : 192);
     const long dhu_topup_kb = g2_env_long("KDA_G2_DHU_TOPUP_KB", is946 ? 0 : 33);
-    int dhu4 = (ctas >= 96 && ctas <= dhu4_max) ? 1 : 0;
+    // gfx946 96-CU 3-regime dhu policy (bit-identical):
+    //   H<=12 -> 16-col narrow n16 (96 CTAs); H=24 (96 CTAs = 1 CTA/CU) -> 8-wave dhu8 (+4.8-5.6% bwd);
+    //   H>=48 (>=192 CTAs = 2+ CTAs/CU) -> 4-wave dhu4 (+1.4-2.1% bwd over 8-wave).
+    int dhu4 = is946 ? ((ctas >= g2_env_long("KDA_G2_DHU4_MIN_CTAS_946", 160)) ? 1 : 0)
+                     : ((ctas >= 96 && ctas <= dhu4_max) ? 1 : 0);
     // kra P-938cp2: gfx938's CP summary pass (dh0 only, no hand-off written) stays on the 8-wave form -- 16K, H = 24
     // (96 CTAs): 0.85 -> 0.78 ms; the 4-wave form also loses at 48 CTAs (0.49 -> 0.60) and 192 (1.45 -> 1.77).
     if (HbN == nullptr && ANv2 == nullptr && dv2 == nullptr && g2_cur_gfx938()) dhu4 = 0;
