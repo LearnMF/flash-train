@@ -77,6 +77,12 @@ int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v_vb, const 
                       void* db_part, float scale, int T, int H, int NT, const void* q_row, const void* v_row,
                       const int* ctok, const int* clen, const void* do_row, const void* dv2c, const void* vnc,
                       void* dq_bf, void* dk_bf, int vna, hipStream_t s);  // kra P-938va: + vna
+int g2_wy_s4_split_r3(const void* q_kgb, const void* k, const void* v_vb, const void* v_new, const void* g,
+                      const void* beta, const void* A, const void* h, const void* do_, const void* dh, const void* dv,
+                      const void* dAqk, void* dq, void* dk, void* dv2, void* dg, void* db, void* dA, void* dwT,
+                      void* db_part, float scale, int T, int H, int NT, const void* q_row, const void* v_row,
+                      const int* ctok, const int* clen, const void* do_row, const void* dv2c, const void* vnc,
+                      void* dq_bf, void* dk_bf, int vna, const void* q_rstd, hipStream_t s);
 int g2_bwd_tail2(const void* dq, const void* dk, const void* dg, const void* db, const void* qn, const void* kn,
                  const void* q_rstd, const void* k_rstd, const void* g_raw, const void* A_log, const void* dt_bias,
                  const void* beta_raw, void* dqo, void* dko, void* dg_raw, void* dA_log, void* ddt_bias, void* db_out,
@@ -256,6 +262,19 @@ inline bool g2UsePrep(const Shape& shape) {
     return nol2;
 }
 
+inline bool g2FusedPrep946(const Shape& shape) {
+    if (!g2UsePrep(shape) || !g2CurGfx946()) { return false; }
+    static const bool dev = [] {
+        const char* d = std::getenv(FTRAIN_KDA_DEV);
+        return d != nullptr && *d != '\0' && std::strcmp(d, "0") != 0;
+    }();
+    if (dev) {
+        const char* e = std::getenv("G2_PREP_STOP");
+        if (e != nullptr && std::atoi(e) != 0) { return false; }
+    }
+    return true;
+}
+
 struct Tables {
     int* ctok = nullptr;
     int* clen = nullptr;
@@ -297,7 +316,7 @@ ForwardLayout layoutForward(const Shape& shape, void* base, std::uint64_t* used)
     L.Un                    = w == nullptr ? nullptr : w + 2 * pw;
     L.QgA                   = w == nullptr ? nullptr : w + 3 * pw;
     L.AqkA = a.take(z.CH * 4096 * 2);
-    L.R    = a.take(z.CH * 5120 * 4);
+    L.R    = g2FusedPrep946(shape) ? nullptr : a.take(z.CH * 5120 * 4);
     L.Gn   = a.take(z.CH * 128 * 4);
     if (shape.cp_phase != 0) { L.Uz = a.take(blk); }  // every CP phase: one workspace for all of them
     if (used != nullptr) { *used = a.used(); }
@@ -331,7 +350,10 @@ BackwardLayout layoutBackward(const Shape& shape, void* base, std::uint64_t* use
     Arena a(base);
     BackwardLayout L{};
     L.tab                   = takeTables(a, shape, z);
-    L.g                     = shape.g_in_dqdk ? nullptr : a.take(z.rows128() * 4);   // else staged in dq | dk
+    // gfx946 fused fp32 dq l2norm_bwd writes final p.dq directly from wy_s4b, so L.g must not alias p.dq.
+    const bool fuse_dq_ws   = g2CurGfx946() && shape.l2norm_qk && shape.g_in_dqdk;
+    const bool g_alias_dqdk = shape.g_in_dqdk && !fuse_dq_ws;
+    L.g                     = g_alias_dqdk ? nullptr : a.take(z.rows128() * 4);   // else staged in dq | dk
     L.Gn                    = a.take(z.CH * 128 * 4);
     L.GnRaw                 = a.take(z.CH * 128 * 4);   // kra P-52
     L.GnNat                 = g2KpLayout(static_cast<long>(z.H)) ? a.take(z.CH * 128 * 4) : nullptr;   // kra P-61e
@@ -353,7 +375,7 @@ BackwardLayout layoutBackward(const Shape& shape, void* base, std::uint64_t* use
     const std::uint64_t p2   = blk + spread(blk, 5);
     const std::uint64_t pr   = rows + spread(rows, 3);
     char* b1                 = static_cast<char*>(a.take(std::max(2 * p1, pa) + blk));
-    char* b2                 = static_cast<char*>(a.take(std::max(4 * p2 + blk, 2 * pr + rows)));
+    char* b2                 = static_cast<char*>(a.take(std::max(4 * p2 + blk, fuse_dq_ws ? (pr + rows) : (2 * pr + rows))));
     if (b1 != nullptr) {
         L.Wn    = b1;
         L.Kn    = b1 + p1;
@@ -368,8 +390,8 @@ BackwardLayout layoutBackward(const Shape& shape, void* base, std::uint64_t* use
         L.dVn = b2 + 3 * p2;
         L.dOT = b2 + 4 * p2;
         L.dq  = b2;
-        L.dk  = b2 + pr;
-        L.dg  = b2 + 2 * pr;
+        L.dk  = fuse_dq_ws ? b2 : (b2 + pr);
+        L.dg  = fuse_dq_ws ? (b2 + pr) : (b2 + 2 * pr);
     }
     L.dAout   = a.take(z.NT * 64 * z.H * 64 * 4);
     L.dwT     = a.take(z.CH * 128 * 64 * 2);
@@ -462,7 +484,7 @@ void backward(const Shape& shape, const BackwardArgs& p, void* workspace, FTrain
     BackwardLayout L = layoutBackward(shape, workspace, nullptr);
     // fp32 g [T, H, 128] == the bytes of bf16 dq | dk: written by the gate, last read by wy, all
     // before the tail writes dq / dk (whose qn / kn staging the saved qn / kn made unnecessary).
-    if (shape.g_in_dqdk) { L.g = p.dq; }
+    if (shape.g_in_dqdk && !(g2CurGfx946() && shape.l2norm_qk)) { L.g = p.dq; }
     const int T = static_cast<int>(z.T), H = static_cast<int>(z.H), NT = static_cast<int>(z.NT);
     const int nseg  = shape.isDense() ? 1 : static_cast<int>(z.N);
     const int *ctok = L.tab.ctok, *clen = L.tab.clen;
@@ -534,18 +556,19 @@ void backward(const Shape& shape, const BackwardArgs& p, void* workspace, FTrain
     if (summary) { return; }  // the summary phase stops at the recurrence: dh0 is its only output
     // kra P-938q: gfx938 without in-kernel l2norm -- s4b writes the final bf16 dq / dk, bwd_tail skips its cast
     const bool s4bq = g2S4bBf16(shape);
-    check(g2_wy_s4_split_r2(L.kgB, kn, nullptr, ANv, L.g, p.beta, p.akk, HbN, nullptr, L.HbNdh, L.ANv2, dA, L.dq,
+    const bool fuse_dq = g2CurGfx946() && shape.l2norm_qk && (p.qn != nullptr) && (L.g != p.dq);
+    check(g2_wy_s4_split_r3(L.kgB, kn, nullptr, ANv, L.g, p.beta, p.akk, HbN, nullptr, L.HbNdh, L.ANv2, dA, L.dq,
                             L.dk, p.dv, L.dg, p.dbeta, L.dAout, L.dwT, L.dbPart, p.scale, NT * 64, H, NT, qn, p.v,
-                            ctok, clen, p.d_o, nullptr, kept ? nullptr : Vn, s4bq ? p.dq : nullptr,
-                            s4bq ? p.dk : nullptr, vna ? 1 : 0, stream),
+                            ctok, clen, p.d_o, nullptr, kept ? nullptr : Vn, (s4bq || fuse_dq) ? p.dq : nullptr,
+                            s4bq ? p.dk : nullptr, vna ? 1 : 0, fuse_dq ? p.q_rstd : nullptr, stream),
           "wy");
     // dbeta: the post-activation beta's gradient is wy's fp32 db, written in place (use_beta = 0).
     check(g2_bwd_tail2(L.dq, L.dk, L.dg, p.dbeta, qn, kn, p.q_rstd, p.k_rstd, p.g,
                       shape.gate_in_kernel ? p.a_log : nullptr, shape.gate_in_kernel ? p.dt_bias : nullptr, p.beta,
                       p.dq, p.dk, p.dg, shape.gate_in_kernel ? p.da_log : nullptr,
                       shape.gate_in_kernel ? p.ddt_bias : nullptr, nullptr, L.dAPart, L.ddtPart, p.lower_bound, 1.0,
-                      shape.l2norm_qk ? 1 : 0, 0, 1, T, H, ctok, clen, NT, shape.gate_in_kernel ? 0 : 1, 1, s4bq ? 1 : 0,
-                      stream),
+                      fuse_dq ? 2 : (shape.l2norm_qk ? 1 : 0), 0, 1, T, H, ctok, clen, NT,
+                      shape.gate_in_kernel ? 0 : 1, 1, s4bq ? 1 : 0, stream),
           "bwd_tail");
 }
 

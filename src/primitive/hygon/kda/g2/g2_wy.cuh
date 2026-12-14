@@ -828,6 +828,7 @@ struct WyS4BParams {
     short* dq_bf = nullptr;             // kra P-938q: non-null -> dq / dk go out as the final bf16 (gfx938, no l2norm)
     short* dk_bf = nullptr;
     int vna = 0;                        // kra P-938va: vnc already holds A-form fragments (dav re-emitted them)
+    const float* q_rstd = nullptr;      // gfx946: non-null -> fuse bit-exact fp32 dq l2norm_bwd into qk_lds
 };
 
 #if G2_ARCH_938P
@@ -1317,8 +1318,9 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             const int rr = rbase + 16 * it;
             const bool okr = g2_row_ok<M>(rr, cl);
             const int sc16 = c16 ^ (rr & 15);
+            const int sc16_k = (c16 ^ 8) ^ (rr & 15);
             ql[rr * 16 + sc16] = okr ? *reinterpret_cast<const int4*>(q_ + (size_t)rr * R + c8) : int4{0, 0, 0, 0};
-            kl[rr * 16 + sc16] = okr ? *reinterpret_cast<const int4*>(k_ + (size_t)rr * R + c8) : int4{0, 0, 0, 0};
+            kl[rr * 16 + sc16_k] = okr ? *reinterpret_cast<const int4*>(k_ + (size_t)rr * R + c8) : int4{0, 0, 0, 0};
         }
     }
 #endif
@@ -1349,7 +1351,7 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         const int buf = kt & 1, kc = 16 * kt;
         // kra P-29: this kt's dwT tile, one 8 B load per thread (issued first: oldest in vmcnt)
         const int dwr = threadIdx.x >> 4, dwc = threadIdx.x & 15;
-        const v4bh dwv = ld8(dwTg + (kc + dwr) * kBT + 4 * dwc);
+        const v4bh dwv = ld8(dwTg + ((kc + dwr) * kBT + 4 * dwc));
         const bf16* sh = &sm.stg[buf][0][0];
         const bf16* sdh = &sm.stg[buf][1][0];
 #if G2_ARCH_946 && G2_MLS938
@@ -1369,16 +1371,17 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             pfd = dhg4[(kt + 2) * 256 + threadIdx.x];
         }
 #endif
-        const f4 gv = ld16f(g_ + rog + kc);
+        const f4 gv = ld16f(g_ + (rog + kc));
 #if G2_ARCH_946
         const int qk_col = (kc + 4 * q) ^ ((row & 15) << 3);
-        const v4bh kk = ld8(&sm.qk_lds[1][row * 128 + qk_col]);
+        const int qk_col_k = qk_col ^ 64;
+        const v4bh kk = ld8(&sm.qk_lds[1][row * 128 + qk_col_k]);
         const v4bh qq = ld8(&sm.qk_lds[0][row * 128 + qk_col]);
 #else
         const v4bh kk = rok ? ld8(k_ + ro + kc) : v4bh{0, 0, 0, 0};
         const v4bh qq = rok ? ld8(q_ + ro + kc) : v4bh{0, 0, 0, 0};
 #endif
-        const f4 gn = ld16f(g_ + rgn + kc);
+        const f4 gn = ld16f(g_ + (rgn + kc));
         f4 dkp, dgK;
         {   // pass K tile kt  [verbatim; cs partials replace the fused kernel's atomics]
             #pragma clang fp contract(off)
@@ -1520,6 +1523,13 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         }
         dbacc += (dbp[0] + dbp[1]) + (dbp[2] + dbp[3]);
         if (rok) {
+#if G2_ARCH_946
+            if (p.q_rstd != nullptr) {
+                *reinterpret_cast<float2*>(&sm.qk_lds[0][row * 128 + qk_col]) = float2{oq[0], oq[1]};
+                *reinterpret_cast<float2*>(&sm.qk_lds[1][row * 128 + qk_col_k]) = float2{oq[2], oq[3]};
+                __builtin_nontemporal_store(ok, reinterpret_cast<f4*>(dk_ + (ro + kc)));
+            } else
+#endif
 #if G2_ARCH_938P
             // kra P-938q: the tail's dtype cast done here (same bf_rne per element): dq / dk leave as bf16 and the
             // fp32 copies are neither written nor read back by bwd_tail
@@ -1533,15 +1543,15 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             {
 #if G2_ARCH_946
             // Full 64 B cacheline (4 lanes x 16 B) non-temporal streaming stores prevent L2 eviction of h/dh/g/q/k.
-            __builtin_nontemporal_store(oq, reinterpret_cast<f4*>(dq_ + ro + kc));
-            __builtin_nontemporal_store(ok, reinterpret_cast<f4*>(dk_ + ro + kc));
+            __builtin_nontemporal_store(oq, reinterpret_cast<f4*>(dq_ + (ro + kc)));
+            __builtin_nontemporal_store(ok, reinterpret_cast<f4*>(dk_ + (ro + kc)));
 #else
             *reinterpret_cast<f4*>(dq_ + ro + kc) = oq;
             *reinterpret_cast<f4*>(dk_ + ro + kc) = ok;
 #endif
             }
 #if G2_ARCH_946
-            __builtin_nontemporal_store(og, reinterpret_cast<f4*>(dg_ + ro + kc));
+            __builtin_nontemporal_store(og, reinterpret_cast<f4*>(dg_ + (ro + kc)));
 #else
             *reinterpret_cast<f4*>(dg_ + ro + kc) = og;
 #endif
@@ -1551,6 +1561,76 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
 #endif
         lds_barrier();                             // table WAR: kt's reads done before kt+1 writes
     }
+#if G2_ARCH_946
+    if (p.q_rstd != nullptr) {
+        __builtin_amdgcn_sched_barrier(0);
+        typedef uint32_t g2_u4 __attribute__((ext_vector_type(4)));
+        float rsl_q;
+        {
+            const int jr = A * 16 + (l & 15);
+            const bool okr = g2_row_ok<M>(jr, cl);
+            rsl_q = okr ? p.q_rstd[(size_t)(tok0 + jr) * H + hh] : 0.f;
+        }
+        const int r_sub = l >> 4, c16 = l & 15, c8 = c16 * 8;
+        g2_u4 qn_raw[4];
+        f4 dq_ev[4], dq_od[4];
+        float rq[4], dot[4];
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int rr = A * 16 + 4 * it + r_sub;
+            const bool okr = g2_row_ok<M>(rr, cl);
+            qn_raw[it] = okr ? *reinterpret_cast<const g2_u4*>(q_ + (size_t)rr * R + c8) : g2_u4{0u, 0u, 0u, 0u};
+            rq[it] = __shfl(rsl_q, 4 * it + r_sub, 64);
+        }
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int rr = A * 16 + 4 * it + r_sub;
+            const bool okr = g2_row_ok<M>(rr, cl);
+            const int swz0 = (c16 ^ (rr & 15)) << 3;
+            dq_ev[it] = okr ? *reinterpret_cast<const f4*>(&sm.qk_lds[0][rr * 128 + swz0]) : f4{0.f, 0.f, 0.f, 0.f};
+            dq_od[it] = okr ? *reinterpret_cast<const f4*>(&sm.qk_lds[1][rr * 128 + (swz0 ^ 64)]) : f4{0.f, 0.f, 0.f, 0.f};
+        }
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            #pragma clang fp contract(off)
+            const uint32_t w0 = qn_raw[it][0], w1 = qn_raw[it][1], w2 = qn_raw[it][2], w3 = qn_raw[it][3];
+            const float p0 = __builtin_fmaf(dq_ev[it][0], __uint_as_float(w0 << 16), dq_ev[it][1] * __uint_as_float(w0 & 0xffff0000u));
+            const float p1 = __builtin_fmaf(dq_od[it][0], __uint_as_float(w1 << 16), dq_od[it][1] * __uint_as_float(w1 & 0xffff0000u));
+            const float p2 = __builtin_fmaf(dq_ev[it][2], __uint_as_float(w2 << 16), dq_ev[it][3] * __uint_as_float(w2 & 0xffff0000u));
+            const float p3 = __builtin_fmaf(dq_od[it][2], __uint_as_float(w3 << 16), dq_od[it][3] * __uint_as_float(w3 & 0xffff0000u));
+            dot[it] = (p0 + p1) + (p2 + p3);
+        }
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            #pragma unroll
+            for (int it = 0; it < 4; ++it)
+                dot[it] += __shfl_xor(dot[it], off, 64);
+        }
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int rr = A * 16 + 4 * it + r_sub;
+            if (g2_row_ok<M>(rr, cl)) {
+                #pragma clang fp contract(off)
+                const uint32_t w0 = qn_raw[it][0], w1 = qn_raw[it][1], w2 = qn_raw[it][2], w3 = qn_raw[it][3];
+                const float d = dot[it], r_ = rq[it];
+                auto pk2 = [&](float dy0, float dy1, uint32_t w) -> uint32_t {
+                    const float y0 = __uint_as_float(w << 16);
+                    const float y1 = __uint_as_float(w & 0xffff0000u);
+                    const float e0 = (dy0 * r_) - ((d * y0) * r_);
+                    const float e1 = __builtin_fmaf(dy1, r_, -((d * y1) * r_));
+                    return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, e0, 0, e1, false);
+                };
+                const g2_u4 out = {
+                    pk2(dq_ev[it][0], dq_ev[it][1], w0),
+                    pk2(dq_od[it][0], dq_od[it][1], w1),
+                    pk2(dq_ev[it][2], dq_ev[it][3], w2),
+                    pk2(dq_od[it][2], dq_od[it][3], w3)
+                };
+                __builtin_nontemporal_store(out, reinterpret_cast<g2_u4*>(p.dq_bf + cb + (size_t)rr * R + c8));
+            }
+        }
+    }
+#endif
     db = xsum16(db) + xsum16(dbacc);
     if (q == 0 && rok) p.db[(size_t)(tok0 + row) * H + hh] = db;
 }
@@ -1612,9 +1692,7 @@ p3_wy_s4b_kernel(WyS4BParams p) {
     });
 }
 
-// kra P-20: + do_row (row-major do; read by s4b when do_ == nullptr)
-// kra P-938q: + dq_bf / dk_bf (bf16 final dq / dk straight from s4b; null = the fp32 hand-off)
-extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v_vb,
+extern "C" int g2_wy_s4_split_r3(const void* q_kgb, const void* k, const void* v_vb,
                                  const void* v_new, const void* g, const void* beta,
                                  const void* A, const void* h, const void* do_, const void* dh,
                                  const void* dv, const void* dAqk, void* dq, void* dk,
@@ -1622,7 +1700,8 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
                                  void* db_part, float scale, int T, int H, int NT,
                                  const void* q_row, const void* v_row, const int* ctok,
                                  const int* clen, const void* do_row, const void* dv2c,
-                                 const void* vnc, void* dq_bf, void* dk_bf, int vna, hipStream_t s) {   // kra P-938va: + vna
+                                 const void* vnc, void* dq_bf, void* dk_bf, int vna,
+                                 const void* q_rstd, hipStream_t s) {
     // T = chunk-padded rows (NT = T/64); with ctok/clen the row tensors are packed.
     if (T % kBT || NT != T / kBT || ((ctok == nullptr) != (clen == nullptr))) return -1;
     {
@@ -1664,10 +1743,27 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
         pb.hf = g2::g2_env_long("KDA_G2_S4_HF", 1) != 0;   // kra P-96
         pb.dq_bf = (short*)dq_bf; pb.dk_bf = (short*)dk_bf;
         pb.vna = vna;
+        pb.q_rstd = (const float*)q_rstd;
         if (ctok) hipLaunchKernelGGL(p3_wy_s4b_kernel<true>, s4grd, dim3(256), 0, s, pb);
         else hipLaunchKernelGGL(p3_wy_s4b_kernel<false>, s4grd, dim3(256), 0, s, pb);
         return (int)hipGetLastError();
     }
+}
+
+// kra P-20: + do_row (row-major do; read by s4b when do_ == nullptr)
+// kra P-938q: + dq_bf / dk_bf (bf16 final dq / dk straight from s4b; null = the fp32 hand-off)
+extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v_vb,
+                                 const void* v_new, const void* g, const void* beta,
+                                 const void* A, const void* h, const void* do_, const void* dh,
+                                 const void* dv, const void* dAqk, void* dq, void* dk,
+                                 void* dv2, void* dg, void* db, void* dA, void* dwT,
+                                 void* db_part, float scale, int T, int H, int NT,
+                                 const void* q_row, const void* v_row, const int* ctok,
+                                 const int* clen, const void* do_row, const void* dv2c,
+                                 const void* vnc, void* dq_bf, void* dk_bf, int vna, hipStream_t s) {   // kra P-938va: + vna
+    return g2_wy_s4_split_r3(q_kgb, k, v_vb, v_new, g, beta, A, h, do_, dh, dv, dAqk, dq, dk, dv2, dg, db, dA,
+                             dwT, db_part, scale, T, H, NT, q_row, v_row, ctok, clen, do_row, dv2c, vnc,
+                             dq_bf, dk_bf, vna, nullptr, s);
 }
 
 extern "C" int g2_wy_s4_split_r(const void* q_kgb, const void* k, const void* v_vb,

@@ -384,6 +384,52 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                     *reinterpret_cast<short2*>(out + so + c2) = o;
                 }
             }
+        } else if (p.use_l2 == 2) {
+            float rsl_k;
+            {
+                const int jr = wv * 16 + (l & 15);
+                const bool okr = g2_row_ok<M>(jr, cl);
+                rsl_k = okr ? p.k_rstd[(size_t)(t0 + jr) * p.H + hh] : 0.f;
+            }
+            for (int rb = 0; rb < 16; rb += 4) {
+                const int r0 = wv * 16 + rb;
+                if (!g2_row_ok<M>(r0, cl)) continue;
+                const long row = t0 + r0;
+                const size_t so = (size_t)row * p.H * kK + hh * kK;
+                const int c2 = l * 2;
+                float2 dyv[4]; short2 yv[4]; float r4[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (g2_row_ok<M>(r0 + u, cl)) {
+                        dyv[u] = *reinterpret_cast<const float2*>(p.dk + so + u * (p.H * kK) + c2);
+                        yv[u] = *reinterpret_cast<const short2*>(p.kn + so + u * (p.H * kK) + c2);
+                        r4[u] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(rsl_k), rb + u));
+                    } else {
+                        dyv[u] = float2{0.f, 0.f}; yv[u] = short2{0, 0}; r4[u] = 0.f;
+                    }
+                }
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float y0 = bf2f(yv[u].x), y1 = bf2f(yv[u].y);
+                    float dot = dyv[u].x * y0 + dyv[u].y * y1;
+                    #pragma unroll
+                    for (int off = 1; off < 64; off <<= 1)
+                        dot += __shfl_xor(dot, off, 64);
+#if G2_ARCH_946 && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+                    const uint32_t o2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(
+                        0, dyv[u].x * r4[u] - dot * y0 * r4[u],
+                        0, dyv[u].y * r4[u] - dot * y1 * r4[u], false);
+                    if (g2_row_ok<M>(r0 + u, cl))
+                        *reinterpret_cast<uint32_t*>(p.dko + so + u * (p.H * kK) + c2) = o2;
+#else
+                    short2 o;
+                    o.x = bf_rne_int(dyv[u].x * r4[u] - dot * y0 * r4[u]);
+                    o.y = bf_rne_int(dyv[u].y * r4[u] - dot * y1 * r4[u]);
+                    if (g2_row_ok<M>(r0 + u, cl))
+                        *reinterpret_cast<short2*>(p.dko + so + u * (p.H * kK) + c2) = o;
+#endif
+                }
+            }
         } else {
             // kra P-54a: lane j (j < 16) of the warp holds rstd of row 16w + j; rows are broadcast with
             // v_readlane (the per-row uniform-address VMEM loads go).  Rows past the end hold 0, as before.

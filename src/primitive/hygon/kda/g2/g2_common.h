@@ -131,12 +131,12 @@ __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void*
     r[3] = 0;
     const int so = __builtin_amdgcn_readfirstlane((int)(size_t)lds);
 #if G2_ARCH_946 && !defined(G2_946_NO_BPS)
-    constexpr bool kBps = true;
-#else
-    constexpr bool kBps = false;
-#endif
-#if defined(G2_MLS_HAS_BPS) || G2_ARCH_946
-    __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0, kBps);
+    // Emit bps=1 MLS via inline asm so dcc SIInsertWaitcnts keeps fine-grained vmcnt tracking decoupled from vbcnt.
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("matrix_load_32x32_b16 %0 %1 bps lds" :: "s"(r), "s"(so) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+#elif defined(G2_MLS_HAS_BPS) || G2_ARCH_946
+    __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0, false);
 #else
     __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0);
 #endif
