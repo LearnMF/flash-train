@@ -30,11 +30,18 @@ struct SparseAttnBwdRegistrationOrderFinder final {
         if (problem.getComputeType() != FTRAIN_NUMERIC_TYPE_BF16) { return {base}; }
         const auto T = problem.getTokens(), H = problem.getHeads(), D = problem.getHeadDim();
         const auto S = problem.getKvTokens(), K = problem.getSelectionWidth();
+        const bool csa2_fast_shape = D == 512 && problem.getValueDim() == 512 &&
+            (H == 64 || H == 32 || H == 16 || H == 8) && K == 640 && T >= 256 && S > T &&
+            problem.getTopkLengthAddress() == nullptr &&
+            sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
         const bool long_ordered = sparseAttnBwdLongOrderedShape(T, H, D, problem.getValueDim(), S, K) &&
             sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
         if (problem.usesOrderedBackward()) {
-            if (long_ordered) return {"Bf16SparseAttnBwdLongOrdered", "Bf16SparseAttnBwdOrdered"};
-            return {"Bf16SparseAttnBwdOrdered"};
+            std::vector<std::string> ordered;
+            if (csa2_fast_shape) ordered.emplace_back("Bf16SparseAttnBwdCsa2FastOrdered");
+            if (long_ordered) ordered.emplace_back("Bf16SparseAttnBwdLongOrdered");
+            ordered.emplace_back("Bf16SparseAttnBwdOrdered");
+            return ordered;
         }
         const bool glm_flash_tp = sparseAttnBwdCachedGlmFlashTp(problem, constraints.getDeviceId());
         const bool glm_flash_h8 = problem.usesCachedBackward() &&
@@ -46,6 +53,7 @@ struct SparseAttnBwdRegistrationOrderFinder final {
             sparseAttnBwdCsaLowMemoryShape(T, H, D, problem.getValueDim(), S, K) &&
             sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
         const auto preferred = [&] {
+            if (csa2_fast_shape && problem.usesCachedBackward()) return std::string("Csa2Fast");
             if (glm_flash_tp || glm_flash_h8 || csa_low_memory) return std::string("Cached");
             // The short SWA/HCA packed schedule avoids the generic fused fallback.
             if (problem.usesCachedBackward() && problem.usesLowMemoryWorkspace() &&
@@ -119,7 +127,7 @@ struct SparseAttnBwdRegistrationOrderFinder final {
             candidates.insert(candidates.begin(), "Bf16SparseAttnBwdLongOrdered");
         }
         for (const char* suffix :
-             {"", "Packed", "Cached", "CachedLowMemory", "RegisterFused", "PackedSplit", "CachedNoPrefetch",
+             {"", "Packed", "Cached", "Csa2Fast", "CachedLowMemory", "RegisterFused", "PackedSplit", "CachedNoPrefetch",
               "CachedLocal", "CachedLocalAligned", "CachedGrouped", "CachedCompact", "CachedGlmPair", "CachedGlmLocal",
               "CachedPadded", "CachedGlobalIndices", "CachedNoPrefetchGlobalIndices", "CachedGlm",
               "CachedGlmGlobalIndices"}) {

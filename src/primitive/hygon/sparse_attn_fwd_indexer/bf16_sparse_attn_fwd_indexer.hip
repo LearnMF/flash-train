@@ -19,6 +19,7 @@ namespace {
 }
 
 #include "flash_train/error.hpp"
+#include "flash_train/primitive/hygon/sparse_attn_fwd/bf16_sparse_attn_fwd.hpp"
 #include "flash_train/primitive/hygon/sparse_attn_fwd_indexer/bf16_sparse_attn_fwd_indexer.hpp"
 
 namespace hip_dsa_numeric {
@@ -3156,6 +3157,12 @@ static bool launch_bf16_mla_prefix(hipStream_t stream, const void* q, const void
                        (hip_dsa_mla64::bf*)out, maximum, lse, prefix_lse, T, H, S, K, prefix, scale)
     if (four_waves) {
         MLA_PREFIX(256, dim3(1, T), 576, false, true);
+    } else if (D == 512 && K == 640 && prefix == 512 &&
+               ((H == 64 && !gfx938 && ftrain::sparse_attn_fwd_indexer::isDeviceArch(device, {"gfx936"})) ||
+                ((H == 32 || H == 16 || H == 8) &&
+                 ftrain::sparse_attn_fwd_indexer::isDeviceArch(device, {"gfx936", "gfx938"})))) {
+        return ftrain::launchBf16SparseAttnCsa2FastFwd(static_cast<FTrainStream>(stream), q, kv, sink, indices, lengths,
+                                                      out, maximum, lse, prefix_lse, prefix, T, H, S, K, scale);
     } else if (H <= 32 && D == 512) {
         if (H <= 16 && T == 8192 && S == 8192 &&
             (gfx938 || ftrain::sparse_attn_fwd_indexer::isDeviceArch(device, {"gfx936"}))) {
@@ -3238,7 +3245,7 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                                                         max_logits, lse, lse_indexer, indexer_topk, T, H, D, T_kv,
                                                         topk, softmax_scale);
         } else {
-            if (H == 64 && topk == 640 && indexer_topk == 512 &&
+            if ((H == 64 || H == 32 || H == 16 || H == 8) && topk == 640 && indexer_topk == 512 &&
                 ftrain::sparse_attn_fwd_indexer::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"})) {
                 return launch_bf16_mla_prefix(stream, q, kv, attn_sink, topk_idxs, topk_length, out,
                     max_logits, lse, lse_indexer, indexer_topk, T, H, D, T_kv, topk, softmax_scale);
@@ -3270,7 +3277,7 @@ static bool launch_sparse_attn_fwd_indexer_fused(hipStream_t stream, const void*
                                                  const int* topk_length, int indexer_topk, int T, int H, int D, int D_v,
                                                  int T_kv, int topk, float softmax_scale) {
     if constexpr (ND == 32) {
-        const bool csa2 = T >= 1024 && H == 64 && D == 512 && D_v == 512 &&
+        const bool csa2 = T >= 1024 && (H == 64 || H == 32 || H == 16 || H == 8) && D == 512 && D_v == 512 &&
                           topk == 640 && indexer_topk == 512 &&
                           T_kv > 0 && int64_t(T_kv) * 1024 <= INT32_MAX;
         if (csa2 && ftrain::sparse_attn_fwd_indexer::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"})) {

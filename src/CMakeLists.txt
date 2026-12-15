@@ -276,10 +276,12 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
             primitive/hygon/sparse_indexer_predict/mixed_fp32_sparse_indexer_predict.hip
             primitive/hygon/sparse_indexer_predict/fp16_sparse_indexer_predict.hip
             primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd.hip
+            primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd_csa2_fast.hip
             primitive/hygon/sparse_attn_bwd/fp32_sparse_attn_bwd.hip
             primitive/hygon/sparse_attn_bwd/mixed_fp32_sparse_attn_bwd.hip
             primitive/hygon/sparse_attn_bwd/fp16_sparse_attn_bwd.hip
             primitive/hygon/indexer_fwd/bf16_indexer_fwd.hip
+            primitive/hygon/indexer_fwd/bf16_indexer_fwd_topk_csa2_fast.hip
             primitive/hygon/indexer_fwd/fp32_indexer_fwd.hip
             primitive/hygon/indexer_fwd/mixed_fp32_indexer_fwd.hip
             primitive/hygon/indexer_fwd/fp16_indexer_fwd.hip
@@ -385,7 +387,9 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
   unset(sparse_bwd_hip_driver)
   unset(sparse_bwd_aicc_wrapper)
   set_source_files_properties(
+    primitive/hygon/indexer_fwd/bf16_indexer_fwd_topk_csa2_fast.hip
     primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd.hip
+    primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd_csa2_fast.hip
     PROPERTIES COMPILE_OPTIONS "${sparse_bwd_regalloc_options}")
   # Per-architecture generic availability macros: for every architecture
   # whose complete device target set was built, FTRAIN_HAS_<ARCH_UPPER> is

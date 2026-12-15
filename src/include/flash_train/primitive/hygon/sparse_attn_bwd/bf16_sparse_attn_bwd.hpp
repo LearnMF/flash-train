@@ -58,6 +58,13 @@ void launchBf16SparseAttnBwdOrdered(
     const int*, const int*, void*, void*, float*, void*, int, int, int, int, int, int, float,
     const Bf16SparseAttnBwdOrderedWorkspace&);
 
+std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int heads, int kv_tokens,
+                                                         bool deterministic = false) noexcept;
+bool launchBf16SparseAttnBwdCsa2Fast(FTrainStream stream, const void* q, const void* kv, const void* out,
+                                     const void* dout, const float* lse, const float* attn_sink, const int* topk_idxs,
+                                     void* dq, void* dkv, float* dsink, void* workspace, int T, int H, int T_kv,
+                                     float softmax_scale, bool deterministic = false);
+
 bool bf16SparseAttnBwdUseCp16Wave936(bool low_memory) noexcept;
 
 bool bf16SparseAttnBwdLaunchFits(int width, int columns, int heads, bool fused);
@@ -125,6 +132,7 @@ class Bf16SparseAttnBwdBase : public Primitive<SparseAttnBwdProblem> {
     static constexpr bool kPadded = false;
     static constexpr bool kCompactValues   = false;
     static constexpr bool kGlobalIndices   = false;
+    static constexpr bool kCsa2Fast        = false;
 
     const char* getName() const noexcept override;
     std::unique_ptr<PrimitiveBase> clone() const override;
@@ -182,6 +190,19 @@ class Bf16SparseAttnBwdCached final : public Bf16SparseAttnBwdBase<Bf16SparseAtt
   public:
     static constexpr const char* kName = "Bf16SparseAttnBwdCached";
     static constexpr bool kCached      = true;
+};
+
+class Bf16SparseAttnBwdCsa2Fast final : public Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCsa2Fast> {
+  public:
+    static constexpr const char* kName = "Bf16SparseAttnBwdCsa2Fast";
+    static constexpr bool kCsa2Fast    = true;
+};
+
+class Bf16SparseAttnBwdCsa2FastOrdered final : public Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCsa2FastOrdered> {
+  public:
+    static constexpr const char* kName = "Bf16SparseAttnBwdCsa2FastOrdered";
+    static constexpr bool kOrdered     = true;
+    static constexpr bool kCsa2Fast    = true;
 };
 
 class Bf16SparseAttnBwdCachedLowMemory final : public Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCachedLowMemory> {

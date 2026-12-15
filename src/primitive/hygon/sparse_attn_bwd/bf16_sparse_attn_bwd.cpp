@@ -434,8 +434,9 @@ template<class Implementation>
 Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdProblem& problem,
                                                            const Constraints& constraints) const {
     if ((problem.usesOrderedBackward() && !Implementation::kOrdered) ||
-        (Implementation::kOrdered && !Implementation::kLongOrdered &&
-         !problem.usesOrderedBackward() && !problem.prefersGlmOrderedBackward())) {
+        (Implementation::kOrdered && !Implementation::kLongOrdered && !Implementation::kCsa2Fast &&
+         !problem.usesOrderedBackward() && !problem.prefersGlmOrderedBackward()) ||
+        (Implementation::kCsa2Fast && Implementation::kOrdered && !problem.usesOrderedBackward())) {
         return Result(FTRAIN_STATUS_UNSUPPORTED, "primitive does not match USE_DETERMINISTIC");
     }
     // These kernels stage/cast vectors; element alignment alone is insufficient.
@@ -481,7 +482,14 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
                                     problem.usesLowMemoryWorkspace()) &&
         sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"});
     bool supported = false;
-    if constexpr (Implementation::kLongOrdered) {
+    if constexpr (Implementation::kCsa2Fast) {
+        supported = (Implementation::kOrdered ? problem.usesOrderedBackward()
+                                              : (!problem.usesOrderedBackward() && problem.usesCachedBackward())) &&
+                    D == 512 && V == 512 && (H == 64 || H == 32 || H == 16 || H == 8) && K == 640 && T >= 256 &&
+                    S > T && S * D * sizeof(std::uint16_t) <= 0x80000000ULL &&
+                    problem.getTopkLengthAddress() == nullptr &&
+                    sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
+    } else if constexpr (Implementation::kLongOrdered) {
         supported = sparseAttnBwdLongOrderedShape(T, H, D, V, S, K) && sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
     } else if constexpr (Implementation::kOrdered) {
         supported = (D == 512 || D == 576) && (V == D || V == 512) && H <= 128 && S > 0 && K > 0 &&
@@ -530,9 +538,8 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
         T > 2147483647ULL / (64 * 512) && csa2_ordered_query_fits(T, K) && csa2_hash_shape(T, S) &&
         getBf16SparseAttnBwdOrderedWorkspace(T, H, D, V, S, K, false,
                                             problem.getTopkLengthAddress() != nullptr).bitmap_rows_per_group > 0;
-    // The long schedule passes bounded local query dimensions to device
-    // kernels and advances each global operand by a 64-bit chunk offset.
-    if (!wide_csa2 && !Implementation::kLongOrdered && !hasInt32Indexing(problem)) {
+    // The long schedule and Csa2Fast use 64-bit row offsets and chunked workspace.
+    if (!wide_csa2 && !Implementation::kLongOrdered && !Implementation::kCsa2Fast && !hasInt32Indexing(problem)) {
         return Result(FTRAIN_STATUS_UNSUPPORTED, "kernel requires signed 32-bit indexing");
     }
 
@@ -635,7 +642,11 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
     selection_width_  = static_cast<int>(problem.getSelectionWidth());
     softmax_scale_    = *static_cast<const float*>(problem.getSoftmaxScaleAddress());
 
-    if constexpr (Implementation::kOrdered) {
+    if constexpr (Implementation::kCsa2Fast) {
+        workspace_bytes_ = getBf16SparseAttnBwdCsa2FastWorkspaceBytes(tokens_, heads_, kv_tokens_,
+                                                                       Implementation::kOrdered);
+        return;
+    } else if constexpr (Implementation::kOrdered) {
         ordered_workspace_ = getBf16SparseAttnBwdOrderedWorkspace(
             tokens_, heads_, head_dim_, backward_width_, kv_tokens_, selection_width_,
             problem.usesLowMemoryWorkspace(), topk_length_ != nullptr, Implementation::kLongOrdered);
@@ -719,7 +730,14 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
 
 template<class Implementation>
 void Bf16SparseAttnBwdBase<Implementation>::executeImpl(const Resources& resources) {
-    if constexpr (Implementation::kOrdered) {
+    if constexpr (Implementation::kCsa2Fast) {
+        if (!launchBf16SparseAttnBwdCsa2Fast(resources.getStream(), q_, kv_, out_, dout_, lse_, attn_sink_,
+                                             topk_indices_, dq_, dkv_, dsink_, resources.getWorkspace(), tokens_,
+                                             heads_, kv_tokens_, softmax_scale_, Implementation::kOrdered)) {
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Csa2Fast backward failed to submit its kernels");
+        }
+        return;
+    } else if constexpr (Implementation::kOrdered) {
         launchBf16SparseAttnBwdOrdered(
             resources.getStream(), q_, kv_, out_, dout_, lse_, attn_sink_, topk_indices_, topk_length_,
             dq_, dkv_, dsink_, resources.getWorkspace(), tokens_, heads_, head_dim_, backward_width_, kv_tokens_,
@@ -761,6 +779,8 @@ template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdOrdered>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdLongOrdered>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdPacked>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCached>;
+template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCsa2Fast>;
+template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCsa2FastOrdered>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdCachedLowMemory>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdRegisterFused>;
 template class Bf16SparseAttnBwdBase<Bf16SparseAttnBwdPackedSplit>;

@@ -31,6 +31,13 @@ bool launchBf16SparseAttnFwd(FTrainStream stream, const void* q, const void* kv,
                              int heads, int head_dim, int value_dim, int kv_tokens, int selection_width,
                              float softmax_scale);
 
+// Shared CSA2 BK=16 fast forward launcher used by both sparse_attn_fwd and sparse_attn_fwd_indexer
+// for H in {64, 32, 16, 8}, D=512, K=640 (bit-exact deterministic, 0 spills on gfx936/gfx938).
+bool launchBf16SparseAttnCsa2FastFwd(FTrainStream stream, const void* q, const void* kv, const float* attn_sink,
+                                     const int* topk_indices, const int* topk_length, void* out, float* max_logits,
+                                     float* lse, float* lse_indexer, int indexer_topk, int tokens, int heads,
+                                     int kv_tokens, int selection_width, float softmax_scale);
+
 // One dtype chain of the SparseAttnFwd family: the ported fused MMAC sparse
 // attention forward, no workspace.
 template<class Implementation>
