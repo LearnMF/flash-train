@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <math.h>
 
 #include <hip/hip_bf16.h>
@@ -2165,24 +2166,28 @@ __global__ void __launch_bounds__(256)
     for (int i = threadIdx.x; i < n8; i += 256) csa2_nt_store_u4(inv_row + i * 8, csa2_u4{0u, 0u, 0u, 0u});
     for (int i = n8 * 8 + threadIdx.x; i < base; i += 256) inv_row[i] = 0;
 
-    __shared__ uint32_t seen[128];  // supports base <= 4096
-    const int nwords = (base + 31) >> 5;
-    if (threadIdx.x < nwords) seen[threadIdx.x] = 0u;
+    __shared__ uint32_t seen[2048];  // supports base <= 65536 (8 KB LDS)
+    int bad = (base > 65536) ? 1 : 0;
+    if (!bad) {
+        const int nwords = (base + 31) >> 5;
+        for (int i = threadIdx.x; i < nwords; i += 256) seen[i] = 0u;
+    }
     __syncthreads();
 
-    int bad        = 0;
     const int* row = idx_chunk + (size_t)dt * 640;
+    if (!bad) {
 #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int j = pass * 256 + threadIdx.x;
-        const int k = row[j];
-        if (k >= 0) {
-            if (k >= base) {
-                bad = 1;
-            } else {
-                const uint32_t bit = 1u << (k & 31);
-                if (atomicOr(&seen[k >> 5], bit) & bit) bad = 1;
-                else inv_row[k] = (uint16_t)(j + 1);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int j = pass * 256 + threadIdx.x;
+            const int k = row[j];
+            if (k >= 0) {
+                if (k >= base) {
+                    bad = 1;
+                } else {
+                    const uint32_t bit = 1u << (k & 31);
+                    if (atomicOr(&seen[k >> 5], bit) & bit) bad = 1;
+                    else inv_row[k] = (uint16_t)(j + 1);
+                }
             }
         }
     }
@@ -3171,7 +3176,332 @@ __global__ void __launch_bounds__(512, 1)
 #endif
 }
 
-// Kernel 6k: Zero-atomic bit-exact Split-Q Compressed dKV for ALL H in {8, 16, 32, 64} and base <= 4096.
+// Kernel 6k-slot: 100% Bit-Exact Slot-Direct Compressed dKV for long sequences (base >= 4096: 16K/32K/64K).
+// Eliminates O(base/128) Q+dO amplification and 94%-97% zero-padded MFMA of inverted-key tiles on sparse long
+// sequences: Stage A computes exact dense FP32 slot gradients [Bc, 512, 512] with 1.00x Q+dO traffic (0% waste),
+// and Stage B gathers per-key into dkv_float via an O(1) 544 B LDS counting sort over dt in [0..255] so every
+// key accumulates in strictly ascending query order (100% bit-exact, zero floating-point atomics!).
+__global__ void __launch_bounds__(512)
+    csa2_fast_slot_count_kernel(const int* __restrict__ idxs_batch, int* __restrict__ cnt,
+                                const int* __restrict__ flags, int base) {
+    if (flags[0] != 0) return;
+    const int dt = blockIdx.x;
+    const int s  = threadIdx.x;  // 0..511
+    const int k  = idxs_batch[(size_t)dt * 640u + s];
+    if (k >= 0 && k < base) atomicAdd(&cnt[k], 1);
+}
+
+__global__ void __launch_bounds__(512)
+    csa2_fast_slot_scan_kernel(int* __restrict__ cnt, int* __restrict__ write_pos, int* __restrict__ active_keys,
+                               int* __restrict__ active_off, int* __restrict__ active_len, int* __restrict__ csr_meta,
+                               const int* __restrict__ flags, int base) {
+    if (flags[0] != 0) return;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    __shared__ int wave_c_sum[8];
+    __shared__ int wave_a_sum[8];
+
+    int carry_off = 0;
+    int carry_act = 0;
+    for (int k0 = 0; k0 < base; k0 += 512) {
+        const int k = k0 + tid;
+        const int c = (k < base) ? cnt[k] : 0;
+        if (k < base) cnt[k] = 0;
+        const int a = (c > 0) ? 1 : 0;
+
+        int c_inc = c;
+        int a_inc = a;
+#pragma unroll
+        for (int step = 1; step < 64; step <<= 1) {
+            const int c_up = __shfl_up(c_inc, step, 64);
+            const int a_up = __shfl_up(a_inc, step, 64);
+            if (lane >= step) {
+                c_inc += c_up;
+                a_inc += a_up;
+            }
+        }
+        if (lane == 63) {
+            wave_c_sum[wave] = c_inc;
+            wave_a_sum[wave] = a_inc;
+        }
+        __syncthreads();
+
+        int wc_exc = 0, wa_exc = 0, blk_c = 0, blk_a = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < wave) {
+                wc_exc += wave_c_sum[w];
+                wa_exc += wave_a_sum[w];
+            }
+            blk_c += wave_c_sum[w];
+            blk_a += wave_a_sum[w];
+        }
+        const int my_off = carry_off + wc_exc + (c_inc - c);
+        const int my_act = carry_act + wa_exc + (a_inc - a);
+        if (c > 0) {
+            write_pos[k]        = my_off;
+            active_keys[my_act] = k;
+            active_off[my_act]  = my_off;
+            active_len[my_act]  = c;
+        }
+        carry_off += blk_c;
+        carry_act += blk_a;
+        __syncthreads();
+    }
+    if (tid == 0) csr_meta[0] = carry_act;
+}
+
+__global__ void __launch_bounds__(512)
+    csa2_fast_slot_fill_kernel(const int* __restrict__ idxs_batch, int* __restrict__ write_pos,
+                               uint32_t* __restrict__ csr_edges, const int* __restrict__ flags, int base) {
+    if (flags[0] != 0) return;
+    const int dt = blockIdx.x;
+    const int s  = threadIdx.x;  // 0..511
+    const int k  = idxs_batch[(size_t)dt * 640u + s];
+    if (k >= 0 && k < base) {
+        const int pos  = atomicAdd(&write_pos[k], 1);
+        csr_edges[pos] = ((uint32_t)dt << 9) | (uint32_t)s;
+    }
+}
+
+template<int H>
+__global__ void __launch_bounds__(512, 1)
+    csa2_fast_dkv_slot_comp_kernel(const bf16* __restrict__ q_batch, const bf16* __restrict__ dout_batch,
+                                   const bf16* __restrict__ p_batch, const bf16* __restrict__ dl_batch,
+                                   const int* __restrict__ idxs_batch, float* __restrict__ slot_grad,
+                                   const int* __restrict__ flags) {
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if (flags[0] != 0) return;
+
+    constexpr int D        = 512;
+    constexpr int K        = 640;
+    constexpr int KB       = 8;  // 128 contiguous compressed slots per CTA
+    constexpr int HG       = (H + 15) / 16;
+    constexpr int H_PAD    = HG * 16;
+    constexpr int C4_MASK  = (H_PAD >> 2) - 1;
+    constexpr int H8_CNT   = H >> 3;
+    constexpr int H8_PAD   = H_PAD >> 3;
+    constexpr int TOTAL_U4 = 128 * H8_PAD;           // 1024 (H=64), 512 (H=32), 256 (H=16/8)
+    constexpr int U4_PER_T = (TOTAL_U4 + 511) / 512; // 2 (H=64), 1 (H=32/16/8)
+
+    const int s_blk  = (int)(blockIdx.x & 3u);
+    const int d_half = (int)(blockIdx.x >> 2);
+    const int slot0  = s_blk * 128;
+    const int dt     = (int)blockIdx.y;
+
+    extern __shared__ char smem_raw[];
+    {
+        // Reuse smem_raw (0 static LDS -> exact 32768 B total -> FULL 2 CTAs/CU = 16 waves/CU!)
+        int* s_any = reinterpret_cast<int*>(smem_raw);
+        if (threadIdx.x == 0) s_any[0] = 0;
+        __syncthreads();
+        if (threadIdx.x < 128 && idxs_batch[(size_t)dt * K + slot0 + threadIdx.x] >= 0) s_any[0] = 1;
+        __syncthreads();
+        if (s_any[0] == 0) return;
+        __syncthreads();
+    }
+
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+
+    hbf16* op_lds0 = (hbf16*)(smem_raw + 0);      // 8192 B
+    hbf16* op_lds1 = (hbf16*)(smem_raw + 8192);   // 8192 B
+    hbf16* pd_lds  = (hbf16*)(smem_raw + 16384);  // 128 * H_PAD * 2 B (<= 16384 B)
+    hbf16* my_op0  = op_lds0 + wave * 512;
+    hbf16* my_op1  = op_lds1 + wave * 512;
+
+    int q_base_off;
+    int hrow_dma;
+    {
+        const int flat = lane * 8;
+        const int unsw = flat ^ (((flat >> 6) & 7) << 3);
+        hrow_dma       = unsw >> 5;
+        q_base_off     = (hrow_dma * D + d_half * 256 + wave * 32 + (unsw & 31)) * 2;
+    }
+    const int vl = lane ^ ((lane >> 3) & 7);
+
+    auto load_op_hg = [&](const csa2_i4& desc, int hg, hbf16* dst) {
+        const int off = (hg * 16 + hrow_dma < H) ? (q_base_off + hg * (16 * D * 2)) : (int)0x80000000u;
+        csa2_lds_load_u4(desc, off, dst);
+    };
+
+    int s_loc_arr[U4_PER_T];
+    int h8_arr[U4_PER_T];
+    bool act_arr[U4_PER_T];
+#pragma unroll
+    for (int u = 0; u < U4_PER_T; ++u) {
+        const int idx = threadIdx.x + u * 512;
+        act_arr[u]    = (idx < TOTAL_U4);
+        s_loc_arr[u]  = idx / H8_PAD;
+        h8_arr[u]     = idx % H8_PAD;
+    }
+
+    auto prefetch_pd = [&](const bf16* ws, csa2_u4 regs[U4_PER_T]) {
+        const bf16* ws_t = ws + ((size_t)dt * K + slot0) * H;
+#pragma unroll
+        for (int u = 0; u < U4_PER_T; ++u) {
+            if (act_arr[u] && h8_arr[u] < H8_CNT) {
+                regs[u] = *(const csa2_u4*)(ws_t + (size_t)s_loc_arr[u] * H + h8_arr[u] * 8);
+            } else {
+                regs[u] = csa2_u4{0u, 0u, 0u, 0u};
+            }
+        }
+    };
+    auto store_pd = [&](const csa2_u4 regs[U4_PER_T]) {
+#pragma unroll
+        for (int u = 0; u < U4_PER_T; ++u) {
+            if (act_arr[u]) csa2_store_swizzled_h8_pad<H_PAD>(pd_lds, s_loc_arr[u], h8_arr[u], regs[u]);
+        }
+    };
+
+    DUFragment<accumulator, 16, 16, 16, float> acc[KB][2];
+#pragma unroll
+    for (int f = 0; f < KB; ++f) {
+        du_fill_fragment(acc[f][0], 0.0f);
+        du_fill_fragment(acc[f][1], 0.0f);
+    }
+
+    auto run_mma = [&](hbf16* op_w, int hg) {
+        const int sw_col4 = ((hg * 4 + g) ^ (r & C4_MASK)) * 4;
+        const hbf16* pd_r = pd_lds + r * H_PAD + sw_col4;
+        auto v            = __builtin_amdgcn_ds_read_m32x16f16_alt(
+            (__attribute__((address_space(3))) __fp16*)(op_w + vl * 8), 0);
+        DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> a_cur, a_nxt;
+        *(uint64_t*)&a_cur.x[0] = *(const uint64_t*)(pd_r);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        DUFragment<matrix_b, 16, 16, 16, hbf16, row_major> b0, b1;
+        *(uint64_t*)&b0.x[0] = ((const uint64_t*)&v)[0];
+        *(uint64_t*)&b1.x[0] = ((const uint64_t*)&v)[1];
+#pragma unroll
+        for (int f = 0; f < KB; ++f) {
+            if (f + 1 < KB) *(uint64_t*)&a_nxt.x[0] = *(const uint64_t*)(pd_r + (f + 1) * (16 * H_PAD));
+            du_mma_sync(acc[f][0], a_cur, b0, acc[f][0]);
+            du_mma_sync(acc[f][1], a_cur, b1, acc[f][1]);
+            a_cur = a_nxt;
+        }
+    };
+
+    const csa2_i4 q_desc  = csa2_make_desc(q_batch + (size_t)dt * H * D);
+    const csa2_i4 do_desc = csa2_make_desc(dout_batch + (size_t)dt * H * D);
+
+    csa2_u4 pd_regs[U4_PER_T];
+    prefetch_pd(dl_batch, pd_regs);
+    load_op_hg(q_desc, 0, my_op0);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    store_pd(pd_regs);
+    csa2_bar();
+
+#pragma unroll
+    for (int hg = 0; hg < HG; ++hg) {
+        hbf16* my_cur = (hg & 1) ? my_op1 : my_op0;
+        hbf16* my_nxt = (hg & 1) ? my_op0 : my_op1;
+        if (hg + 1 < HG) {
+            load_op_hg(q_desc, hg + 1, my_nxt);
+        } else {
+            load_op_hg(do_desc, 0, my_nxt);
+            prefetch_pd(p_batch, pd_regs);
+        }
+        run_mma(my_cur, hg);
+        if (hg + 1 < HG) asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    }
+
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    csa2_bar();
+    store_pd(pd_regs);
+    csa2_bar();
+
+    constexpr int DO_START = (HG & 1);
+#pragma unroll
+    for (int hg = 0; hg < HG; ++hg) {
+        hbf16* my_cur = ((DO_START + hg) & 1) ? my_op1 : my_op0;
+        hbf16* my_nxt = ((DO_START + hg) & 1) ? my_op0 : my_op1;
+        if (hg + 1 < HG) load_op_hg(do_desc, hg + 1, my_nxt);
+        run_mma(my_cur, hg);
+        if (hg + 1 < HG) asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    }
+
+#pragma unroll
+    for (int f = 0; f < KB; ++f) {
+        const int s          = slot0 + f * 16 + r;
+        float* dst           = slot_grad + ((size_t)dt * 512u + s) * D + d_half * 256 + wave * 32 + 4 * g;
+        *(float4*)(dst + 0)  = make_float4(acc[f][0].x[0], acc[f][0].x[1], acc[f][0].x[2], acc[f][0].x[3]);
+        *(float4*)(dst + 16) = make_float4(acc[f][1].x[0], acc[f][1].x[1], acc[f][1].x[2], acc[f][1].x[3]);
+    }
+#else
+    (void)q_batch; (void)dout_batch; (void)p_batch; (void)dl_batch; (void)idxs_batch; (void)slot_grad; (void)flags;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+    csa2_fast_gather_slot_comp_kernel(const float* __restrict__ slot_grad, const int* __restrict__ active_keys,
+                                      const int* __restrict__ active_off, const int* __restrict__ active_len,
+                                      const uint32_t* __restrict__ csr_edges, const int* __restrict__ csr_meta,
+                                      float* __restrict__ dkv_float, const int* __restrict__ flags) {
+    if (flags[0] != 0) return;
+    const int n_active = csr_meta[0];
+    const int tid      = threadIdx.x;  // 0..127 -> float4 covers all 512 dims!
+    __shared__ uint16_t s_slot[256];
+    __shared__ uint32_t s_mask[8];
+
+    for (int a = blockIdx.x; a < n_active; a += gridDim.x) {
+        const int k   = active_keys[a];
+        const int st  = active_off[a];
+        const int len = active_len[a];
+
+        if (tid < 8) s_mask[tid] = 0u;
+        __syncthreads();
+        for (int i = tid; i < len; i += 128) {
+            const uint32_t e  = csr_edges[st + i];
+            const uint32_t dt = e >> 9;
+            const uint32_t sl = e & 511u;
+            s_slot[dt]        = (uint16_t)sl;
+            atomicOr(&s_mask[dt >> 5], 1u << (dt & 31));
+        }
+        __syncthreads();
+
+        float4* dst = reinterpret_cast<float4*>(dkv_float + (size_t)k * 512u) + tid;
+        float4 acc  = *dst;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            uint32_t m = s_mask[w];
+            while (m != 0u) {
+                const int b0 = __builtin_ctz(m);
+                m &= (m - 1u);
+                const int dt0    = (w << 5) | b0;
+                const uint32_t s0 = s_slot[dt0];
+                const float4 v0  = reinterpret_cast<const float4*>(slot_grad + ((size_t)dt0 * 512u + s0) * 512u)[tid];
+                if (m != 0u) {
+                    const int b1 = __builtin_ctz(m);
+                    m &= (m - 1u);
+                    const int dt1    = (w << 5) | b1;
+                    const uint32_t s1 = s_slot[dt1];
+                    const float4 v1 =
+                        reinterpret_cast<const float4*>(slot_grad + ((size_t)dt1 * 512u + s1) * 512u)[tid];
+                    acc.x += v0.x;
+                    acc.y += v0.y;
+                    acc.z += v0.z;
+                    acc.w += v0.w;
+                    acc.x += v1.x;
+                    acc.y += v1.y;
+                    acc.z += v1.z;
+                    acc.w += v1.w;
+                } else {
+                    acc.x += v0.x;
+                    acc.y += v0.y;
+                    acc.z += v0.z;
+                    acc.w += v0.w;
+                }
+            }
+        }
+        *dst = acc;
+        __syncthreads();
+    }
+}
+
+// Kernel 6k: Zero-atomic bit-exact Split-Q Compressed dKV for ALL H in {8, 16, 32, 64} and base < 4096.
 // Identical 128-key x 256-D double-buffered MFMA loop as our fast det=0 kernel, writing directly (=, 0 atomics!)
 // to disjoint dkv_partial[grp, key, col] (<= 32 MiB total!) before ordered reduce across grp = 0..G-1.
 template<int H>
@@ -3801,16 +4131,44 @@ static inline int csa2FastDetCompInvGroups(int tc, int bw) noexcept {
     return g;
 }
 
-static inline std::uint64_t csa2FastDetPartialBytes(int tokens, int kv_tokens) noexcept {
-    (void)tokens;
-    constexpr std::uint64_t k64M = 64ULL * 1024ULL * 1024ULL;
-    const std::uint64_t one_fb   = static_cast<std::uint64_t>(kv_tokens) * 256ULL * sizeof(float);
-    return one_fb > k64M ? one_fb : k64M;
+static inline bool csa2FastCurIsGfx938() noexcept {
+    static int known[64] = {};  // 0 unknown, 1 gfx938, 2 other
+    int d                = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return false;
+    if (known[d] == 0) {
+        hipDeviceProp_t prop{};
+        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx938", 6) == 0)
+                       ? 1
+                       : 2;
+    }
+    return known[d] == 1;
+}
+
+static inline bool csa2FastUseSlotCompDet(int base, int heads) noexcept {
+    if (base > 8192) return true;  // 64K+: slot-direct wins across all H on both gfx936 and gfx938
+    if (base > 4096) return csa2FastCurIsGfx938() || heads >= 64;  // 32K: gfx938 all H; gfx936 H>=64
+    return false;  // <=16K: inv_comp_det wins on both gfx936 and gfx938
+}
+
+static inline std::uint64_t csa2FastDetPartialBytes(int tokens, int heads, int kv_tokens) noexcept {
+    const int base                = kv_tokens - tokens;
+    constexpr std::uint64_t k64M  = 64ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t k256M = 256ULL * 1024ULL * 1024ULL;
+    const std::uint64_t min_need  = csa2FastUseSlotCompDet(base, heads) ? k256M : k64M;
+    const std::uint64_t one_fb    = static_cast<std::uint64_t>(kv_tokens) * 256ULL * sizeof(float);
+    return one_fb > min_need ? one_fb : min_need;
+}
+
+static inline std::uint64_t csa2FastDetCsrBytes(int base, int heads) noexcept {
+    if (!csa2FastUseSlotCompDet(base, heads)) return 0ULL;
+    // csr_meta(64) + 5 arrays of base*int + csr_edges(256*512*uint32)
+    return 64ULL + 5ULL * static_cast<std::uint64_t>(base) * sizeof(int) + 256ULL * 512ULL * sizeof(uint32_t) + 1024ULL;
 }
 
 std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int heads, int kv_tokens,
                                                          bool deterministic) noexcept {
-    const std::uint64_t base = static_cast<std::uint64_t>(kv_tokens - tokens);
+    const int base_i         = kv_tokens - tokens;
+    const std::uint64_t base = static_cast<std::uint64_t>(base_i);
     std::uint64_t bytes      = 0;
     const auto add           = [&](std::uint64_t sz) {
         bytes = (bytes + 255) & ~std::uint64_t{255};
@@ -3820,8 +4178,12 @@ std::uint64_t getBf16SparseAttnBwdCsa2FastWorkspaceBytes(int tokens, int heads, 
         const std::uint64_t t_ws = static_cast<std::uint64_t>(tokens < kCsa2FastChunkT ? tokens : kCsa2FastChunkT);
         add(64);                                                                  // flags
         add(t_ws * static_cast<std::uint64_t>(heads) * sizeof(float));            // dsink_ws (<= 1 MiB)
-        if (base > 0) add(t_ws * (base < 4096ULL ? base : 4096ULL) * sizeof(uint16_t));  // inv_comp (<= 32 MiB)
-        add(csa2FastDetPartialBytes(tokens, kv_tokens));                          // dkv_partial (32-128 MiB)
+        if (csa2FastUseSlotCompDet(base_i, heads)) {
+            add(csa2FastDetCsrBytes(base_i, heads));                              // CSR metadata (< 1 MiB)
+        } else if (base > 0) {
+            add(t_ws * base * sizeof(uint16_t));                                  // inv_comp (<= 16 MiB)
+        }
+        add(csa2FastDetPartialBytes(tokens, heads, kv_tokens));                   // dkv_partial (64M or 256M)
         add(static_cast<std::uint64_t>(kv_tokens) * 512ULL * sizeof(float));      // dkv_float
         add(t_ws * 640ULL * static_cast<std::uint64_t>(heads) * sizeof(bf16));    // p_ws
         add(t_ws * 640ULL * static_cast<std::uint64_t>(heads) * sizeof(bf16));    // dl_ws
@@ -3903,8 +4265,9 @@ template<int H_FIXED, bool EMIT_TARGET>
 static void launchChunkDetH(hipStream_t stream, const bf16* q_c, const bf16* kv, const bf16* out_c, const bf16* dout_c,
                             const float* lse_c, const float* attn_sink, const int* idx_c, const float* ilse_c,
                             const uint16_t* sc_c, bf16* p_ws, bf16* dl_ws, bf16* dq_c, float* dsink, float* dsink_ws,
-                            float* tgt_c, uint16_t* inv_comp, float* dkv_partial, std::uint64_t partial_bytes,
-                            float* dkv_float, int* flags, int t0, int Tc, int T_kv, int base, float softmax_scale) {
+                            float* tgt_c, uint16_t* inv_comp, unsigned char* csr_buf, float* dkv_partial,
+                            std::uint64_t partial_bytes, float* dkv_float, int* flags, int t0, int Tc, int T_kv,
+                            int base, float softmax_scale) {
     // 1. Stats + dQ (+ optional target) writing per-row dsink_ws (ZERO atomics!)
     if constexpr (H_FIXED == 64) {
         if (sc_c != nullptr) {
@@ -3939,8 +4302,11 @@ static void launchChunkDetH(hipStream_t stream, const bf16* q_c, const bf16* kv,
     constexpr int kCompDetShm  = 16384 + 128 * H_PAD * 2;
     constexpr int kPartShm     = 4096 + 32 * H_PAD * 2 + 5120 + 64;
 
-    // 2. Banded 4096-key compressed dKV (works for ALL base: 1 band for 4K-16K, 2 bands for 32K, 4 bands for 64K!)
-    if (base <= 4096) {
+    // 2. Compressed dKV:
+    // - Short/medium sequences (<=16K, plus gfx936 32K H<=32): inverted-key split-Q (high density or small H).
+    // - Long sequences (64K all H, plus 32K gfx938 all H / gfx936 H>=64): 100% bit-exact slot-direct [Bc=256, 512, 512]
+    //   + O(1) LDS counting-sort gather (1.00x Q+dO traffic, 0% zero-padded MFMA, strictly ascending query order!).
+    if (!csa2FastUseSlotCompDet(base, H_FIXED)) {
         hipLaunchKernelGGL(csa2_fast_classify_inv_chunk_kernel, dim3(Tc), 256, 0, stream, idx_c, inv_comp, flags, t0,
                            Tc, base);
         const int n_comp_kblk = (base + 127) >> 7;
@@ -3952,20 +4318,42 @@ static void launchChunkDetH(hipStream_t stream, const bf16* q_c, const bf16* kv,
         hipLaunchKernelGGL(csa2_fast_reduce_dkv_groups_kernel, dim3((r_total + 255u) / 256u), 256, 0, stream,
                            dkv_partial, dkv_float, flags, base, 512, 0, G_comp, 0);
     } else {
-        // Validate ALL compressed keys (< base, zero duplicates) AND sliding window BEFORE any band writes to dkv_float!
+        // Validate ALL compressed keys (< base, zero duplicates) AND sliding window BEFORE any batch writes to dkv_float!
         hipLaunchKernelGGL(csa2_fast_check_win_comp_kernel, dim3(Tc), 256, 0, stream, idx_c, flags, t0, Tc, base);
-        for (int b0 = 0; b0 < base; b0 += 4096) {
-            const int bw          = (base - b0 < 4096) ? (base - b0) : 4096;
-            const int n_comp_kblk = (bw + 127) >> 7;
-            const int G_comp      = csa2FastDetCompInvGroups(Tc, bw);
-            hipLaunchKernelGGL(csa2_fast_classify_inv_band_kernel, dim3(Tc), 256, 0, stream, idx_c, inv_comp, flags, Tc,
-                               b0, bw);
-            hipLaunchKernelGGL((csa2_fast_dkv_comp_inv_det_kernel<H_FIXED>), dim3(n_comp_kblk * 2, G_comp), 512,
-                               kCompDetShm, stream, q_c, dout_c, p_ws, dl_ws, inv_comp, dkv_partial, flags, Tc, bw,
-                               G_comp);
-            const size_t r_total = (size_t)bw * 128u;
-            hipLaunchKernelGGL(csa2_fast_reduce_dkv_groups_kernel, dim3((r_total + 255u) / 256u), 256, 0, stream,
-                               dkv_partial, dkv_float + (size_t)b0 * 512u, flags, bw, 512, 0, G_comp, 0);
+
+        std::uint64_t coff = 0;
+        auto take_csr      = [&](std::uint64_t sz) {
+            coff                = (coff + 63) & ~std::uint64_t{63};
+            unsigned char* p    = csr_buf + coff;
+            coff += sz;
+            return p;
+        };
+        int* csr_meta        = reinterpret_cast<int*>(take_csr(64));
+        int* csr_cnt         = reinterpret_cast<int*>(take_csr(static_cast<std::uint64_t>(base) * sizeof(int)));
+        int* csr_write_pos   = reinterpret_cast<int*>(take_csr(static_cast<std::uint64_t>(base) * sizeof(int)));
+        int* csr_active_keys = reinterpret_cast<int*>(take_csr(static_cast<std::uint64_t>(base) * sizeof(int)));
+        int* csr_active_off  = reinterpret_cast<int*>(take_csr(static_cast<std::uint64_t>(base) * sizeof(int)));
+        int* csr_active_len  = reinterpret_cast<int*>(take_csr(static_cast<std::uint64_t>(base) * sizeof(int)));
+        uint32_t* csr_edges  = reinterpret_cast<uint32_t*>(take_csr(256ULL * 512ULL * sizeof(uint32_t)));
+
+        const int gather_grid = (base < 2048) ? base : 2048;
+        for (int b0 = 0; b0 < Tc; b0 += 256) {
+            const int Bc         = (Tc - b0 < 256) ? (Tc - b0) : 256;
+            const bf16* q_b      = q_c + (size_t)b0 * H_FIXED * 512u;
+            const bf16* do_b     = dout_c + (size_t)b0 * H_FIXED * 512u;
+            const bf16* p_b      = p_ws + (size_t)b0 * 640u * H_FIXED;
+            const bf16* dl_b     = dl_ws + (size_t)b0 * 640u * H_FIXED;
+            const int* idx_b     = idx_c + (size_t)b0 * 640u;
+
+            hipLaunchKernelGGL(csa2_fast_slot_count_kernel, dim3(Bc), 512, 0, stream, idx_b, csr_cnt, flags, base);
+            hipLaunchKernelGGL(csa2_fast_slot_scan_kernel, dim3(1), 512, 0, stream, csr_cnt, csr_write_pos,
+                               csr_active_keys, csr_active_off, csr_active_len, csr_meta, flags, base);
+            hipLaunchKernelGGL(csa2_fast_slot_fill_kernel, dim3(Bc), 512, 0, stream, idx_b, csr_write_pos, csr_edges,
+                               flags, base);
+            hipLaunchKernelGGL((csa2_fast_dkv_slot_comp_kernel<H_FIXED>), dim3(8, Bc), 512, kCompDetShm, stream, q_b,
+                               do_b, p_b, dl_b, idx_b, dkv_partial, flags);
+            hipLaunchKernelGGL(csa2_fast_gather_slot_comp_kernel, dim3(gather_grid), 128, 0, stream, dkv_partial,
+                               csr_active_keys, csr_active_off, csr_active_len, csr_edges, csr_meta, dkv_float, flags);
         }
     }
 
@@ -4035,13 +4423,23 @@ static bool launchBf16SparseAttnBwdCsa2FastImpl(FTrainStream stream_handle, cons
 
     if (deterministic) {
         const int t_ws                 = (T < kCsa2FastChunkT) ? T : kCsa2FastChunkT;
-        const std::uint64_t part_bytes = csa2FastDetPartialBytes(T, T_kv);
+        const std::uint64_t part_bytes = csa2FastDetPartialBytes(T, H, T_kv);
+        const bool use_slot_comp       = csa2FastUseSlotCompDet(base, H);
         int* flags                     = reinterpret_cast<int*>(take(64));
-        float* dsink_ws   = reinterpret_cast<float*>(take(static_cast<std::uint64_t>(t_ws) * H * sizeof(float)));
-        const int inv_bw   = (base < 4096) ? base : 4096;
-        uint16_t* inv_comp = (inv_bw > 0)
-                                 ? reinterpret_cast<uint16_t*>(take(static_cast<std::uint64_t>(t_ws) * inv_bw * sizeof(uint16_t)))
-                                 : nullptr;
+        float* dsink_ws                = reinterpret_cast<float*>(take(static_cast<std::uint64_t>(t_ws) * H * sizeof(float)));
+        uint16_t* inv_comp             = nullptr;
+        unsigned char* csr_buf         = nullptr;
+        if (use_slot_comp) {
+            csr_buf = take(csa2FastDetCsrBytes(base, H));
+            // Zero csr_cnt once before chunk loop (csa2_fast_slot_scan_kernel resets cnt[k]=0 after each batch!)
+            if (const hipError_t st = hipMemsetAsync(csr_buf + 64, 0, static_cast<size_t>(base) * sizeof(int), stream);
+                st != hipSuccess) {
+                throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Csa2Fast memset csr_cnt failed: %s",
+                                hipGetErrorString(st));
+            }
+        } else if (base > 0) {
+            inv_comp = reinterpret_cast<uint16_t*>(take(static_cast<std::uint64_t>(t_ws) * base * sizeof(uint16_t)));
+        }
         float* dkv_partial = reinterpret_cast<float*>(take(part_bytes));
         float* dkv_float   = reinterpret_cast<float*>(take(static_cast<std::uint64_t>(T_kv) * 512ULL * sizeof(float)));
         bf16* p_ws         = reinterpret_cast<bf16*>(take(static_cast<std::uint64_t>(t_ws) * 640ULL * H * sizeof(bf16)));
@@ -4073,20 +4471,24 @@ static bool launchBf16SparseAttnBwdCsa2FastImpl(FTrainStream stream_handle, cons
 
             if (H == 64) {
                 launchChunkDetH<64, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c,
-                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, dkv_partial,
-                                                 part_bytes, dkv_float, flags, t0, Tc, T_kv, base, softmax_scale);
+                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, csr_buf,
+                                                 dkv_partial, part_bytes, dkv_float, flags, t0, Tc, T_kv, base,
+                                                 softmax_scale);
             } else if (H == 32) {
                 launchChunkDetH<32, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c,
-                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, dkv_partial,
-                                                 part_bytes, dkv_float, flags, t0, Tc, T_kv, base, softmax_scale);
+                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, csr_buf,
+                                                 dkv_partial, part_bytes, dkv_float, flags, t0, Tc, T_kv, base,
+                                                 softmax_scale);
             } else if (H == 16) {
                 launchChunkDetH<16, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c,
-                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, dkv_partial,
-                                                 part_bytes, dkv_float, flags, t0, Tc, T_kv, base, softmax_scale);
+                                                 sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, csr_buf,
+                                                 dkv_partial, part_bytes, dkv_float, flags, t0, Tc, T_kv, base,
+                                                 softmax_scale);
             } else {
                 launchChunkDetH<8, EMIT_TARGET>(stream, q_c, kv_all, out_c, dout_c, lse_c, attn_sink, idx_c, ilse_c,
-                                                sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, dkv_partial,
-                                                part_bytes, dkv_float, flags, t0, Tc, T_kv, base, softmax_scale);
+                                                sc_c, p_ws, dl_ws, dq_c, dsink, dsink_ws, tgt_c, inv_comp, csr_buf,
+                                                dkv_partial, part_bytes, dkv_float, flags, t0, Tc, T_kv, base,
+                                                softmax_scale);
             }
         }
 
