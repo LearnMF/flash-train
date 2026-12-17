@@ -802,9 +802,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
         const int nxt = i + 1 < c1 ? i + 1 : i;
         lds_barrier();                                   // hB (h_i) ready
         if (hasO || hasOb) {
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+            if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
             loadQg(i); loadAq(i);
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+            if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         }
         bN_emit(i, kb0);
         bN_emit(i, kb1);
@@ -816,9 +816,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             #pragma unroll
             for (int v = 0; v < NVH; ++v)
                 acc[v] = mmac(wf[kt], ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4), acc[v]);
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         loadW(nxt);
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         #pragma unroll
         for (int v = 0; v < NVH; ++v) {
             v4bh x;
@@ -836,9 +836,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                     reinterpret_cast<short*>(p.ANv)[((size_t)i * p.H + bh) * 8192 + (8 * r1 + NVH * vs + v) * 256
                            + (l >> 4) + 4 * (l & 15) + 64 * e] = x[e];
         }
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         loadU(nxt);
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         {
             f4 d0, d1;
             #pragma unroll
@@ -846,9 +846,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             #pragma unroll
             for (int v = 0; v < NVH; ++v) { ht0[v] *= d0; ht1[v] *= d1; }
         }
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1);
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         f4 oh[NVH];
         #pragma unroll
         for (int v = 0; v < NVH; ++v) oh[v] = f4{0.f,0.f,0.f,0.f};
@@ -916,9 +916,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             }
             ht1[vt] += upd;
         }
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
-        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        if constexpr (MODE == 1 || (G2_ARCH_946 && MODE == 5 && NVH == 4)) __builtin_amdgcn_sched_barrier(0);
         write_h(kb0, ht0);
         write_h(kb1, ht1);
     }

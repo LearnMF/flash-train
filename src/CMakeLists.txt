@@ -97,6 +97,26 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
   # The G2 KDA kernels use the HIP warp-sync shuffle builtins.
   set_source_files_properties(primitive/hygon/kda/g2_kernels.hip PROPERTIES COMPILE_DEFINITIONS
                                                                        HIP_ENABLE_WARP_SYNC_BUILTINS)
+  # On gfx946 (Shaobo), AICC enables --hcu-clear-ebarrier-slots-on-entry by default,
+  # emitting 16x s_ebarrier_slot_wr + s_barrier in every kernel prologue. Probe and
+  # disable it on g2_kernels.hip when supported so all KDA kernels emit zero Ebarriers.
+  if("gfx946" IN_LIST FTRAIN_HYGON_HIP_ARCHS AND CMAKE_HIP_COMPILER)
+    set(_ftrain_eb_probe "${CMAKE_CURRENT_BINARY_DIR}/_ftrain_probe_ebarrier.hip")
+    file(WRITE "${_ftrain_eb_probe}" "__global__ void _ftrain_eb_probe_k() {}\n")
+    execute_process(
+      COMMAND "${CMAKE_HIP_COMPILER}" -x hip --cuda-device-only --offload-arch=gfx946 -O2
+              -mllvm -hcu-clear-ebarrier-slots-on-entry=false -S "${_ftrain_eb_probe}" -o /dev/null
+      RESULT_VARIABLE _ftrain_eb_rc
+      OUTPUT_QUIET ERROR_QUIET)
+    file(REMOVE "${_ftrain_eb_probe}")
+    if(_ftrain_eb_rc EQUAL 0)
+      message(STATUS "kda: disabling AICC ebarrier slot clearing on g2_kernels.hip (0 Ebarrier)")
+      set_property(
+        SOURCE primitive/hygon/kda/g2_kernels.hip
+        APPEND_STRING
+        PROPERTY COMPILE_FLAGS " -mllvm -hcu-clear-ebarrier-slots-on-entry=false")
+    endif()
+  endif()
   target_compile_options(flash_train_impl PRIVATE -Wno-return-type-void-func)
   target_link_libraries(flash_train_impl PUBLIC hip::host)
   target_link_libraries(flash_train_impl PRIVATE ROCTX::roctx)

@@ -68,9 +68,17 @@ echo "============================================================"
 } > "${OUT_DIR}/env_info.txt"
 cat "${OUT_DIR}/env_info.txt" | head -35
 
-# Select HIP compiler (prefer dcc on DTK 27.04 / gfx946, else clang++)
+# Select HIP compiler (prefer AICC to match develop CI, fallback to dcc / clang++)
+AICC_WRAPPER_DIR=""
 if [ -z "${HIP_COMPILER:-}" ]; then
-  if [ -x "${DTK_ROOT}/llvm/bin/dcc" ]; then
+  if [ -x "${DTK_ROOT}/bin/aicc" ] || command -v aicc >/dev/null 2>&1; then
+    AICC_EXE="${FTRAIN_AICC:-$(command -v aicc || echo "${DTK_ROOT}/bin/aicc")}"
+    AICC_WRAPPER_DIR="$(mktemp -d)"
+    printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "${AICC_EXE}" > "${AICC_WRAPPER_DIR}/dcc"
+    chmod +x "${AICC_WRAPPER_DIR}/dcc"
+    ln -sf "${AICC_WRAPPER_DIR}/dcc" "${AICC_WRAPPER_DIR}/clang++"
+    HIP_COMPILER="${AICC_WRAPPER_DIR}/dcc"
+  elif [ -x "${DTK_ROOT}/llvm/bin/dcc" ]; then
     HIP_COMPILER="${DTK_ROOT}/llvm/bin/dcc"
   elif [ -x "${DTK_ROOT}/llvm/bin/clang++" ]; then
     HIP_COMPILER="${DTK_ROOT}/llvm/bin/clang++"
@@ -98,7 +106,7 @@ if [ "${SKIP_BUILD}" != "1" ] && [ "${ARCH}" = "gfx946" ]; then
   echo ""
   echo "[Probe] Checking gfx946 builtins with ${HIP_COMPILER}..."
   PROBE_DIR="$(mktemp -d)"
-  trap 'rm -rf "${PROBE_DIR}"' EXIT
+  trap 'rm -rf "${PROBE_DIR}" ${AICC_WRAPPER_DIR:+"${AICC_WRAPPER_DIR}"}' EXIT
 
   cat > "${PROBE_DIR}/probe_mmac.hip" <<'EOF'
 #include <hip/hip_runtime.h>
@@ -176,7 +184,9 @@ if [ "${SKIP_BUILD}" != "1" ]; then
 
   export PYTORCH_ROCM_ARCH="${ARCH}"
   rm -rf build
-  if ! python3 -m pip wheel . --no-deps --no-build-isolation -w "${WHEEL_DIR}" "${CMAKE_ARGS[@]}" > "${OUT_DIR}/build.log" 2>&1; then
+  BUILD_ENV=()
+  [ -n "${AICC_WRAPPER_DIR}" ] && BUILD_ENV+=(HIP_CLANG_PATH="${AICC_WRAPPER_DIR}")
+  if ! env "${BUILD_ENV[@]}" python3 -m pip wheel . --no-deps --no-build-isolation -w "${WHEEL_DIR}" "${CMAKE_ARGS[@]}" > "${OUT_DIR}/build.log" 2>&1; then
     echo "[Build] FAILED! Last 40 lines of ${OUT_DIR}/build.log:"
     tail -40 "${OUT_DIR}/build.log"
     echo "[Build] Hint: retry with G2_946_CONSERVATIVE=1 bash $0"

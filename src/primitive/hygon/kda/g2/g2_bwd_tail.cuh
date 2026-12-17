@@ -30,6 +30,13 @@
 
 #include <type_traits>
 namespace g2 {
+#if G2_ARCH_946 && defined(__clang__) && __clang_major__ >= 20
+#define G2_AICC_946 1
+#define G2_TAIL_SYNC() lds_barrier()
+#else
+#define G2_AICC_946 0
+#define G2_TAIL_SYNC() __syncthreads()
+#endif
 
 struct TailParams {
     const float* dq; const float* dk; const float* dg; const float* db;
@@ -103,7 +110,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                     loc[u] = run;
                 }
                 sBlk[(c * 4 + wv) * 64 + l] = run;
-                __syncthreads();
+                G2_TAIL_SYNC();
                 float carry = 0.f, carryC = 0.f;
                 for (int b = wv + 1; b < 4; ++b) {
                     const float y = sBlk[(c * 4 + b) * 64 + l] - carryC, tt = carry + y;
@@ -116,7 +123,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                         *at(reinterpret_cast<float*>(p.dg_raw), eo(t, d)) =
                             loc[u] + carry;
                 }
-                __syncthreads();                            // sBlk reuse by the next c
+                G2_TAIL_SYNC();                            // sBlk reuse by the next c
             }
         } else {
             const int tb = wv * 16;                         // block's first row
@@ -149,7 +156,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 }
                 sBlk[slot(d0, wv)] = run.x;                 // block totals
                 sBlk[slot(d0 + 1, wv)] = run.y;
-                __syncthreads();
+                G2_TAIL_SYNC();
                 pf2 carry = {0.f, 0.f}, carryC = {0.f, 0.f};      // blocks above
                 for (int b = wv + 1; b < 4; ++b) {
                     const pf2 y = ps(pf2{sBlk[slot(d0, b)], sBlk[slot(d0 + 1, b)]}, carryC), tt = carry + y;
@@ -169,7 +176,9 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 // the sign of an exact-zero y, and dAs + y is then unchanged (dAs starts at +0 and is never -0 under
                 // RNE), so dAs, the only output of the chain, is bit-identical.
                 pf2 dAs = {0.f, 0.f}, nC = {-0.f, -0.f}, ddt = {0.f, 0.f}, ddtC = {0.f, 0.f};
+#if !G2_AICC_946
                 uint32_t bo[16];
+#endif
                 #pragma unroll
                 for (int u = 0; u < 16; ++u) {
                     const pf2 suffix = loc[u] + carry;
@@ -196,14 +205,22 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                                   tt = ddt + y;
                         ddtC = ps(ps(tt, ddt), y);  ddt = tt;
                     }
+#if G2_AICC_946
+                    const int t_ = tb + 15 - u;
+                    if (g2_row_ok<M>(t_, cl))
+                        *reinterpret_cast<uint32_t*>(at(p.dg_raw, eo(t_, d0))) = b2;
+#else
                     bo[u] = b2;
+#endif
                 }
+#if !G2_AICC_946
                 #pragma unroll
                 for (int u = 0; u < 16; ++u) {
                     const int t = tb + 15 - u;
                     if (g2_row_ok<M>(t, cl))
                         *reinterpret_cast<uint32_t*>(at(p.dg_raw, eo(t, d0))) = bo[u];
                 }
+#endif
                 sDDt[slot(d0, wv)] = ddt.x;                 // merged below in the production order
                 sDDt[slot(d0 + 1, wv)] = ddt.y;
                 sDA[slot(d0, wv)] = dAs.x;
@@ -242,7 +259,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             }
             sBlk[slot(d0, wv)] = run0;                      // block totals
             sBlk[slot(d0 + 1, wv)] = run1;
-            __syncthreads();
+            G2_TAIL_SYNC();
             float carry0 = 0.f, carry0C = 0.f, carry1 = 0.f, carry1C = 0.f;   // blocks above
             for (int b = wv + 1; b < 4; ++b) {
                 {
@@ -308,7 +325,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             sDA[slot(d0 + 1, wv)] = dAs1;
 #endif
         }
-        __syncthreads();
+        G2_TAIL_SYNC();
         if (!p.gate_none && tid < kK) {                     // fixed-order per-column
             const int c = tid >> 6, l2 = tid & 63;           // merge of the 4 warps
             float sd = 0.f;
@@ -342,6 +359,30 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             // warp's loads (dq, dk x its 16 rows) issued before the first convert; 8 B stores.  Same bf_rne per element.
             {
                 const int cq = 4 * (l & 31), rh = l >> 5;
+#if G2_AICC_946
+                #pragma clang loop unroll(disable)
+                for (int w2 = 0; w2 < 2; ++w2) {
+                    const float* dy = w2 ? p.dk : p.dq;
+                    short* out = w2 ? p.dko : p.dqo;
+                    f4 x[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int r = wv * 16 + 2 * j + rh;
+                        x[j] = g2_row_ok<M>(r, cl)
+                            ? *reinterpret_cast<const f4*>(dy + ((size_t)(t0 + r) * p.H + hh) * kK + cq) : f4{0.f, 0.f, 0.f, 0.f};
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int r = wv * 16 + 2 * j + rh;
+                        if (g2_row_ok<M>(r, cl)) {
+                            v4bh o;
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) o[e] = bf_rne(x[j][e]);
+                            *reinterpret_cast<v4bh*>(out + ((size_t)(t0 + r) * p.H + hh) * kK + cq) = o;
+                        }
+                    }
+                }
+#else
                 f4 x[2][8];
                 #pragma unroll
                 for (int w2 = 0; w2 < 2; ++w2) {
@@ -367,6 +408,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                         }
                     }
                 }
+#endif
             }
             if (false)
 #endif
@@ -391,6 +433,44 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 const bool okr = g2_row_ok<M>(jr, cl);
                 rsl_k = okr ? p.k_rstd[(size_t)(t0 + jr) * p.H + hh] : 0.f;
             }
+#if G2_AICC_946
+            {
+                const size_t stride = (size_t)p.H * kK;
+                const size_t base_o = ((size_t)(t0 + wv * 16) * p.H + hh) * kK + l * 2;
+                const float* dk_p = p.dk + base_o;
+                const short* kn_p = p.kn + base_o;
+                short* dko_p = p.dko + base_o;
+                #pragma clang loop unroll(disable)
+                for (int rb = 0; rb < 16; rb += 4, dk_p += 4 * stride, kn_p += 4 * stride, dko_p += 4 * stride) {
+                    const int r0 = wv * 16 + rb;
+                    if (!g2_row_ok<M>(r0, cl)) continue;
+                    float2 dyv[4]; short2 yv[4]; float r4[4];
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        if (g2_row_ok<M>(r0 + u, cl)) {
+                            dyv[u] = *reinterpret_cast<const float2*>(dk_p + u * stride);
+                            yv[u] = *reinterpret_cast<const short2*>(kn_p + u * stride);
+                            r4[u] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(rsl_k), rb + u));
+                        } else {
+                            dyv[u] = float2{0.f, 0.f}; yv[u] = short2{0, 0}; r4[u] = 0.f;
+                        }
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float y0 = bf2f(yv[u].x), y1 = bf2f(yv[u].y);
+                        float dot = dyv[u].x * y0 + dyv[u].y * y1;
+                        #pragma unroll
+                        for (int off = 1; off < 64; off <<= 1)
+                            dot += __shfl_xor(dot, off, 64);
+                        const uint32_t o2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(
+                            0, dyv[u].x * r4[u] - dot * y0 * r4[u],
+                            0, dyv[u].y * r4[u] - dot * y1 * r4[u], false);
+                        if (g2_row_ok<M>(r0 + u, cl))
+                            *reinterpret_cast<uint32_t*>(dko_p + u * stride) = o2;
+                    }
+                }
+            }
+#else
             for (int rb = 0; rb < 16; rb += 4) {
                 const int r0 = wv * 16 + rb;
                 if (!g2_row_ok<M>(r0, cl)) continue;
@@ -430,6 +510,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
 #endif
                 }
             }
+#endif
         } else {
             // kra P-54a: lane j (j < 16) of the warp holds rstd of row 16w + j; rows are broadcast with
             // v_readlane (the per-row uniform-address VMEM loads go).  Rows past the end hold 0, as before.
@@ -441,6 +522,48 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 rsl[1] = okr ? p.k_rstd[(size_t)(t0 + jr) * p.H + hh] : 0.f;
             }
             // q and k interleaved at the 4-row batch level: 8 row-loads in flight
+#if G2_AICC_946
+            {
+                const size_t stride = (size_t)p.H * kK;
+                const size_t base_o = ((size_t)(t0 + wv * 16) * p.H + hh) * kK + l * 2;
+                #pragma clang loop unroll(disable)
+                for (int w2 = 0; w2 < 2; ++w2) {
+                    const float* dy_p = (w2 ? p.dk : p.dq) + base_o;
+                    const short* y_p = (w2 ? p.kn : p.qn) + base_o;
+                    short* out_p = (w2 ? p.dko : p.dqo) + base_o;
+                    const float rsl_w = rsl[w2];
+                    #pragma clang loop unroll(disable)
+                    for (int rb = 0; rb < 16; rb += 4, dy_p += 4 * stride, y_p += 4 * stride, out_p += 4 * stride) {
+                        const int r0 = wv * 16 + rb;
+                        if (!g2_row_ok<M>(r0, cl)) continue;
+                        float2 dyv[4]; short2 yv[4]; float r4[4];
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            if (g2_row_ok<M>(r0 + u, cl)) {
+                                dyv[u] = *reinterpret_cast<const float2*>(dy_p + u * stride);
+                                yv[u] = *reinterpret_cast<const short2*>(y_p + u * stride);
+                                r4[u] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(rsl_w), rb + u));
+                            } else {
+                                dyv[u] = float2{0.f, 0.f}; yv[u] = short2{0, 0}; r4[u] = 0.f;
+                            }
+                        }
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const float y0 = bf2f(yv[u].x), y1 = bf2f(yv[u].y);
+                            float dot = dyv[u].x * y0 + dyv[u].y * y1;
+                            #pragma unroll
+                            for (int off = 1; off < 64; off <<= 1)
+                                dot += __shfl_xor(dot, off, 64);
+                            const uint32_t o2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(
+                                0, dyv[u].x * r4[u] - dot * y0 * r4[u],
+                                0, dyv[u].y * r4[u] - dot * y1 * r4[u], false);
+                            if (g2_row_ok<M>(r0 + u, cl))
+                                *reinterpret_cast<uint32_t*>(out_p + u * stride) = o2;
+                        }
+                    }
+                }
+            }
+#else
             for (int rb = 0; rb < 16; rb += 4) {
                 const int r0 = wv * 16 + rb;                // warp w owns rows [16w,16w+16)
                 if (!g2_row_ok<M>(r0, cl)) continue;       // wave-uniform; rows r0..r0+3
@@ -489,6 +612,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                     }
                 }
             }
+#endif
         }
         if (p.use_beta && tid < kBT && g2_row_ok<M>(tid, cl)) {   // fused_beta_sigmoid_bwd
             const size_t so = (size_t)(t0 + tid) * p.H + hh;
@@ -509,10 +633,21 @@ __global__ void g2_bwd_tail_reduce_kernel(TailParams p) {
     const int hh = blockIdx.x, tid = threadIdx.x;      // grid (H), 256 threads
     const int NT = p.NT;
     if (tid < kK) {                                    // ddt: 128 columns/head
-        const size_t base = (size_t)(hh * kK + tid) * NT;
+        const float* ptr = p.ddt_part + (size_t)(hh * kK + tid) * NT;
         float s = 0.f, c = 0.f;                        // compensated (NT adds)
-        for (int i = 0; i < NT; ++i) {
-            const float y = p.ddt_part[base + i] - c, tt = s + y;
+        int i = 0;
+        for (; i + 8 <= NT; i += 8) {
+            float v[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] = ptr[i + u];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float y = v[u] - c, tt = s + y;
+                c = (tt - s) - y;  s = tt;
+            }
+        }
+        for (; i < NT; ++i) {
+            const float y = ptr[i] - c, tt = s + y;
             c = (tt - s) - y;  s = tt;
         }
         // FLA's wrapper computes dbias on the bf16-rounded dg tensor with
@@ -521,8 +656,17 @@ __global__ void g2_bwd_tail_reduce_kernel(TailParams p) {
         p.ddt_bias[(size_t)hh * kK + tid] = bf2f(bf_rne(s));
     } else if (tid < kK + 64) {                        // dA (one warp's worth)
         const int h = hh;                              // dA layout is [h][NT]
+        const float* ptr = p.dA_part + (size_t)h * NT;
         float s = 0.f;
-        for (int i = 0; i < NT; ++i) s += p.dA_part[(size_t)h * NT + i];
+        int i = 0;
+        for (; i + 8 <= NT; i += 8) {
+            float v[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] = ptr[i + u];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) s += v[u];
+        }
+        for (; i < NT; ++i) s += ptr[i];
         if (tid == kK) p.dA_log[h] = s;
     }
 }
