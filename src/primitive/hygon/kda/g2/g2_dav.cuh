@@ -42,7 +42,16 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     const int tid = threadIdx.x;
     const int wv = tid >> 6, l = tid & 63;
     const long t0 = g2_row_tok<VL>(p.ctok, i);
-#if G2_ARCH_938P
+#if G2_ARCH_946
+    // gfx946: 32 KB total LDS (4 CTAs/CU). sDo holds 64x128 do_ loaded once via 16B coalesced row bursts,
+    // then reused in pass 2 to stage 64x64 A via 16B coalesced row bursts.
+    __shared__ __align__(16) short slab[128 * 64];
+    __shared__ __align__(16) short sDo[64 * 128];
+    auto i1 = [](int r, int c) { return (size_t)r * kK + (c ^ ((r & 15) << 2)); };
+    auto i2 = [](int v, int j) { return (size_t)v * 64 + (j ^ (((v & 15) ^ ((v >> 4) & 3)) << 2)); };
+    auto iA = [](int t, int j) { return (size_t)t * 64 + (j ^ ((t & 15) << 2)); };
+    auto iDo = [](int r, int c) { return (size_t)r * 128 + (c ^ ((r & 15) << 3)); };
+#elif G2_ARCH_938P
     // kra P-938v: unpadded 16 KB slab (4 CTAs per CU instead of 3) with an XOR swizzle of column bits 2..5 by the
     // row's low 4 bits in place of the +4 padding: vectors stay contiguous, the 16-row operand reads stay
     // conflict-free.  Layout only -- bit-identical.
@@ -67,7 +76,39 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         const size_t vbase = ((size_t)t0 * p.H + hh) * kV;
         const size_t nblk = (size_t)(hh * p.NT + i) * 8192;       // Vn / dVn native
         const size_t nblk3 = g2_nat_blk(i, hh, p.H, p.NT, true, 8192);   // aN_do's (i*H+hh)
-#if G2_ARCH_938P
+#if G2_ARCH_946
+        // gfx946: load do_ once (4 x 16B int4 row bursts) + A once (2 x 16B int4 row bursts) up front.
+        int4 do_pf[4];
+        {
+            const int rbase = tid >> 4, c16 = tid & 15, c8 = c16 * 8;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int rr = rbase + 16 * it;
+                do_pf[it] = g2_row_ok<M>(rr, cl)
+                    ? *reinterpret_cast<const int4*>(p.do_ + vbase + (size_t)rr * rstride + c8)
+                    : int4{0, 0, 0, 0};
+            }
+        }
+        int4 a_pf[2];
+        {
+            const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int rr = rbase + 32 * it;
+                a_pf[it] = g2_row_ok<M>(rr, cl)
+                    ? *reinterpret_cast<const int4*>(p.A + g2_rm_tok(t0 + rr, hh, p.H, kBT) + c8_)
+                    : int4{0, 0, 0, 0};
+            }
+        }
+        {
+            const int rbase = tid >> 4, c16 = tid & 15, c8 = c16 * 8;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int rr = rbase + 16 * it;
+                *reinterpret_cast<int4*>(sDo + iDo(rr, c8)) = do_pf[it];
+            }
+        }
+#elif G2_ARCH_938P
         // kra P-938d: every global operand of both passes issued up front (pass 1's do rows, pass 2's do tile and A^T
         // gathers): their latency hid nowhere before (SQTT: vmcnt waits 32% of dav).  Same loads, same values.
         v4bh dfa[8], dva[8], afa[4];
@@ -114,7 +155,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             for (int e = 0; e < 4; ++e)
                 slab[i1(16 * d0 + m, 16 * d1 + q + 4 * e)] = vq[e];
         }
-        __syncthreads();
+        lds_barrier();
         // kra P-938va: the staged [j][v] tile IS v_new's A form: fragment (row tile a, column tile vt) of lane (q, m) =
         // v_new[16a + m][16vt + 4q .. +3] = one 8 B slab read at the pass-1 operand position.  Re-emitted over this
         // CTA's own C-form block (std order, lane-ordered 16 B stores; every lane's Vn loads were consumed before the
@@ -140,7 +181,9 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             #pragma unroll
 #endif
             for (int vs = 0; vs < 8; ++vs) {                      // reduction over v
-#if G2_ARCH_938P
+#if G2_ARCH_946
+                const v4bh df = *reinterpret_cast<const v4bh*>(sDo + iDo(rdo, 16 * vs + (l >> 4) * 4));
+#elif G2_ARCH_938P
                 const v4bh df = dfa[vs];
 #else
                 const v4bh df = dok ? *reinterpret_cast<const v4bh*>(
@@ -155,7 +198,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             }
             // kra P-14: the same values, staged through the (now free) slab so they leave
             // as 16 B row stores instead of 16 scalar 4 B stores per lane
-            __syncthreads();                                      // all waves done with Vn
+            lds_barrier();                                      // all waves done with Vn
             float* dAs = reinterpret_cast<float*>(slab);          // [64][kPadJ3] fp32 = slab
             #pragma unroll
             for (int jt = 0; jt < 4; ++jt) {
@@ -166,7 +209,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
                     dAs[iA(t, j0 + 4 * e)] = val;
                 }
             }
-            __syncthreads();
+            lds_barrier();
             #pragma unroll
             for (int it = 0; it < 4; ++it) {                      // 64 rows x 16 quads
                 const int c = tid + 256 * it, t = c >> 4, j = (c & 15) * 4;
@@ -180,14 +223,16 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         // doT[v][t] staged transposed; A^T fragments are gathered straight from the
         // row-major Aqk (4 scalar loads per lane, L1-hot) with the causal zeroing --
         // FLA's upper-triangle garbage must not leak in.
-        __syncthreads();
+        lds_barrier();
         if (p.dVn != nullptr)
         if (p.aNdo == nullptr) {   // kra P-34b: production route, no dead store in the loop
         #pragma unroll   // kra P-34: all loads in flight before the first wait
         for (int it_ = 0; it_ < 8; ++it_) {
             const int t = tid + 256 * it_;
             const int j = t >> 5, vq = (t & 31) << 2;
-#if G2_ARCH_938P
+#if G2_ARCH_946
+            const v4bh dv_ = *reinterpret_cast<const v4bh*>(sDo + iDo(j, vq));
+#elif G2_ARCH_938P
             const v4bh dv_ = dva[it_];
 #else
             const v4bh dv_ = g2_row_ok<M>(j, cl)
@@ -207,7 +252,9 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         for (int it_ = 0; it_ < 8; ++it_) {
             const int t = tid + 256 * it_;
             const int j = t >> 5, vq = (t & 31) << 2;
-#if G2_ARCH_938P
+#if G2_ARCH_946
+            const v4bh dv_ = *reinterpret_cast<const v4bh*>(sDo + iDo(j, vq));
+#elif G2_ARCH_938P
             const v4bh dv_ = dva[it_];
 #else
             const v4bh dv_ = g2_row_ok<M>(j, cl)
@@ -226,7 +273,23 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
                     + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4))) = dv_;
         }
         }
-        __syncthreads();
+        lds_barrier();
+#if G2_ARCH_946
+        if (p.dVn != nullptr) {
+            const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int rr = rbase + 32 * it;
+                {
+                    const v4bh v0 = {((const short*)&a_pf[it])[0], ((const short*)&a_pf[it])[1], ((const short*)&a_pf[it])[2], ((const short*)&a_pf[it])[3]};
+                    const v4bh v1 = {((const short*)&a_pf[it])[4], ((const short*)&a_pf[it])[5], ((const short*)&a_pf[it])[6], ((const short*)&a_pf[it])[7]};
+                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_)) = v0;
+                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_ + 4)) = v1;
+                }
+            }
+            lds_barrier();
+        }
+#endif
         // kra P-14: dOT (B form) from the transposed staging, 16 B per store.  dOT index of
         // element (j, v) = (j&3) + 4(v&15) + 64((j>>2)&3) + 256(j>>4) + 1024(v>>4): the 8
         // shorts of chunk c are rows j0..j0+3 at columns v0 and v0+1 -- two 8 B slab reads.
@@ -251,7 +314,13 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
 #endif
             for (int js = 0; js < 4; ++js) {                      // reduction over t
                 v4bh af;
-#if G2_ARCH_938P
+#if G2_ARCH_946
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int t = 16 * js + 4 * (l >> 4) + e;
+                    af[e] = (t >= tp && g2_row_ok<M>(t, cl)) ? sDo[iA(t, tp)] : (short)0;
+                }
+#elif G2_ARCH_938P
                 af = afa[js];
 #else
                 #pragma unroll

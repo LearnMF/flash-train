@@ -229,9 +229,24 @@ __device__ __forceinline__ float g2_vcopy(float x) {
 __device__ __forceinline__ float xsum16(float x) {     // sum over the 4 lanes sharing (l&15)
     x += __shfl_xor(x, 16, 64); x += __shfl_xor(x, 32, 64); return x;
 }
+#if G2_ARCH_946
+template <int C>
+__device__ __forceinline__ float g2_dpp_f32(float x) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), C, 0xf, 0xf, true));
+}
+#endif
 __device__ __forceinline__ float msum(float x) {        // sum over the 16 lanes sharing (l>>4)
+#if G2_ARCH_946
+    #pragma clang fp contract(off)
+    x += g2_dpp_f32<0xB1>(x);   // quad_perm:[1,0,3,2] == xor 1
+    x += g2_dpp_f32<0x4E>(x);   // quad_perm:[2,3,0,1] == xor 2
+    x += g2_dpp_f32<0x141>(x);  // row_half_mirror     == xor 4
+    x += g2_dpp_f32<0x140>(x);  // row_mirror          == xor 8
+    return x;
+#else
     x += __shfl_xor(x, 1, 64); x += __shfl_xor(x, 2, 64); x += __shfl_xor(x, 4, 64); x += __shfl_xor(x, 8, 64);
     return x;
+#endif
 }
 
 // ---------------------------------------------------------------------------
