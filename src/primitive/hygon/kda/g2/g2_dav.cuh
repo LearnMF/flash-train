@@ -27,16 +27,17 @@ struct DavParams {
     const int* ctok; const int* clen;        // varlen phase 2 (null = dense)
     int order = 0, order_m = 4;              // kra P-938o2: CTA visiting order (g2_cta_order)
     short* VnA = nullptr;                    // kra P-938va: non-null -> v_new re-emitted in A form (std order) here
+    int aqk_aform = 0;                       // gfx946 dense AqkA dedup: p.A already holds AqkA native layout
 };
 
 constexpr int kPadJ3 = 68;
 
 // VL (varlen phase 2): do / Aqk rows r >= clen read as 0 (= the zero padding; they only
 // feed MMAC operands), dA rows r >= clen are not stored.  Natives keep NT chunks.
-template <bool VL>
+template <bool VL, bool VN_AFORM = false>
 __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     // kra P-35: field-wise copy, pointers stamped global (global_* ops, not flat)
-    const DavParams p{g2_glb(p_.do_), g2_glb(p_.Vn), g2_glb(p_.A), g2_glb(p_.dA), g2_glb(p_.dVn), g2_glb(p_.dOT), g2_glb(p_.aNdo), p_.scale, p_.H, p_.NT, g2_glb(p_.ctok), g2_glb(p_.clen), p_.order, p_.order_m, g2_glb(p_.VnA)};
+    const DavParams p{g2_glb(p_.do_), g2_glb(p_.Vn), g2_glb(p_.A), g2_glb(p_.dA), g2_glb(p_.dVn), g2_glb(p_.dOT), g2_glb(p_.aNdo), p_.scale, p_.H, p_.NT, g2_glb(p_.ctok), g2_glb(p_.clen), p_.order, p_.order_m, g2_glb(p_.VnA), p_.aqk_aform};
     int i, hh;
     g2_cta_order(p.order, p.order_m, p.H, p.NT, i, hh);   // kra P-938o2
     const int tid = threadIdx.x;
@@ -50,7 +51,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     auto i1 = [](int r, int c) { return (size_t)r * kK + (c ^ ((r & 15) << 3)); };
     auto i2 = [](int v, int j) { return (size_t)v * 64 + (j ^ (((v & 15) ^ ((v >> 4) & 3)) << 2)); };
     auto iA = [](int t, int j) { return (size_t)t * 64 + (j ^ ((t & 15) << 2)); };
-    auto iDo = [](int r, int c) { return (size_t)r * 128 + (c ^ ((r & 15) << 3)); };
+    auto iDo = [](int r, int c) { return (size_t)g2_hb_idx946(r, c); };
 #elif G2_ARCH_938P
     // kra P-938v: unpadded 16 KB slab (4 CTAs per CU instead of 3) with an XOR swizzle of column bits 2..5 by the
     // row's low 4 bits in place of the +4 padding: vectors stay contiguous, the 16-row operand reads stay
@@ -90,7 +91,11 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             }
         }
         int4 a_pf[2];
-        {
+        if (!VL && p.aqk_aform) {
+            const short* ab = p.A + g2_nat_blk(i, hh, p.H, p.NT, false, 4096) + (size_t)(4 * wv) * 256 + 8 * l;
+            a_pf[0] = *reinterpret_cast<const int4*>(ab);
+            a_pf[1] = *reinterpret_cast<const int4*>(ab + 512);
+        } else {
             const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
             #pragma unroll
             for (int it = 0; it < 2; ++it) {
@@ -142,6 +147,57 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
                                                                   // pass1 [j][132] = 8448,
                                                                   // pass2 [v][68] = 8704
 
+        // ---- pass 1: dA = do @ vT, reduction over v (8 tiles), 4 j-tile outputs
+        if constexpr (VN_AFORM) {
+#if G2_ARCH_946
+            if (p.dA != nullptr) {
+                #pragma unroll
+                for (int it_ = 0; it_ < 4; ++it_) {
+                    const int t = tid + 256 * it_;
+                    const int g = t >> 6, c = t & 63;
+                    reinterpret_cast<int4*>(slab)[g * 64 + c] =
+                        *reinterpret_cast<const int4*>(p.Vn + nblk + (size_t)g * 512 + c * 8);
+                }
+            }
+            lds_barrier();
+            if (p.dA != nullptr) {
+                f4 acc[4];
+                #pragma unroll
+                for (int jt = 0; jt < 4; ++jt) acc[jt] = f4{0.f, 0.f, 0.f, 0.f};
+                const int rdo = 16 * wv + (l & 15);
+                #pragma unroll
+                for (int vp = 0; vp < 4; ++vp) {
+                    const v4bh df0 = *reinterpret_cast<const v4bh*>(sDo + iDo(rdo, 32 * vp + (l >> 4) * 4));
+                    const v4bh df1 = *reinterpret_cast<const v4bh*>(sDo + iDo(rdo, 32 * vp + 16 + (l >> 4) * 4));
+                    #pragma unroll
+                    for (int jt = 0; jt < 4; ++jt) {
+                        const v8bh_l16 vn_pair = reinterpret_cast<const v8bh_l16*>(slab)[(4 * jt + vp) * 64 + l];
+                        acc[jt] = mmac(df0, __builtin_shufflevector(vn_pair, vn_pair, 0, 1, 2, 3), acc[jt]);
+                        acc[jt] = mmac(df1, __builtin_shufflevector(vn_pair, vn_pair, 4, 5, 6, 7), acc[jt]);
+                    }
+                }
+                lds_barrier();
+                float* dAs = reinterpret_cast<float*>(slab);
+                #pragma unroll
+                for (int jt = 0; jt < 4; ++jt) {
+                    const int t = 16 * wv + (l & 15), j0 = 16 * jt + (l >> 4);
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float val = (t >= j0 + 4 * e) ? acc[jt][e] * p.scale : 0.f;
+                        dAs[iA(t, j0 + 4 * e)] = val;
+                    }
+                }
+                lds_barrier();
+                #pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int c = tid + 256 * it, t = c >> 4, j = (c & 15) * 4;
+                    if (!g2_row_ok<M>(t, cl)) continue;
+                    __builtin_nontemporal_store(*reinterpret_cast<const f4*>(dAs + iA(t, j)),
+                                                reinterpret_cast<f4*>(p.dA + g2_rm_tok(t0 + t, hh, p.H, kBT) + j));
+                }
+            }
+#endif
+        } else {
         // ---- pass 1: dA = do @ vT, reduction over v (8 tiles), 4 j-tile outputs
         // (dA == nullptr skips the pass -- bisection hook, bindings never pass null)
         if (p.dA != nullptr)
@@ -219,7 +275,72 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             }
         }
 
+        }  // VN_AFORM
+
         // ---- pass 2: dv = A^T @ do, reduction over t (4 tiles), 8 v-tile outputs.
+#if G2_ARCH_946
+        if constexpr (VN_AFORM) {
+            if (p.dVn != nullptr && p.aNdo == nullptr) {
+                lds_barrier();   // slab (dAs) consumed; sDo still holds intact do_[64][128] in g2_hb_idx946!
+                if (!VL && p.aqk_aform) {
+                    const int m_ = l & 15, q4_ = l >> 4, row_a = 16 * wv + m_;
+                    const v4bh* p0 = reinterpret_cast<const v4bh*>(&a_pf[0]);
+                    const v4bh* p1 = reinterpret_cast<const v4bh*>(&a_pf[1]);
+                    *reinterpret_cast<v4bh*>(slab + g2_vb64_idx946(row_a,  0 + 4 * q4_)) = p0[0];
+                    *reinterpret_cast<v4bh*>(slab + g2_vb64_idx946(row_a, 16 + 4 * q4_)) = p0[1];
+                    *reinterpret_cast<v4bh*>(slab + g2_vb64_idx946(row_a, 32 + 4 * q4_)) = p1[0];
+                    *reinterpret_cast<v4bh*>(slab + g2_vb64_idx946(row_a, 48 + 4 * q4_)) = p1[1];
+                } else {
+                    const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
+                    #pragma unroll
+                    for (int it = 0; it < 2; ++it) {
+                        const int rr = rbase + 32 * it;
+                        int4 av = a_pf[it];
+                        if (c8_ > rr) {
+                            av = int4{0, 0, 0, 0};
+                        } else if (c8_ + 7 > rr) {
+                            short* ap = reinterpret_cast<short*>(&av);
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) if (c8_ + e > rr) ap[e] = 0;
+                        }
+                        *reinterpret_cast<int4*>(slab + g2_vb64_idx946(rr, c8_)) = av;
+                    }
+                }
+                lds_barrier();
+                const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
+                const v8bh_l16 a01 = __builtin_hcu_ds_read_m32x16_bf16(slab + g2_vb64_idx946(mr0, 16 * wv + 8 * (l & 1)));
+                const v8bh_l16 a23 = __builtin_hcu_ds_read_m32x16_bf16(slab + g2_vb64_idx946(mr1, 16 * wv + 8 * (l & 1)));
+                const v4bh af0 = __builtin_shufflevector(a01, a01, 0, 1, 2, 3);
+                const v4bh af1 = __builtin_shufflevector(a01, a01, 4, 5, 6, 7);
+                const v4bh af2 = __builtin_shufflevector(a23, a23, 0, 1, 2, 3);
+                const v4bh af3 = __builtin_shufflevector(a23, a23, 4, 5, 6, 7);
+                #pragma unroll
+                for (int vt = 0; vt < 8; ++vt) {
+                    const v8bh_l16 d01 = __builtin_hcu_ds_read_m32x16_bf16(sDo + g2_hb_idx946(mr0, 16 * vt + 8 * (l & 1)));
+                    const v8bh_l16 d23 = __builtin_hcu_ds_read_m32x16_bf16(sDo + g2_hb_idx946(mr1, 16 * vt + 8 * (l & 1)));
+                    const v4bh b0 = __builtin_shufflevector(d01, d01, 0, 1, 2, 3);
+                    const v4bh b1 = __builtin_shufflevector(d01, d01, 4, 5, 6, 7);
+                    const v4bh b2 = __builtin_shufflevector(d23, d23, 0, 1, 2, 3);
+                    const v4bh b3 = __builtin_shufflevector(d23, d23, 4, 5, 6, 7);
+                    if ((vt >> 1) == wv) {
+                        short* dot_p = p.dOT + nblk + (size_t)vt * 1024 + 4 * l;
+                        __builtin_nontemporal_store(b0, reinterpret_cast<v4bh*>(dot_p));
+                        __builtin_nontemporal_store(b1, reinterpret_cast<v4bh*>(dot_p + 256));
+                        __builtin_nontemporal_store(b2, reinterpret_cast<v4bh*>(dot_p + 512));
+                        __builtin_nontemporal_store(b3, reinterpret_cast<v4bh*>(dot_p + 768));
+                    }
+                    f4 acc = f4{0.f, 0.f, 0.f, 0.f};
+                    acc = mmac(af0, b0, acc);
+                    acc = mmac(af1, b1, acc);
+                    acc = mmac(af2, b2, acc);
+                    acc = mmac(af3, b3, acc);
+                    const v4bh x = g2_pack4_bf(acc[0], acc[1], acc[2], acc[3]);
+                    __builtin_nontemporal_store(x, reinterpret_cast<v4bh*>(p.dVn + nblk + (size_t)(vt + 8 * wv) * 256 + l * 4));
+                }
+                return;
+            }
+        }
+#endif
         // doT[v][t] staged transposed; A^T fragments are gathered straight from the
         // row-major Aqk (4 scalar loads per lane, L1-hot) with the causal zeroing --
         // FLA's upper-triangle garbage must not leak in.
@@ -276,15 +397,22 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         lds_barrier();
 #if G2_ARCH_946
         if (p.dVn != nullptr) {
-            const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
-            #pragma unroll
-            for (int it = 0; it < 2; ++it) {
-                const int rr = rbase + 32 * it;
-                {
-                    const v4bh v0 = {((const short*)&a_pf[it])[0], ((const short*)&a_pf[it])[1], ((const short*)&a_pf[it])[2], ((const short*)&a_pf[it])[3]};
-                    const v4bh v1 = {((const short*)&a_pf[it])[4], ((const short*)&a_pf[it])[5], ((const short*)&a_pf[it])[6], ((const short*)&a_pf[it])[7]};
-                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_)) = v0;
-                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_ + 4)) = v1;
+            if (!VL && p.aqk_aform) {
+                const int m_ = l & 15, q4_ = l >> 4, row_a = 16 * wv + m_;
+                const v4bh* p0 = reinterpret_cast<const v4bh*>(&a_pf[0]);
+                const v4bh* p1 = reinterpret_cast<const v4bh*>(&a_pf[1]);
+                *reinterpret_cast<v4bh*>(sDo + iA(row_a,  0 + 4 * q4_)) = p0[0];
+                *reinterpret_cast<v4bh*>(sDo + iA(row_a, 16 + 4 * q4_)) = p0[1];
+                *reinterpret_cast<v4bh*>(sDo + iA(row_a, 32 + 4 * q4_)) = p1[0];
+                *reinterpret_cast<v4bh*>(sDo + iA(row_a, 48 + 4 * q4_)) = p1[1];
+            } else {
+                const int rbase = tid >> 3, c8_ = (tid & 7) * 8;
+                #pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    const int rr = rbase + 32 * it;
+                    const v4bh* ap = reinterpret_cast<const v4bh*>(&a_pf[it]);
+                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_)) = ap[0];
+                    *reinterpret_cast<v4bh*>(sDo + iA(rr, c8_ + 4)) = ap[1];
                 }
             }
             lds_barrier();
@@ -339,9 +467,13 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             }
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) {                       // C-form: vec store
+#if G2_ARCH_946
+                const v4bh x = g2_pack4_bf(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3]);
+#else
                 v4bh x;
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) x[e] = bf_rne(acc[vt][e]);
+#endif
                 *reinterpret_cast<v4bh*>(p.dVn + nblk + (size_t)(vt + 8 * wv) * 256 + l * 4) = x;
             }
         }
@@ -370,5 +502,69 @@ extern "C" int g2_dav(const void* do_, const void* Vn, const void* A,
         hipLaunchKernelGGL(g2::g2_dav_kernel<true>, dim3(T / 64, H), dim3(256), lds_extra, s, p);
     else
         hipLaunchKernelGGL(g2::g2_dav_kernel<false>, dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int g2_dav_aform(const void* do_, const void* Vn, const void* A,
+                            void* dA, void* dVn, void* dOT, void* aNdo, double scale,
+                            int B, int T, int H, const int* ctok, const int* clen,
+                            hipStream_t s) {
+    if (!g2::g2_cur_gfx946()) return -1;
+    if (B != 1 || T % 64 || ((ctok == nullptr) != (clen == nullptr))) return -1;
+    g2::DavParams p{(const short*)do_, (const short*)Vn, (const short*)A,
+                    (float*)dA, (short*)dVn, (short*)dOT, (short*)aNdo,
+                    (float)scale, H, T / 64, ctok, clen};
+    p.VnA = nullptr;
+    const int lds_extra = (int)g2::g2_env_long("KDA_G2_DAV_LDS_EXTRA", 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_DAV_ORDER", g2::g2_cur_gfx938() && H % 64 == 0 ? 2 : 0);
+    p.order_m = (int)g2::g2_env_long("KDA_G2_DAV_ORDER_M", 4);
+    if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
+    if (ctok)
+        hipLaunchKernelGGL((g2::g2_dav_kernel<true, true>), dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    else
+        hipLaunchKernelGGL((g2::g2_dav_kernel<false, true>), dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int g2_dav2(const void* do_, const void* Vn, const void* A,
+                       void* dA, void* dVn, void* dOT, void* aNdo, double scale,
+                       int B, int T, int H, const int* ctok, const int* clen,
+                       void* VnA, int aqk_aform, hipStream_t s) {
+    if (B != 1 || T % 64 || ((ctok == nullptr) != (clen == nullptr))) return -1;
+    g2::DavParams p{(const short*)do_, (const short*)Vn, (const short*)A,
+                    (float*)dA, (short*)dVn, (short*)dOT, (short*)aNdo,
+                    (float)scale, H, T / 64, ctok, clen};
+    p.VnA = (short*)VnA;
+    p.aqk_aform = aqk_aform;
+    const int lds_extra = (int)g2::g2_env_long("KDA_G2_DAV_LDS_EXTRA", 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_DAV_ORDER", g2::g2_cur_gfx938() && H % 64 == 0 ? 2 : 0);
+    p.order_m = (int)g2::g2_env_long("KDA_G2_DAV_ORDER_M", 4);
+    if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
+    if (ctok)
+        hipLaunchKernelGGL(g2::g2_dav_kernel<true>, dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    else
+        hipLaunchKernelGGL(g2::g2_dav_kernel<false>, dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    return (int)hipGetLastError();
+}
+
+extern "C" int g2_dav_aform2(const void* do_, const void* Vn, const void* A,
+                             void* dA, void* dVn, void* dOT, void* aNdo, double scale,
+                             int B, int T, int H, const int* ctok, const int* clen,
+                             int aqk_aform, hipStream_t s) {
+    if (!g2::g2_cur_gfx946()) return -1;
+    if (B != 1 || T % 64 || ((ctok == nullptr) != (clen == nullptr))) return -1;
+    g2::DavParams p{(const short*)do_, (const short*)Vn, (const short*)A,
+                    (float*)dA, (short*)dVn, (short*)dOT, (short*)aNdo,
+                    (float)scale, H, T / 64, ctok, clen};
+    p.VnA = nullptr;
+    p.aqk_aform = aqk_aform;
+    const int lds_extra = (int)g2::g2_env_long("KDA_G2_DAV_LDS_EXTRA", 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_DAV_ORDER", g2::g2_cur_gfx938() && H % 64 == 0 ? 2 : 0);
+    p.order_m = (int)g2::g2_env_long("KDA_G2_DAV_ORDER_M", 4);
+    if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
+    if (ctok)
+        hipLaunchKernelGGL((g2::g2_dav_kernel<true, true>), dim3(T / 64, H), dim3(256), lds_extra, s, p);
+    else
+        hipLaunchKernelGGL((g2::g2_dav_kernel<false, true>), dim3(T / 64, H), dim3(256), lds_extra, s, p);
     return (int)hipGetLastError();
 }

@@ -54,6 +54,17 @@ int g2_kda_gn_all(const float* g, const int* ctok, const int* clen, int H, int N
                   int kp, hipStream_t s);  // kra P-99: to_gn (+ to_gn + exp2 | + gn_kp) in one pass
 int g2_gn_kp(float* raw, float* gp, float* gnat, long n, hipStream_t s);                  // kra P-61e
 int g2_kp_relayout(void* kn, long kn_elems, float* gn, long gn_elems, void* un, hipStream_t s);   // kra P-61e, P-62
+int g2_wu_fg_946(const void* k, const void* v, const void* q, const void* beta,
+                 const void* A, const void* g_raw, const void* A_log, const void* dt_bias,
+                 void* g_out, void* gn_raw, void* gn, void* gn_nat,
+                 double lower_bound, double scale,
+                 void* Wb, void* KgA, void* Qn, void* kgB,
+                 int B, int T, int H, const int* ctok, const int* clen,
+                 const void* hbn, void* vn_out, int vn_aform, hipStream_t s);
+int g2_dav_aform2(const void* do_, const void* Vn, const void* A, void* dA, void* dVn, void* dOT, void* aNdo,
+                  double scale, int B, int T, int H, const int* ctok, const int* clen, int aqk_aform, hipStream_t s);
+int g2_dav2(const void* do_, const void* Vn, const void* A, void* dA, void* dVn, void* dOT, void* aNdo, double scale,
+            int B, int T, int H, const int* ctok, const int* clen, void* VnA, int aqk_aform, hipStream_t s);
 int g2_wu(const void* k, const void* v, const void* q, const void* beta, const void* A, const void* g, void* Wn,
           void* Wb, void* Un, void* KgA, void* Kn, void* Qn, void* kgB, void* vB, int B, int T, int H, const int* ctok,
           const int* clen, const void* hbn, void* vn_out, hipStream_t s);  // kra P-82: + hbn / vn_out
@@ -278,6 +289,10 @@ inline bool g2FusedPrep946(const Shape& shape) {
     return true;
 }
 
+inline bool g2AqkAform946(const Shape& shape) {
+    return g2FusedPrep946(shape) && shape.isDense() && ((Sizes(shape).T & 63) == 0);
+}
+
 struct Tables {
     int* ctok = nullptr;
     int* clen = nullptr;
@@ -318,7 +333,7 @@ ForwardLayout layoutForward(const Shape& shape, void* base, std::uint64_t* used)
     L.Kn                    = w == nullptr ? nullptr : w + pw;
     L.Un                    = w == nullptr ? nullptr : w + 2 * pw;
     L.QgA                   = w == nullptr ? nullptr : w + 3 * pw;
-    L.AqkA = a.take(z.CH * 4096 * 2);
+    L.AqkA = g2AqkAform946(shape) ? nullptr : a.take(z.CH * 4096 * 2);
     L.R    = g2FusedPrep946(shape) ? nullptr : a.take(z.CH * 5120 * 4);
     L.Gn   = a.take(z.CH * 128 * 4);
     if (shape.cp_phase != 0) { L.Uz = a.take(blk); }  // every CP phase: one workspace for all of them
@@ -436,8 +451,9 @@ void forward(const Shape& shape, const ForwardArgs& p, void* workspace, FTrainSt
         // kra P-94: without in-kernel l2norm the prep reads the (already normalized) q / k as qn / kn.
         const bool l2 = shape.l2norm_qk;
         check(g2_fwd_prep_l2n(p.q, p.k, p.v, p.g, shape.gate_in_kernel ? p.a_log : nullptr,
-                              shape.gate_in_kernel ? p.dt_bias : nullptr, p.beta, L.Wn, L.Kn, L.Un, L.QgA, L.AqkA,
-                              p.aqk, p.akk, l2 ? p.q_rstd : nullptr, l2 ? p.k_rstd : nullptr, L.Gn, L.R, p.o,
+                              shape.gate_in_kernel ? p.dt_bias : nullptr, p.beta, L.Wn, L.Kn, L.Un, L.QgA,
+                              g2AqkAform946(shape) ? p.aqk : L.AqkA, g2AqkAform946(shape) ? nullptr : p.aqk,
+                              p.akk, l2 ? p.q_rstd : nullptr, l2 ? p.k_rstd : nullptr, L.Gn, L.R, p.o,
                               shape.gate_in_kernel ? p.lower_bound : 0.0, kRcpLn2, shape.gate_in_kernel ? 1 : 0,
                               p.scale, H, NT, L.tab.ctok, L.tab.clen, l2 ? p.qn : nullptr, l2 ? p.kn : nullptr,
                               l2 ? 1 : 0, stream),
@@ -474,7 +490,7 @@ void forward(const Shape& shape, const ForwardArgs& p, void* workspace, FTrainSt
         un = L.Uz;
     }
     void* ob = shape.stateOnly() ? nullptr : p.o;
-    check(g2_fwd_h_v8o2(L.Wn, L.Kn, un, L.Gn, L.QgA, L.AqkA, nullptr, ob, p.state_vn, hbn, p.state_anv, p.scale, 1,
+    check(g2_fwd_h_v8o2(L.Wn, L.Kn, un, L.Gn, L.QgA, g2AqkAform946(shape) ? p.aqk : L.AqkA, nullptr, ob, p.state_vn, hbn, p.state_anv, p.scale, 1,
                        NT * 64, H, L.tab.seg, nseg, L.tab.ctok, L.tab.clen, nullptr, shape.withM() ? nullptr : p.initial_state, p.final_state,
                        shape.withM() ? p.initial_state : nullptr,
                        shape.withM() ? static_cast<float*>(p.final_state) + z.H * 128 * 128 : nullptr, stream),
@@ -526,25 +542,39 @@ void backward(const Shape& shape, const BackwardArgs& p, void* workspace, FTrain
     const bool vna = !kept && g2Vna();
     const bool kp  = g2KpLayout(H);
     if (!reuse) {
-    check(g2_head_gate2(p.g, shape.gate_in_kernel ? p.a_log : nullptr, shape.gate_in_kernel ? p.dt_bias : nullptr, L.g,
-                        p.lower_bound, kRcpLn2, shape.gate_in_kernel ? 1 : 0, NT, H, ctok, clen,
-                        L.GnRaw, L.Gn, kp ? L.GnNat : nullptr, kp ? 1 : 0, stream),
-          "gate");
-    // R5 keep-state: the forward handed over the B2 state -> wu skips Wn/Un/Kn (fwd_h_bn's inputs
-    // only) and the bN recompute does not run.  kra P-82 saved-h: the forward handed over h only ->
-    // wu also skips Wn/Un/Kn and forms v_new = bf_rne(u - W h) into Vn; no recompute either.
-    check(g2_wu(kn, p.v, qn, p.beta, p.akk, L.g, p1 ? L.Wn : nullptr, L.Wb, p1 ? L.Un : nullptr, L.KgA,
-                p1 ? L.Kn : nullptr, L.Qn, L.kgB, nullptr /* kra P-17: no vB */, 1, NT * 64, H, ctok, clen,
-                hsave ? p.saved_h : nullptr, hsave ? L.Vn : nullptr, stream),
-          "wu");
+    const bool fg_wu = g2CurGfx946() && hsave && shape.gate_in_kernel && !p1;
+    const bool wu_vna = fg_wu && vna;
+    if (fg_wu) {
+        check(g2_wu_fg_946(kn, p.v, qn, p.beta, p.akk, p.g, p.a_log, p.dt_bias, L.g,
+                           L.GnRaw, L.Gn, kp ? L.GnNat : nullptr, p.lower_bound, kRcpLn2,
+                           L.Wb, L.KgA, L.Qn, L.kgB, 1, NT * 64, H, ctok, clen,
+                           p.saved_h, L.Vn, wu_vna ? 1 : 0, stream),
+              "wu_fg");
+    } else {
+        check(g2_head_gate2(p.g, shape.gate_in_kernel ? p.a_log : nullptr, shape.gate_in_kernel ? p.dt_bias : nullptr, L.g,
+                            p.lower_bound, kRcpLn2, shape.gate_in_kernel ? 1 : 0, NT, H, ctok, clen,
+                            L.GnRaw, L.Gn, kp ? L.GnNat : nullptr, kp ? 1 : 0, stream),
+              "gate");
+        check(g2_wu(kn, p.v, qn, p.beta, p.akk, L.g, p1 ? L.Wn : nullptr, L.Wb, p1 ? L.Un : nullptr, L.KgA,
+                    p1 ? L.Kn : nullptr, L.Qn, L.kgB, nullptr /* kra P-17: no vB */, 1, NT * 64, H, ctok, clen,
+                    hsave ? p.saved_h : nullptr, hsave ? L.Vn : nullptr, stream),
+              "wu");
+    }
     if (p1) {
         check(g2_fwd_h_v8o(L.Wn, L.Kn, L.Un, kp ? L.GnNat : L.Gn, nullptr, nullptr, nullptr, nullptr, L.Vn, L.HbN, nullptr, 1.f, 1,
                            NT * 64, H, L.tab.seg, nseg, nullptr, nullptr, L.GnRaw, p.initial_state, nullptr, stream),
               "fwd_h_bn");
     }
-    check(g2_dav(p.d_o, Vn, p.aqk, dA, L.dVn, L.dOT, nullptr /* kra P-20: no aN_do */, p.scale, 1, NT * 64, H,
-                 ctok, clen, vna ? const_cast<void*>(Vn) : nullptr, stream),
-          "dav");
+    const int aqk_af_b = g2AqkAform946(shape) ? 1 : 0;
+    if (wu_vna) {
+        check(g2_dav_aform2(p.d_o, Vn, p.aqk, dA, L.dVn, L.dOT, nullptr /* kra P-20: no aN_do */, p.scale, 1, NT * 64, H,
+                            ctok, clen, aqk_af_b, stream),
+              "dav");
+    } else {
+        check(g2_dav2(p.d_o, Vn, p.aqk, dA, L.dVn, L.dOT, nullptr /* kra P-20: no aN_do */, p.scale, 1, NT * 64, H,
+                      ctok, clen, vna ? const_cast<void*>(Vn) : nullptr, aqk_af_b, stream),
+              "dav");
+    }
     }  // !reuse
     if (shape.prepOnly()) { return; }  // no other rank reads this rank's dh0
     // kra P-938cp2 (gfx938): the summary pass needs dh0 only -- without its hand-offs to wy the recurrence takes

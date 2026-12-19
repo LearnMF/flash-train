@@ -230,6 +230,70 @@ __device__ __forceinline__ short bfr(float x) { return bf_rne(x); }
 __device__ __forceinline__ float bf2f(short s) { return __uint_as_float(((uint32_t)(unsigned short)s) << 16); }
 // P3's output-column permutation: lane index n reads source column 4*(n&3) + (n>>2).
 __device__ __forceinline__ int pi16(int n) { return 4 * (n & 3) + (n >> 2); }
+#if G2_ARCH_946
+// Transpose a 16x16 bf16 MMAC C-fragment (lane (q4,m) holds row m, cols {q4, q4+4, q4+8, q4+12})
+// into contiguous row-major quads: lane (q4,m) holds row m, cols {4*g_col .. 4*g_col+3}
+// where g_col = ((q4 & 1) << 1) | (q4 >> 1) (q4=0->0, 1->2, 2->1, 3->3).
+__device__ __forceinline__ v4bh g2_cfrag_to_row4_946(v4bh x) {
+    typedef uint32_t v2u_946 __attribute__((ext_vector_type(2)));
+    union { v4bh v; uint32_t u[2]; } in_, out_;
+    in_.v = x;
+    const v2u_946 s = __builtin_hcu_permlane16_swap_b32(in_.u[0], in_.u[1], true, true);
+    const uint32_t lo = __builtin_amdgcn_perm(s[1], s[0], 0x05040100u);
+    const uint32_t hi = __builtin_amdgcn_perm(s[1], s[0], 0x07060302u);
+    const v2u_946 t = __builtin_hcu_permlane32_swap_b32(lo, hi, true, true);
+    out_.u[0] = t[0];
+    out_.u[1] = t[1];
+    return out_.v;
+}
+__device__ __forceinline__ int g2_cfrag_gcol_946(int q4) {
+    return ((q4 & 1) << 1) | (q4 >> 1);
+}
+// Exact 4-inst inverse of g2_cfrag_to_row4_946: lane (q4, m) holding row m cols {4*gcol..4*gcol+3}
+// -> C-fragment layout holding row m cols {q4, q4+4, q4+8, q4+12}.
+__device__ __forceinline__ v4bh g2_row4_to_cfrag_946(v4bh x) {
+    typedef uint32_t v2u_946 __attribute__((ext_vector_type(2)));
+    union { v4bh v; uint32_t u[2]; } in_, out_;
+    in_.v = x;
+    const v2u_946 s = __builtin_hcu_permlane32_swap_b32(in_.u[0], in_.u[1], true, true);
+    const uint32_t lo = __builtin_amdgcn_perm(s[1], s[0], 0x05040100u);
+    const uint32_t hi = __builtin_amdgcn_perm(s[1], s[0], 0x07060302u);
+    const v2u_946 t = __builtin_hcu_permlane16_swap_b32(lo, hi, true, true);
+    out_.u[0] = t[0];
+    out_.u[1] = t[1];
+    return out_.v;
+}
+// Source row index for __builtin_hcu_ds_read_m32x16_bf16 (tile pair jp = 0 -> rows 0..31, jp = 1 -> rows 32..63).
+__device__ __forceinline__ int g2_mls_row946(int l, int jp) {
+    const int o = l & 14, g = l >> 4;
+    const int ie = (o & 2) ? 4 + (o >> 2) : (o >> 2);
+    return 16 * (2 * jp + (ie >> 2)) + 4 * g + (ie & 3);
+}
+// 64-bank conflict-free 16B-granule XOR swizzle for [BV][128] bf16 (hB / dhB):
+// 0.00% conflict on GEMM1 ds_read_b64 AND on bN_emit ds_read_m32x16_bf16.
+__device__ __forceinline__ int g2_hb_idx946(int r, int c) {
+    const int rot = ((r & 7) << 1) | ((r >> 3) & 1);
+    return (r << 7) | ((((c >> 3) ^ rot) & 15) << 3) | (c & 7);
+}
+// 64-bank conflict-free row-major [64][BV] bf16 (vB) layouts for ds_write_b64 + ds_read_m32x16_bf16:
+__device__ __forceinline__ int g2_vb16_idx946(int t, int v) {
+    return (t << 4) | v;
+}
+__device__ __forceinline__ int g2_vb32_idx946(int t, int v) {
+    const int x = ((((t >> 1) ^ (t >> 2)) & 1) << 1) | ((t >> 3) & 1);
+    return (t << 5) | ((((v >> 3) ^ x) & 3) << 3) | (v & 7);
+}
+__device__ __forceinline__ int g2_vb64_idx946(int t, int v) {
+    const int x = (((t >> 1) & 3) << 1) | ((t >> 3) & 1);
+    return (t << 6) | ((((v >> 3) ^ x) & 7) << 3) | (v & 7);
+}
+template <int BV>
+__device__ __forceinline__ int g2_vb_idx946(int t, int v) {
+    if constexpr (BV == 16) return g2_vb16_idx946(t, v);
+    else if constexpr (BV == 32) return g2_vb32_idx946(t, v);
+    else return g2_vb64_idx946(t, v);
+}
+#endif
 // kra P-52: opaque register copy (ends the source's live range at this point; value unchanged)
 __device__ __forceinline__ float g2_vcopy(float x) {
     float y;
@@ -237,7 +301,18 @@ __device__ __forceinline__ float g2_vcopy(float x) {
     return y;
 }
 __device__ __forceinline__ float xsum16(float x) {     // sum over the 4 lanes sharing (l&15)
+#if G2_ARCH_946
+    #pragma clang fp contract(off)
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+    {
+        typedef uint32_t v2u_946 __attribute__((ext_vector_type(2)));
+        const uint32_t u = __float_as_uint(x);
+        const v2u_946 t = __builtin_hcu_permlane32_swap_b32(u, u, false, false);
+        return __uint_as_float(t[0]) + __uint_as_float(t[1]);
+    }
+#else
     x += __shfl_xor(x, 16, 64); x += __shfl_xor(x, 32, 64); return x;
+#endif
 }
 #if G2_ARCH_946
 template <int C>
@@ -394,11 +469,11 @@ __device__ __forceinline__ size_t g2_nat_blk(int i, int hh, int H, int NT,
 template <int M> using g2_mode = std::integral_constant<int, M>;
 template <int VL>
 __device__ __forceinline__ long g2_row_tok(const int* ctok, int i) {
-    return VL ? (long)ctok[i] : (long)i * 64;
+    return VL ? (long)__builtin_amdgcn_readfirstlane(ctok[i]) : (long)i * 64;
 }
 template <int VL>
 __device__ __forceinline__ int g2_row_len(const int* clen, int i) {
-    return VL ? clen[i] : 64;
+    return VL ? __builtin_amdgcn_readfirstlane(clen[i]) : 64;
 }
 template <int M>
 __device__ __forceinline__ bool g2_row_ok(int r, int len) {
