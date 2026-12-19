@@ -73,7 +73,15 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
     __shared__ float sBlk[8 * 64];                     // phase-A block totals
     __shared__ float sDDt[8 * 64];                     // per-(colhalf,warp) ddt partials
     const int cl = g2_row_len<VL>(p.clen, i);
-    // varlen: ONE uniform branch per CTA -- full chunks run the unmasked body (M=1)
+    if constexpr (VL) {
+        if (cl == 0) {
+            if (!p.gate_none) {
+                if (tid < kK) p.ddt_part[((size_t)(hh * kK + tid)) * p.NT + i] = 0.f;
+                if (tid == 0) p.dA_part[(size_t)hh * p.NT + i] = 0.f;
+            }
+            return;
+        }
+    }
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
     // kra P-938sa (gfx938): chunk-row accesses as a CTA-uniform base (SGPRs) + a 32-bit byte offset, so the compiler
@@ -338,8 +346,14 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             float s = 0.f;
             #pragma unroll
             for (int j = 0; j < 8; ++j) s += sDA[j * 64 + tid];
+#if G2_ARCH_946
+            s += __shfl_xor(s, 32, 64);
+            s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x401F));
+            s = msum(s);
+#else
             #pragma unroll
-            for (int off = 32; off > 0; off >>= 1) s += __shfl_xor(s, off, 64);   // a + b == b + a: lanes agree
+            for (int off = 32; off > 0; off >>= 1) s += __shfl_xor(s, off, 64);
+#endif   // a + b == b + a: lanes agree
             if (tid == 0) p.dA_part[(size_t)hh * p.NT + i] = s;
         }
 #else
@@ -648,6 +662,20 @@ __global__ void g2_bwd_tail_reduce_kernel(TailParams p) {
         const float* ptr = p.ddt_part + (size_t)(hh * kK + tid) * NT;
         float s = 0.f, c = 0.f;                        // compensated (NT adds)
         int i = 0;
+#if G2_ARCH_946
+        if ((reinterpret_cast<uintptr_t>(ptr) & 15) == 0) {
+            for (; i + 8 <= NT; i += 8) {
+                const float4 v0 = *reinterpret_cast<const float4*>(ptr + i);
+                const float4 v1 = *reinterpret_cast<const float4*>(ptr + i + 4);
+                const float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float y = v[u] - c, tt = s + y;
+                    c = (tt - s) - y;  s = tt;
+                }
+            }
+        }
+#endif
         for (; i + 8 <= NT; i += 8) {
             float v[8];
             #pragma unroll

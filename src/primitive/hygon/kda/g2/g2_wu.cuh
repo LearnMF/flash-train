@@ -153,7 +153,7 @@ __device__ __forceinline__ int wu_nat(int j, int v) {
 template <bool L16 = false>
 __device__ __forceinline__ int wu_slab_col(int r, int j) {
 #if G2_ARCH_946
-    const int h = (r & 15) ^ ((r >> 4) & 7);
+    const int h = (r & 15) ^ (((r >> 4) & 3) << 2) ^ ((r >> 6) & 1);
     return ((((j >> 2) ^ h) & 15) << 2) | (j & 3);
 #else
     const int h = L16 ? ((r & 15) ^ (((r >> 4) & 3) << 2)) : (((r >> 4) & 7) << 1);
@@ -161,7 +161,13 @@ __device__ __forceinline__ int wu_slab_col(int r, int j) {
 #endif
 }
 __device__ __forceinline__ int wu_tile_idx(int e) {
+#if G2_ARCH_946
+    const int g = e >> 2;
+    const int s = (((e >> 10) & 3) | (((e >> 12) & 1) << 4)) ^ ((e >> 6) & 3);
+    return ((g ^ s) << 2) | (e & 3);
+#else
     return (((e >> 2) ^ ((e >> 10) & 7) ^ ((e >> 6) & 3)) << 2) | (e & 3);
+#endif
 }
 #else
 template <bool L16 = false>
@@ -233,7 +239,7 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
     __shared__ __align__(16) short sA[kBT * kPadA];
 #endif
     const int cl = g2_row_len<VL>(p.clen, i);
-    // varlen: ONE uniform branch per CTA -- full chunks run the unmasked body (M=1)
+    if constexpr (VL) if (cl == 0) return;
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
         const size_t rstride = (size_t)p.H * kK;           // [B,T,H,128] row stride
@@ -674,6 +680,247 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
     });
 }
 
+
+#if G2_ARCH_946
+__device__ __forceinline__ void wu_emit16_nt(short* dst, const short* tile, int tid) {
+    for (int t = tid; t < 1024; t += 256) {
+        const int o0 = 512 * (t >> 6) + 4 * (t & 63);
+        st16x2_nt(dst + 8 * (size_t)t, *reinterpret_cast<const v4bh*>(tile + wu_tile_idx(o0)),
+                  *reinterpret_cast<const v4bh*>(tile + wu_tile_idx(o0 + 256)));
+    }
+}
+#endif
+
+template <bool VL>
+__global__ void __launch_bounds__(256) g2_wu_946_4cta_kernel(WuParams p_) {
+#if G2_ARCH_946
+    const WuParams p{g2_glb(p_.k), g2_glb(p_.v), g2_glb(p_.q), g2_glb(p_.beta), g2_glb(p_.A), g2_glb(p_.g),
+                     g2_glb(p_.Wn), g2_glb(p_.Wb), g2_glb(p_.Un), g2_glb(p_.KgA), g2_glb(p_.Kn), g2_glb(p_.Qn),
+                     g2_glb(p_.kgB), g2_glb(p_.vB), p_.H, p_.NT, g2_glb(p_.ctok), g2_glb(p_.clen),
+                     p_.stop, p_.kp, g2_glb(p_.HbN), g2_glb(p_.VnOut), p_.order, p_.order_m};
+    const int L_ = blockIdx.y * gridDim.x + blockIdx.x;
+    int hh, i;
+    if (p_.order == 0) { hh = (int)blockIdx.y; i = (int)blockIdx.x; }
+    else if (p_.order == 3) {
+        const int M_ = p_.order_m, r_ = L_ / M_;
+        hh = (r_ / p_.NT) * M_ + L_ % M_; i = r_ % p_.NT;
+    } else { hh = L_ % p_.H; i = p_.order == 1 ? L_ / p_.H : (L_ / p_.H + hh) % p_.NT; }
+    const int tid = threadIdx.x;
+    const int wv = __builtin_amdgcn_readfirstlane(tid >> 6), l = tid & 63;
+    const int m = l & 15, q4 = l >> 4;
+    __shared__ __align__(16) short wu_lds[16384];   // 32,768 B exact -> 4 CTAs/CU on 128 KB LDS!
+    short* const slab = wu_lds;                     // [0..8191]     (16,384 B)
+    short* const tile_qn = wu_lds + 8192;           // [8192..16383] (16,384 B)
+    const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) if (cl == 0) return;
+
+    g2_vl_dispatch<VL>(cl, [&](auto mode_) {
+        constexpr int M = decltype(mode_)::value;
+        const size_t rstride = (size_t)p.H * kK;
+        const long tok0 = g2_row_tok<VL>(p.ctok, i);
+        const size_t sbase = ((size_t)tok0 * p.H + hh) * kK;
+        const uint32_t rs32 = (uint32_t)p.H * kK;
+        auto wa = [&](auto* base, int j, int vq_) {
+            using E = std::remove_pointer_t<decltype(base)>;
+            if constexpr (M == 2) return base + sbase + (size_t)j * rstride + vq_;
+            else return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base + sbase)
+                                             + (uint32_t)((uint32_t)j * rs32 + (uint32_t)vq_) * (uint32_t)sizeof(E));
+        };
+        const size_t nblk  = g2_nat_blk(i, hh, p.H, p.NT, false, 8192);
+        const size_t nblk3 = g2_nat_blk(i, hh, p.H, 0, true, 8192);
+        const int vq = (tid & 31) << 2;
+        const int j0 = tid >> 5;
+
+        v4bh aF[4];
+        {
+            const int r = 16 * wv + m;
+            const size_t ab = g2_rm_tok(tok0 + r, hh, p.H, kBT);
+            const bool rok = g2_row_ok<M>(r, cl);
+            #pragma unroll
+            for (int js = 0; js < 4; ++js)
+                aF[js] = rok ? *reinterpret_cast<const v4bh*>(p.A + ab + 16 * js + q4 * 4) : v4bh{0, 0, 0, 0};
+        }
+        const f4 gl_reg = ld16f(wa(p.g, g2_row_g<M>(kBT - 1, cl), vq));
+        const float* const beta_base = p.beta + (size_t)tok0 * p.H + hh;
+
+        // Phase 1 (2x4 sub-batches -> <= 128 VGPR = TRUE 4 CTAs/CU on 128 KB LDS!):
+        // Cached 8B stores on kgB & KgA (avoids 2x NT write amplification = -420 MB WrMB!)
+        float br[8];
+        auto ibn_of = [](int j, int vq_) -> int {
+            return (j & 3) + 4 * (vq_ & 15) + 64 * ((j >> 2) & 3) + 256 * (j >> 4) + 1024 * (vq_ >> 4);
+        };
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            v4bh kgr[4], qgr[4];
+            f4 gfr[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int it = 4 * half + s;
+                const int j = j0 + 8 * it;
+                const bool ok = g2_row_ok<M>(j, cl);
+                kgr[s] = ok ? *reinterpret_cast<const v4bh*>(wa(p.k, j, vq)) : v4bh{0, 0, 0, 0};
+                qgr[s] = ok ? *reinterpret_cast<const v4bh*>(wa(p.q, j, vq)) : v4bh{0, 0, 0, 0};
+                gfr[s] = ld16f(wa(p.g, g2_row_g<M>(j, cl), vq));
+                br[it] = ok ? beta_base[(size_t)j * p.H] : 0.f;
+            }
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int it = 4 * half + s;
+                const int j = j0 + 8 * it;
+                const v4bh kv = kgr[s], qv = qgr[s];
+                const f4 gf = gfr[s];
+                const float b = br[it];
+                f4 eg;
+                #pragma unroll
+                for (int dv = 0; dv < 4; ++dv) eg[dv] = __builtin_amdgcn_exp2f(gf[dv]);
+                #pragma unroll
+                for (int dv = 0; dv < 4; ++dv) {
+                    const int vv = vq + dv;
+                    const int sr = 16 * (vv >> 4) + pi16(vv & 15);
+                    slab[(size_t)sr * 64 + wu_slab_col<true>(sr, j)] = bf_rne(bf2f(kv[dv]) * b * eg[dv]);
+                }
+                const v4bh gv = g2_pack4_bf(bf2f(kv[0]) * eg[0], bf2f(kv[1]) * eg[1],
+                                            bf2f(kv[2]) * eg[2], bf2f(kv[3]) * eg[3]);
+                const v4bh gkv = g2_pack4_bf(
+                    bf2f(kv[0]) * __builtin_amdgcn_exp2f(gl_reg[0] - gf[0]),
+                    bf2f(kv[1]) * __builtin_amdgcn_exp2f(gl_reg[1] - gf[1]),
+                    bf2f(kv[2]) * __builtin_amdgcn_exp2f(gl_reg[2] - gf[2]),
+                    bf2f(kv[3]) * __builtin_amdgcn_exp2f(gl_reg[3] - gf[3]));
+                const v4bh qbf = g2_pack4_bf(bf2f(qv[0]) * eg[0], bf2f(qv[1]) * eg[1],
+                                             bf2f(qv[2]) * eg[2], bf2f(qv[3]) * eg[3]);
+                *reinterpret_cast<v4bh*>(p.kgB + wu_vb_quad(j, vq, nblk3)) = gv;
+                *reinterpret_cast<v4bh*>(p.KgA + nat16(nblk + (size_t)(4 * (j & 15)
+                    + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4)))) = gkv;
+                const int ib = ibn_of(j, vq);
+                #pragma unroll
+                for (int dv = 0; dv < 4; ++dv) tile_qn[wu_tile_idx(ib + 4 * dv)] = qbf[dv];
+            }
+        }
+        lds_barrier();
+
+        // Emit Qn from tile_qn + prefetch p.v for Phase 2 + run w-MMAC from slab!
+        wu_emit16_nt(p.Qn + nblk, tile_qn, tid);
+        v4bh vvr[8];
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int j = j0 + 8 * it;
+            vvr[it] = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(wa(p.v, j, vq)) : v4bh{0, 0, 0, 0};
+        }
+
+        v4bh wA[8];
+        {
+            f4 acc[8];
+            #pragma unroll
+            for (int vt = 0; vt < 8; ++vt) acc[vt] = f4{0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int js = 0; js < 4; ++js) {
+                const v4bh af = aF[js];
+                #pragma unroll
+                for (int vt = 0; vt < 8; ++vt) {
+                    const int br_ = 16 * vt + m;
+                    const size_t lo = (size_t)br_ * 64 + wu_slab_col<true>(br_, 16 * js + q4 * 4);
+                    acc[vt] = mmac(af, *reinterpret_cast<const v4bh*>(slab + lo), acc[vt]);
+                }
+            }
+            #pragma unroll
+            for (int vt = 0; vt < 8; ++vt)
+                wA[vt] = g2_pack4_bf(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3]);
+        }
+        lds_barrier();
+
+        // Scatter Wb -> tile_qn AND vbT -> slab simultaneously!
+        #pragma unroll
+        for (int vt = 0; vt < 8; ++vt) {
+            const int ib = (m & 3) + 16 * q4 + 64 * (m >> 2) + 256 * wv + 1024 * vt;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) tile_qn[wu_tile_idx(ib + 4 * e)] = wA[vt][e];
+        }
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int j = j0 + 8 * it;
+            const float b = br[it];
+            *reinterpret_cast<v4bh*>(slab + wu_nat<128>(j, vq)) =
+                g2_pack4_bf(bf2f(vvr[it][0]) * b, bf2f(vvr[it][1]) * b, bf2f(vvr[it][2]) * b, bf2f(vvr[it][3]) * b);
+        }
+        lds_barrier();
+
+        // Emit Wb from tile_qn + run u-MMAC from slab via ds_read_m32x16_bf16!
+        wu_emit16_nt(p.Wb + nblk, tile_qn, tid);
+        v4bh we8[8];
+        {
+            f4 acc[8];
+            #pragma unroll
+            for (int vt = 0; vt < 8; ++vt) acc[vt] = f4{0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int jp = 0; jp < 2; ++jp) {
+                const v4bh af0 = aF[2 * jp], af1 = aF[2 * jp + 1];
+                const int mr = wu_mls_row(l, jp);
+                #pragma unroll
+                for (int vt = 0; vt < 8; ++vt) {
+                    const v8bh_l16 r = __builtin_hcu_ds_read_m32x16_bf16(slab + wu_nat<128>(mr, 16 * vt + 8 * (l & 1)));
+                    acc[vt] = mmac(af0, __builtin_shufflevector(r, r, 0, 1, 2, 3), acc[vt]);
+                    acc[vt] = mmac(af1, __builtin_shufflevector(r, r, 4, 5, 6, 7), acc[vt]);
+                }
+            }
+            #pragma unroll
+            for (int vt = 0; vt < 8; ++vt)
+                we8[vt] = g2_pack4_bf(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3]);
+        }
+        // Prefetch first half (16 KB) of p.HbN BEFORE lds_barrier() to overlap with u-MMAC drain!
+        const size_t hbn_base = ((size_t)i * p.H + hh) * 16384;
+        v4bh h_pf[8];
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int jj = tid + 256 * it;
+            const int ln = jj & 63, vt = (jj >> 6) & 1, kb = (jj >> 7) & 7, vs = jj >> 10;
+            h_pf[it] = *reinterpret_cast<const v4bh*>(p.HbN + hbn_base + ((kb * 8 + (2 * vs + vt)) * 256 + ln * 4));
+        }
+        lds_barrier();
+
+        // Write prefetched first half while issuing second half (16 KB) of p.HbN into full wu_lds[0..16383]!
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int jj = tid + 256 * it;
+            const int ln = jj & 63, vt = (jj >> 6) & 1, kb = (jj >> 7) & 7, vs = jj >> 10;
+            const int qq = ln >> 4, mm = ln & 15;
+            *reinterpret_cast<v4bh*>(wu_lds + wu_hbn_idx(vs, 16 * kb + pi16(mm), 16 * vt + 4 * qq)) = h_pf[it];
+        }
+        #pragma unroll
+        for (int it = 8; it < 16; ++it) {
+            const int jj = tid + 256 * it;
+            const int ln = jj & 63, vt = (jj >> 6) & 1, kb = (jj >> 7) & 7, vs = jj >> 10;
+            const v4bh val = *reinterpret_cast<const v4bh*>(p.HbN + hbn_base + ((kb * 8 + (2 * vs + vt)) * 256 + ln * 4));
+            const int qq = ln >> 4, mm = ln & 15;
+            *reinterpret_cast<v4bh*>(wu_lds + wu_hbn_idx(vs, 16 * kb + pi16(mm), 16 * vt + 4 * qq)) = val;
+        }
+        lds_barrier();
+
+        #pragma unroll
+        for (int vs = 0; vs < 4; ++vs) {
+            f4 acc0 = f4{0.f, 0.f, 0.f, 0.f}, acc1 = f4{0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int jp = 0; jp < 4; ++jp) {
+                const int kr = wu_mls_row(l, jp);
+                const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(wu_lds + wu_hbn_idx(vs, kr, 8 * (l & 1)));
+                const v8bh_l16 r1 = __builtin_hcu_ds_read_m32x16_bf16(wu_lds + wu_hbn_idx(vs, kr, 16 + 8 * (l & 1)));
+                acc0 = mmac(wA[2 * jp], __builtin_shufflevector(r0, r0, 0, 1, 2, 3), acc0);
+                acc1 = mmac(wA[2 * jp], __builtin_shufflevector(r1, r1, 0, 1, 2, 3), acc1);
+                acc0 = mmac(wA[2 * jp + 1], __builtin_shufflevector(r0, r0, 4, 5, 6, 7), acc0);
+                acc1 = mmac(wA[2 * jp + 1], __builtin_shufflevector(r1, r1, 4, 5, 6, 7), acc1);
+            }
+            const v4bh x0 = g2_pack4_bf(
+                bf2f(we8[2 * vs][0]) - acc0[0], bf2f(we8[2 * vs][1]) - acc0[1],
+                bf2f(we8[2 * vs][2]) - acc0[2], bf2f(we8[2 * vs][3]) - acc0[3]);
+            const v4bh x1 = g2_pack4_bf(
+                bf2f(we8[2 * vs + 1][0]) - acc1[0], bf2f(we8[2 * vs + 1][1]) - acc1[1],
+                bf2f(we8[2 * vs + 1][2]) - acc1[2], bf2f(we8[2 * vs + 1][3]) - acc1[3]);
+            *reinterpret_cast<v4bh*>(p.VnOut + nblk + (size_t)(8 * wv + 2 * vs + 0) * 256 + l * 4) = x0;
+            *reinterpret_cast<v4bh*>(p.VnOut + nblk + (size_t)(8 * wv + 2 * vs + 1) * 256 + l * 4) = x1;
+        }
+    });
+#endif
+}
+
 }  // namespace g2
 
 extern "C" int g2_wu(const void* k, const void* v, const void* q, const void* beta,
@@ -705,6 +952,13 @@ extern "C" int g2_wu(const void* k, const void* v, const void* q, const void* be
     const bool qs = g2::g2_env_long("KDA_G2_WU_QS", 1) != 0;   // kra P-84c (default on)
     // kra P-938w4 (gfx938): the 16 KB layout at grids of <= 288 CTAs (wu 1.21x at 256 CTAs: 1024/16, 2048/8; at
     // 512+ CTAs it measured 0.97-0.98x, so the padded layout stays there)
+    const bool wu_4cta = g2::g2_cur_gfx946() && stop == 0 && ks && qs && Kn == nullptr && Wn == nullptr && Un == nullptr
+                         && vB == nullptr && hbn != nullptr && vn_out != nullptr && g2::g2_env_long("KDA_G2_WU_4CTA", 1) != 0;
+    if (wu_4cta) {
+        if (ctok) hipLaunchKernelGGL((g2::g2_wu_946_4cta_kernel<true>), dim3(T / 64, H), dim3(256), 0, s, p);
+        else      hipLaunchKernelGGL((g2::g2_wu_946_4cta_kernel<false>), dim3(T / 64, H), dim3(256), 0, s, p);
+        return (int)hipGetLastError();
+    }
     const bool l16 = (long)(T / 64) * H <= g2::g2_env_long("KDA_G2_WU_L16_MAX_CTAS", g2::g2_cur_gfx946() ? 384 : 288);
     if (ctok) {
         if (ks && qs && Kn == nullptr && g2::g2_cur_gfx938() && l16)   // kra P-938w4

@@ -65,7 +65,7 @@ struct WyParams {
 extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(G2_P3_WMIN, 3))) p3_wy12_kernel(WyParams p) {
     __shared__ __align__(16) bf16 S[kD * kPT];
     __shared__ float dgk1[kD], dgk2[kD];
-    const int tid = threadIdx.x, r = tid >> 6, l = tid & 63, m = l & 15, q = l >> 4, pm = pi16(m);
+    const int tid = threadIdx.x, r = __builtin_amdgcn_readfirstlane(tid >> 6), l = tid & 63, m = l & 15, q = l >> 4, pm = pi16(m);
     const int i = blockIdx.x, hh = blockIdx.y, H = p.H;
     const int tr = 16 * r + m;
     const size_t rs = (size_t)H * kD, rsA = (size_t)H * kBT;
@@ -1693,16 +1693,16 @@ p3_wy_s4b_kernel(WyS4BParams p) {
 }
 
 struct S4ASmem946 {
-    bf16 u0[8192];       // 16,384 B (64 x 128 bf16)
-    bf16 S[128 * 72];    // 18,432 B (128 x 72 bf16, 0% 64-bank conflict)
+    bf16 u0[8192];       // 16,384 B (64 x 128 bf16; tail u0[6144..6271] holds BETAs[64] during kt-loop & epilogue)
+    bf16 S[128 * 64];    // 16,384 B (128 x 64 bf16, XOR-swizzled 0% 64-bank conflict; aliases 64x64 float dA_stg)
     bf16 As[4096];       //  8,192 B (64 x 64 bf16)
-    float BETAs[64];     //    256 B -> 43,264 B <= 43,690 B (3 CTAs/CU)
-};
-static_assert(sizeof(S4ASmem946) <= 43690, "S4ASmem946 must fit 3 CTAs/CU on 128KB LDS");
+};                       // 40,960 B == 40 KB EXACT -> 3 CTAs/CU on 128KB LDS!
+static_assert(sizeof(S4ASmem946) == 40960, "S4ASmem946 must be 40 KB exact for 3 CTAs/CU");
 
-__device__ __forceinline__ int s4a946_vix(int r, int c) { return r * 128 + (c ^ ((r & 7) << 4)); }
-__device__ __forceinline__ int s4a946_six(int r, int c) { return r * 72 + c; }
+__device__ __forceinline__ int s4a946_vix(int r, int c) { return r * 128 + (c ^ ((r & 15) << 3)); }
+__device__ __forceinline__ int s4a946_six(int r, int c) { return r * 64 + (c ^ (((r >> 1) & 7) << 3)); }
 __device__ __forceinline__ int s4a946_aix(int r, int c) { return r * 64 + (c ^ ((r & 15) << 2)); }
+__device__ __forceinline__ int s4a946_daix(int r, int c) { return r * 64 + (c ^ ((r & 15) << 2)); }
 
 template <bool VL>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3)))
@@ -1738,7 +1738,6 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         const bf16* kgB = p.kgb + cA;
 
         const float beta_t = trok ? *pa(beta_, (uint32_t)(tr * H)) : 0.f;
-        const float bts_ = (tid < kBT && g2_row_ok<M>(tid, cl)) ? *pa(beta_, (uint32_t)(tid * H)) : 0.f;
         int4 a_pf[2];
         {
             const int rb = tid >> 3, c8 = (tid & 7) * 8;
@@ -1763,7 +1762,6 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) dva[vt] = ld8(dvB + vt * 256);
         }
-        if (tid < kBT) sm.BETAs[tid] = bts_;
         {
             const int rb = tid >> 3, c8 = (tid & 7) * 8;
             #pragma unroll
@@ -1782,11 +1780,20 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 *reinterpret_cast<int4*>(&sm.u0[s4a946_vix(rr, c8)]) = v_pf[it];
             }
         }
-        #pragma unroll
-        for (int vt = 0; vt < 8; ++vt)
+        {
+            const int swz0 = tr ^ (((4 * q) >> 1) << 3);
+            const int swz1 = tr ^ (((4 * q + 2) >> 1) << 3);
+            const int base0 = (4 * q) * 64 + swz0;
+            const int base1 = (4 * q + 2) * 64 + swz1;
             #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                reinterpret_cast<short*>(sm.S)[s4a946_six(16 * vt + 4 * q + e, tr)] = dva[vt][e];
+            for (int vt = 0; vt < 8; ++vt) {
+                short* sp = reinterpret_cast<short*>(sm.S) + vt * 1024;
+                sp[base0] = dva[vt][0];
+                sp[base0 + 64] = dva[vt][1];
+                sp[base1] = dva[vt][2];
+                sp[base1 + 64] = dva[vt][3];
+            }
+        }
         lds_barrier();
 
         v4bh aa[4];
@@ -1810,12 +1817,20 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         lds_barrier();
 
         float db = 0.f;
+        const int s_swz = ((pm >> 1) & 7) << 3;
+        const int s_off[4] = {
+            pm * 64 + ((0 + 4 * q) ^ s_swz),
+            pm * 64 + ((16 + 4 * q) ^ s_swz),
+            pm * 64 + ((32 + 4 * q) ^ s_swz),
+            pm * 64 + ((48 + 4 * q) ^ s_swz),
+        };
         #pragma unroll
         for (int vt = 0; vt < 8; ++vt) {
             f4 acc = {0.f, 0.f, 0.f, 0.f};
+            const bf16* sv = sm.S + vt * 1024;
             #pragma unroll
             for (int st = 0; st < 4; ++st)
-                acc = mmac(aa[st], ld8(&sm.S[s4a946_six(16 * vt + pm, 16 * st + 4 * q)]), acc);
+                acc = mmac(aa[st], ld8(sv + s_off[st]), acc);
             const int vix = s4a946_vix(tr, 16 * vt + 4 * q);
             const v4bh vv = ld8(&sm.u0[vix]);
             const v4bh o = g2_pack4_bf(acc[0] * beta_t, acc[1] * beta_t, acc[2] * beta_t, acc[3] * beta_t);
@@ -1852,9 +1867,12 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             g2_mls_tile(hb + 2048 + r * 1024, 32, h_stg + 2048 + r * 1024);
         }
         *reinterpret_cast<v4bh*>(kg_stg + 4 * tid) = kg0;
+        if (tid < kBT) reinterpret_cast<float*>(sm.u0 + 6144)[tid] = g2_row_ok<M>(tid, cl) ? *pa(beta_, (uint32_t)(tid * H)) : 0.f;
         g2_mls_wait();
         lds_barrier();
 
+        const int dw_swz0 = tr ^ (((4 * q) >> 1) << 3);
+        const int dw_swz1 = tr ^ (((4 * q + 2) >> 1) << 3);
         #pragma unroll 1
         for (int kt = 0; kt < 8; ++kt) {
             const int buf = kt & 1, nxt = buf ^ 1;
@@ -1862,17 +1880,33 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             f4 a4[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j) a4[j] = f4{0.f, 0.f, 0.f, 0.f};
+            v4bh hb0 = mls_h(hk, 0), hb1 = mls_h(hk, 1);
             #pragma unroll
-            for (int vt = 0; vt < 8; ++vt) a4[vt & 3] = mmac(dva[vt], mls_h(hk, vt), a4[vt & 3]);
-            const f4 acc = (a4[0] + a4[1]) + (a4[2] + a4[3]);
-            const int kc = 16 * kt;
-            const v4bh dwn = g2_pack4_bf(-acc[0], -acc[1], -acc[2], -acc[3]);
-            #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                reinterpret_cast<short*>(sm.S)[s4a946_six(kc + 4 * q + e, tr)] = dwn[e];
+            for (int vt = 0; vt < 8; ++vt) {
+                const v4bh cur = (vt & 1) ? hb1 : hb0;
+                if (vt + 2 < 8) {
+                    if (vt & 1) hb1 = mls_h(hk, vt + 2);
+                    else        hb0 = mls_h(hk, vt + 2);
+                }
+                a4[vt & 3] = mmac(dva[vt], cur, a4[vt & 3]);
+            }
+            // Preload kg_stg BEFORE sm.S writes so ds_write_b16 never blocks lgkmcnt for dA mmac!
+            v4bh kgr[4];
             #pragma unroll
             for (int st = 0; st < 4; ++st)
-                dA[st] = mmac(dwn, ld8(kg_stg + buf * 1024 + (st * 64 + l) * 4), dA[st]);
+                kgr[st] = ld8(kg_stg + buf * 1024 + (st * 64 + l) * 4);
+            const f4 acc = (a4[0] + a4[1]) + (a4[2] + a4[3]);
+            const v4bh dwn = g2_pack4_bf(-acc[0], -acc[1], -acc[2], -acc[3]);
+            #pragma unroll
+            for (int st = 0; st < 4; ++st)
+                dA[st] = mmac(dwn, kgr[st], dA[st]);
+            {
+                short* sp = reinterpret_cast<short*>(sm.S) + kt * 1024;
+                sp[(4 * q) * 64 + dw_swz0] = dwn[0];
+                sp[(4 * q + 1) * 64 + dw_swz0] = dwn[1];
+                sp[(4 * q + 2) * 64 + dw_swz1] = dwn[2];
+                sp[(4 * q + 3) * 64 + dw_swz1] = dwn[3];
+            }
             if (kt < 7) {
                 *reinterpret_cast<v4bh*>(kg_stg + nxt * 1024 + 4 * tid) = kg1;
                 if (kt < 6) kg1 = ld8(kgsrc + (kt + 2) * 256);
@@ -1899,7 +1933,7 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int s = 16 * st + 4 * q + e;
-                da[st][e] = bfr(tr > s ? dA[st][e] * sm.BETAs[s] : 0.f);
+                da[st][e] = bfr(tr > s ? dA[st][e] * reinterpret_cast<const float*>(sm.u0 + 6144)[s] : 0.f);
             }
         f4 xc[4];
         #pragma unroll
@@ -1913,7 +1947,7 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         for (int ut = 0; ut < 4; ++ut)
             #pragma unroll
             for (int e = 0; e < 4; ++e)
-                reinterpret_cast<short*>(sm.u0)[s4a946_six(16 * ut + 4 * q + e, tr)] = bfr(xc[ut][e]);
+                reinterpret_cast<short*>(sm.u0)[(16 * ut + 4 * q + e) * 72 + tr] = bfr(xc[ut][e]);
         lds_barrier();
         float* const dA_stg = reinterpret_cast<float*>(sm.S);
         #pragma unroll
@@ -1921,7 +1955,7 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             f4 acc = {0.f, 0.f, 0.f, 0.f};
             #pragma unroll
             for (int st = 0; st < 4; ++st)
-                acc = mmac(aa[st], ld8(&sm.u0[s4a946_six(16 * ut + pm, 16 * st + 4 * q)]), acc);
+                acc = mmac(aa[st], ld8(&sm.u0[(16 * ut + pm) * 72 + 16 * st + 4 * q]), acc);
             f4 dak;
             #pragma unroll
             for (int e = 0; e < 4; ++e) { const int u = 16 * ut + 4 * q + e; dak[e] = tr > u ? -acc[e] : 0.f; }
@@ -2002,10 +2036,6 @@ __device__ __forceinline__ void s4b_tail_946(const WyS4BParams& p, S4BSmem946& s
     }
     v4bh ado[8], avn[8];
     {
-        const bf16* dor = p.do_row + cb;
-        #pragma unroll
-        for (int vt = 0; vt < 8; ++vt)
-            ado[vt] = rok ? ld8(pa(dor, ro + (uint32_t)(16 * vt))) : v4bh{0, 0, 0, 0};
         const bf16* vnb = p.vnc + g2_nat_blk(i, hh, H, p.NT, false, 8192) + A * 8 * 256;
         #pragma unroll
         for (int j = 0; j < 4; ++j) ld16x2(vnb + j * 512 + l * 8, avn[2 * j], avn[2 * j + 1]);
@@ -2076,6 +2106,24 @@ __device__ __forceinline__ void s4b_tail_946(const WyS4BParams& p, S4BSmem946& s
             }
     }
 
+    {
+        if (use_mls_da) lds_barrier();
+        const bf16* dor = p.do_row + cb;
+        const int rbase = tid >> 4, c16 = tid & 15, c8 = c16 * 8;
+        int4* dl = reinterpret_cast<int4*>(&sm);
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int rr = rbase + 16 * it;
+            const bool okr = g2_row_ok<M>(rr, cl);
+            dl[rr * 16 + (c16 ^ (rr & 15))] = okr ? *reinterpret_cast<const int4*>(pa(dor, (uint32_t)rr * R + (uint32_t)c8)) : int4{0, 0, 0, 0};
+        }
+        lds_barrier();
+        const bf16* dbuf = reinterpret_cast<const bf16*>(&sm);
+        const int swz_r = (row & 15) << 3;
+        #pragma unroll
+        for (int vt = 0; vt < 8; ++vt)
+            ado[vt] = ld8(dbuf + row * 128 + ((16 * vt + 4 * q) ^ swz_r));
+    }
     const size_t cQ = g2_nat_blk(i, hh, H, 0, true, 8 * 8 * 256);
     const bf16* hb = p.h + cQ;
     const bf16* dhb = p.dh + cQ;
@@ -2238,22 +2286,24 @@ __device__ __forceinline__ void s4b_tail_946(const WyS4BParams& p, S4BSmem946& s
             }
         }
         f4 oq, ok, og, dbp;
+        const bool is_rlast = (M != 2) ? (A == 3 && m == 15) : (row == rlast);
+        f4 cs_add = {0.f, 0.f, 0.f, 0.f};
+        if (is_rlast) {
+            const f4 s1v = (*reinterpret_cast<const f4*>(&sm.cs1[0][4 * q]) + *reinterpret_cast<const f4*>(&sm.cs1[1][4 * q]))
+                         + (*reinterpret_cast<const f4*>(&sm.cs1[2][4 * q]) + *reinterpret_cast<const f4*>(&sm.cs1[3][4 * q]));
+            const f4 s2v = (*reinterpret_cast<const f4*>(&sm.cs2[0][4 * q]) + *reinterpret_cast<const f4*>(&sm.cs2[1][4 * q]))
+                         + (*reinterpret_cast<const f4*>(&sm.cs2[2][4 * q]) + *reinterpret_cast<const f4*>(&sm.cs2[3][4 * q]));
+            cs_add = s1v * egn + s2v;
+        }
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            #pragma clang fp contract(off)
             const float kf = bf2f(kk[e]), qf = bf2f(qq[e]);
             const float eg = egv[e];
             const float kg = kf * eg;
-            float dk = dkp[e] + acc[e] * (eg * beta_t);
-            float dg = dgK[e] + kg * acc[e] * beta_t;
-            db += acc[e] * kg;
-            {
-                const int c = 4 * q + e;
-                const float s1 = ((sm.cs1[0][c] + sm.cs1[1][c]) + sm.cs1[2][c]) + sm.cs1[3][c];
-                const float s2 = ((sm.cs2[0][c] + sm.cs2[1][c]) + sm.cs2[2][c]) + sm.cs2[3][c];
-                const float dgc = dg + (s1 * egn[e] + s2);
-                dg = row == rlast ? dgc : dg;
-            }
+            const float acc_b = acc[e] * beta_t;
+            const float dk = __builtin_fmaf(acc_b, eg, dkp[e]);
+            const float dg = __builtin_fmaf(acc_b, kg, dgK[e]) + cs_add[e];
+            db = __builtin_fmaf(acc[e], kg, db);
             const float dq2 = (cq0[e] + cq1[e]) * ep[e];
             const float dk2 = (ck0[e] + ck1[e]) * ep[e];
             const float dkt = (ct0[e] + ct1[e]) * en[e];
@@ -2262,7 +2312,7 @@ __device__ __forceinline__ void s4b_tail_946(const WyS4BParams& p, S4BSmem946& s
             const float dqf = dqiE[e] + dq2;
             oq[e] = dqf;
             ok[e] = dk + dk2b + dkt;
-            og[e] = dg + qf * dqf + (dk2b - dkt) * kf;
+            og[e] = __builtin_fmaf(qf, dqf, __builtin_fmaf(dk2b - dkt, kf, dg));
         }
         dbacc += (dbp[0] + dbp[1]) + (dbp[2] + dbp[3]);
         if (rok) {
@@ -2282,7 +2332,7 @@ __device__ __forceinline__ void s4b_tail_946(const WyS4BParams& p, S4BSmem946& s
         }
     }
     if constexpr (FUSE_DQ) {
-        lds_barrier();
+        __builtin_amdgcn_wave_barrier();
         __builtin_amdgcn_sched_barrier(0);
         typedef uint32_t g2_u4 __attribute__((ext_vector_type(4)));
         float rsl_q;

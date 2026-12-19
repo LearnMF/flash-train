@@ -47,7 +47,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     // then reused in pass 2 to stage 64x64 A via 16B coalesced row bursts.
     __shared__ __align__(16) short slab[128 * 64];
     __shared__ __align__(16) short sDo[64 * 128];
-    auto i1 = [](int r, int c) { return (size_t)r * kK + (c ^ ((r & 15) << 2)); };
+    auto i1 = [](int r, int c) { return (size_t)r * kK + (c ^ ((r & 15) << 3)); };
     auto i2 = [](int v, int j) { return (size_t)v * 64 + (j ^ (((v & 15) ^ ((v >> 4) & 3)) << 2)); };
     auto iA = [](int t, int j) { return (size_t)t * 64 + (j ^ ((t & 15) << 2)); };
     auto iDo = [](int r, int c) { return (size_t)r * 128 + (c ^ ((r & 15) << 3)); };
@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     auto iA = [](int t, int j) { return (size_t)t * kPadJ3 + j; };
 #endif
     const int cl = g2_row_len<VL>(p.clen, i);
-    // varlen: ONE uniform branch per CTA -- full chunks run the unmasked body (M=1)
+    if constexpr (VL) if (cl == 0) return;
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
         const size_t rstride = (size_t)p.H * kV;                  // do_ rows ([B,T,H,128])

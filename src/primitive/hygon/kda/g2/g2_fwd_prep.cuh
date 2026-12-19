@@ -297,6 +297,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     const int l = tid & 63, m = l & 15, q4 = l >> 4;
     const long tok0 = g2_row_tok<VL>(p.ctok, i);
     const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) if (cl == 0) return;
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
     #define PA_RED(B, A) { f4* d_ = reinterpret_cast<f4*>(smem + (B) * 256 + l * 4); \
@@ -349,8 +350,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 // Exact same 16-leaf binary tree (xor 1 -> xor 2 -> xor 4 -> xor 8) as l2n2!
                 const float ssq = msum(sq);
                 const float ssk = msum(sk);
-                const float rq = 1.f / sqrtf(ssq + 1e-6f);
-                const float rk = 1.f / sqrtf(ssk + 1e-6f);
+                const float rq = rsqrtf(ssq + 1e-6f);
+                const float rk = rsqrtf(ssk + 1e-6f);
                 if (c16 == 0 && rok) {
                     const size_t ri = g2_rm_tok(tok0 + row, hh, p.H, 1);
                     p.q_rstd[ri] = rq;
@@ -361,8 +362,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 k0 = g2_pack4_bf(bf2f(k0[0]) * rk, bf2f(k0[1]) * rk, bf2f(k0[2]) * rk, bf2f(k0[3]) * rk);
                 k1 = g2_pack4_bf(bf2f(k1[0]) * rk, bf2f(k1[1]) * rk, bf2f(k1[2]) * rk, bf2f(k1[3]) * rk);
                 if (p.qn_out != nullptr && rok) {
-                    st16x2(pa(p.qn_out + cta0, o), q0, q1);
-                    st16x2(pa(p.kn_out + cta0, o), k0, k1);
+                    st16x2_nt(pa(p.qn_out + cta0, o), q0, q1);
+                    st16x2_nt(pa(p.kn_out + cta0, o), k0, k1);
                 }
                 int2 q0i = __builtin_bit_cast(int2, q0), q1i = __builtin_bit_cast(int2, q1);
                 int2 k0i = __builtin_bit_cast(int2, k0), k1i = __builtin_bit_cast(int2, k1);
@@ -467,7 +468,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             const bool rok = g2_row_ok<M>(row, cl);
             const float bta = rok ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)row * (uint32_t)p.H) : 0.f;
 #if G2_PK2 & 2
-            if constexpr (!L2N) {
+            if constexpr (!VL) {
                 u2x qw[2], kw[2];
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
@@ -525,7 +526,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 const int dim = 16 * (U >> 8) + (U & 15), tok = 16 * ((U >> 6) & 3) + 4 * ((U >> 4) & 3);
                 h[s] = *reinterpret_cast<const v4bh*>(T2 + prep_t2i_946(dim, tok));
             }
-            st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);
+            st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);
         }
         lds_barrier();
     }
@@ -651,10 +652,10 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
         const bool tok_ = g2_row_ok<M>(t, cl);
         const float bm = tok_ ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)t * (uint32_t)p.H) : 0.f;
 
-        // Stage Aqk into smem + 11*kTile (8 KB, zero overlap with D/P/S) + write AqkA
+        // Stage Aqk into smem + 11*kTile (8 KB, zero overlap with D/P/S) + 16B coalesced st16x2 AqkA!
         short* const stage64 = reinterpret_cast<short*>(smem + 11 * kTile);
-        const int swz_t = (t & 7) << 3;
         {
+            v4bh aqkb[4];
             #pragma unroll
             for (int cb = 0; cb < 4; ++cb) {
                 f4 x = f4{0.f, 0.f, 0.f, 0.f};
@@ -665,10 +666,11 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                     #pragma unroll
                     for (int e = 0; e < 4; ++e) x[e] = (4 * q4 + e <= m) ? Aqkd[e] * p.scale : 0.f;
                 }
-                const v4bh b = pack4(x);
-                *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * cb + 4 * q4) = b;
-                *reinterpret_cast<v4bh*>(p.AqkA + nat16(nblk64 + (size_t)(cb + 4 * wv) * 256 + 4 * l)) = b;
+                aqkb[cb] = pack4(x);
+                *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * cb + 4 * q4) = aqkb[cb];
             }
+            st16x2_nt(p.AqkA + nblk64 + (size_t)(4 * wv + 0) * 256 + 8 * l, aqkb[0], aqkb[1]);
+            st16x2_nt(p.AqkA + nblk64 + (size_t)(4 * wv + 2) * 256 + 8 * l, aqkb[2], aqkb[3]);
         }
 
         // 16x16 lower-triangular solve: j=1..14, ds_swizzle BROADCAST for rj (kills 95.6% ds_bpermute!)
@@ -726,8 +728,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             for (int rr = 0; rr < 2; ++rr) {
                 const int row = rr * 32 + r8;
                 if (g2_row_ok<M>(row, cl)) {
-                    *reinterpret_cast<int4*>(p.Aqk + g2_rm_tok(tok0 + row, hh, p.H, kBT) + c8) =
-                        *reinterpret_cast<const int4*>(stage64 + row * 72 + c8);
+                    __builtin_nontemporal_store(*reinterpret_cast<const v8bh_l16*>(stage64 + row * 72 + c8),
+                                                reinterpret_cast<v8bh_l16*>(p.Aqk + g2_rm_tok(tok0 + row, hh, p.H, kBT) + c8));
                 }
             }
         }
@@ -762,11 +764,12 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             Ai[0] = -mmB(Ai[3], stage(s), q4, pm);
         }
 
-        // Stage Akk into stage64 (flushed after existing Wn barrier -> zero extra barrier!)
+        // Pre-pack Aib[4] ONCE (saves 4x redundant pack4 + frees 8 VGPRs!) and stage Akk into stage64
+        v4bh Aib[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const v4bh b = pack4(j <= wv ? Ai[j] : f4{0.f, 0.f, 0.f, 0.f});
-            *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * j + 4 * q4) = b;
+            Aib[j] = pack4(j <= wv ? Ai[j] : f4{0.f, 0.f, 0.f, 0.f});
+            *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * j + 4 * q4) = Aib[j];
         }
 
         // Wn GEMM (reads Kb_T2; un-duplicated!)
@@ -779,33 +782,18 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     if (j > wv) break;
-                    const v4bh a = pack4(Ai[j]);
                     #pragma unroll
                     for (int k = 0; k < 4; ++k)
-                        acc[k] = mmac(a, *reinterpret_cast<const v4bh*>(Kb_T2 + prep_t2i_946(16 * (4 * vh + k) + pm, 16 * j + 4 * q4)), acc[k]);
+                        acc[k] = mmac(Aib[j], *reinterpret_cast<const v4bh*>(Kb_T2 + prep_t2i_946(16 * (4 * vh + k) + pm, 16 * j + 4 * q4)), acc[k]);
                 }
                 #pragma unroll
                 for (int j = 0; j < 2; ++j)
-                    st16x2(p.Wn + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+                    st16x2_nt(p.Wn + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
             }
         }
-        lds_barrier();
-
-        // Kb_T2 is now DEAD! Reuse Kb_T2 [0..16KB) as V_T2 while flushing Akk from stage64 [27..35KB)!
-        {
-            const int r8 = tid >> 3, c8 = (tid & 7) * 8;
-            #pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                const int row = rr * 32 + r8;
-                if (g2_row_ok<M>(row, cl)) {
-                    *reinterpret_cast<int4*>(p.Akk + g2_rm_tok(tok0 + row, hh, p.H, kBT) + c8) =
-                        *reinterpret_cast<const int4*>(stage64 + row * 72 + c8);
-                }
-            }
-        }
-
-        // 256B full-row coalesced v load + single beta load -> V_T2 (reuses Kb_T2)
-        short* const V_T2 = Kb_T2;
+        // Prefetch p.v + beta BEFORE lds_barrier + Akk flush to hide 201 MB HBM latency!
+        int4 v_pf[4];
+        float b_pf[4];
         {
             const int r16 = tid >> 4, c8 = (tid & 15) * 8;
             const short* __restrict__ vc = p.v + cta0;
@@ -814,10 +802,80 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             for (int it = 0; it < 4; ++it) {
                 const int rr = it * 16 + r16;
                 const bool okr = g2_row_ok<M>(rr, cl);
-                const float b = okr ? *pa(bc, (uint32_t)rr * (uint32_t)p.H) : 0.f;
-                const int4 v16 = okr ? *reinterpret_cast<const int4*>(pa(vc, (uint32_t)(rr * rs + c8))) : int4{0, 0, 0, 0};
-                const v4bh v0 = __builtin_bit_cast(v4bh, make_int2(v16.x, v16.y));
-                const v4bh v1 = __builtin_bit_cast(v4bh, make_int2(v16.z, v16.w));
+                b_pf[it] = okr ? *pa(bc, (uint32_t)rr * (uint32_t)p.H) : 0.f;
+                v_pf[it] = okr ? *reinterpret_cast<const int4*>(pa(vc, (uint32_t)(rr * rs + c8))) : int4{0, 0, 0, 0};
+            }
+        }
+        lds_barrier();
+
+        // Kb_T2 is now DEAD! Flush Akk from stage64 [27..35KB) while p.v prefetch completes!
+        {
+            const int r8 = tid >> 3, c8 = (tid & 7) * 8;
+            #pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+                const int row = rr * 32 + r8;
+                if (g2_row_ok<M>(row, cl)) {
+                    __builtin_nontemporal_store(*reinterpret_cast<const v8bh_l16*>(stage64 + row * 72 + c8),
+                                                reinterpret_cast<v8bh_l16*>(p.Akk + g2_rm_tok(tok0 + row, hh, p.H, kBT) + c8));
+                }
+            }
+        }
+
+        // Reuse Kb_T2 [0..16KB) as V_T2: when !p.kp use 4x ds_write_b128 + hardware ds_read_m32x16_bf16!
+        short* const V_T2 = Kb_T2;
+        if (!p.kp) {
+            auto vnat128 = [](int j, int v) -> int {
+                const int x = ((j & 1) << 1) | (((j >> 2) & 1) << 2);
+                return j * 128 + ((((v >> 3) ^ x) & 15) << 3) + (v & 7);
+            };
+            const int r16 = tid >> 4, c8 = (tid & 15) * 8;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int rr = it * 16 + r16;
+                const float b = b_pf[it];
+                const v4bh v0 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].x, v_pf[it].y));
+                const v4bh v1 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].z, v_pf[it].w));
+                const v4bh bv0 = g2_pack4_bf(bf2f(v0[0]) * b, bf2f(v0[1]) * b, bf2f(v0[2]) * b, bf2f(v0[3]) * b);
+                const v4bh bv1 = g2_pack4_bf(bf2f(v1[0]) * b, bf2f(v1[1]) * b, bf2f(v1[2]) * b, bf2f(v1[3]) * b);
+                const int2 b0i = __builtin_bit_cast(int2, bv0), b1i = __builtin_bit_cast(int2, bv1);
+                *reinterpret_cast<int4*>(V_T2 + vnat128(rr, c8)) = int4{b0i.x, b0i.y, b1i.x, b1i.y};
+            }
+            lds_barrier();
+            const int mo = l & 14, mg = l >> 4;
+            const int mie = (mo & 2) ? 4 + (mo >> 2) : (mo >> 2);
+            const int mr0 = 16 * (mie >> 2) + 4 * mg + (mie & 3);
+            const int mr1 = mr0 + 32;
+            #pragma unroll
+            for (int vh = 0; vh < 2; ++vh) {
+                f4 acc[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = f4{0.f, 0.f, 0.f, 0.f};
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + vnat128(mr0, 16 * (4 * vh + k) + 8 * (l & 1)));
+                    acc[k] = mmac(Aib[0], __builtin_shufflevector(r0, r0, 0, 1, 2, 3), acc[k]);
+                    if (wv >= 1) acc[k] = mmac(Aib[1], __builtin_shufflevector(r0, r0, 4, 5, 6, 7), acc[k]);
+                }
+                if (wv >= 2) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const v8bh_l16 r1 = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + vnat128(mr1, 16 * (4 * vh + k) + 8 * (l & 1)));
+                        acc[k] = mmac(Aib[2], __builtin_shufflevector(r1, r1, 0, 1, 2, 3), acc[k]);
+                        if (wv >= 3) acc[k] = mmac(Aib[3], __builtin_shufflevector(r1, r1, 4, 5, 6, 7), acc[k]);
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    st16x2_nt(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+            }
+        } else {
+            const int r16 = tid >> 4, c8 = (tid & 15) * 8;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int rr = it * 16 + r16;
+                const float b = b_pf[it];
+                const v4bh v0 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].x, v_pf[it].y));
+                const v4bh v1 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].z, v_pf[it].w));
                 const v4bh bv0 = g2_pack4_bf(bf2f(v0[0]) * b, bf2f(v0[1]) * b, bf2f(v0[2]) * b, bf2f(v0[3]) * b);
                 const v4bh bv1 = g2_pack4_bf(bf2f(v1[0]) * b, bf2f(v1[1]) * b, bf2f(v1[2]) * b, bf2f(v1[3]) * b);
                 #pragma unroll
@@ -825,12 +883,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 #pragma unroll
                 for (int d = 0; d < 4; ++d) V_T2[prep_t2i_946(c8 + 4 + d, rr)] = bv1[d];
             }
-        }
-        lds_barrier();
-
-        // Un GEMM (reads V_T2; un-duplicated!)
-        {
-            const int n = p.kp ? pm : m;
+            lds_barrier();
             #pragma unroll
             for (int vh = 0; vh < 2; ++vh) {
                 f4 acc[4];
@@ -839,14 +892,13 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     if (j > wv) break;
-                    const v4bh a = pack4(Ai[j]);
                     #pragma unroll
                     for (int k = 0; k < 4; ++k)
-                        acc[k] = mmac(a, *reinterpret_cast<const v4bh*>(V_T2 + prep_t2i_946(16 * (4 * vh + k) + n, 16 * j + 4 * q4)), acc[k]);
+                        acc[k] = mmac(Aib[j], *reinterpret_cast<const v4bh*>(V_T2 + prep_t2i_946(16 * (4 * vh + k) + pm, 16 * j + 4 * q4)), acc[k]);
                 }
                 #pragma unroll
                 for (int j = 0; j < 2; ++j)
-                    st16x2(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+                    st16x2_nt(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
             }
         }
     }
@@ -1776,7 +1828,7 @@ extern "C" int g2_fwd_prep_l2n(const void* q, const void* k, const void* v, cons
     // kra P-938o2 (gfx938, measured over T = 2K / 8K / 32K x H = 8-64): diagonal order at H % 64 == 0 (the chunk row
     // stride H * 256 B and the head-major natives both advance by powers of two in lock-step otherwise)
     const bool o938 = g2::g2_cur_gfx938();
-    pa.order = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER", o938 && H % 64 == 0 ? 2 : 0);
+    pa.order = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER", g2::g2_cur_gfx946() ? 1 : (o938 && H % 64 == 0 ? 2 : 0));
     pa.order_m = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER_M", 4);
     if (pa.order == 3 && (pa.order_m < 1 || H % pa.order_m)) pa.order = 0;
     const dim3 grid(NT, H), blk(256);

@@ -178,6 +178,16 @@ typedef short v8bh_l16 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ void st16x2(void* p, v4bh a, v4bh b) {
     *reinterpret_cast<v8bh_l16*>(p) = __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7);
 }
+#if G2_ARCH_938P
+__device__ __forceinline__ void st16x2_nt(void* p, v4bh a, v4bh b) {
+    __builtin_nontemporal_store(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7),
+                                reinterpret_cast<v8bh_l16*>(p));
+}
+__device__ __forceinline__ void st8_nt(void* p, v4bh a) {
+    __builtin_nontemporal_store(a, reinterpret_cast<v4bh*>(p));
+}
+#endif
+
 // fragments of sub-blocks 2j, 2j+1: p = base(512-aligned) + 512*j + 8*lane
 __device__ __forceinline__ void ld16x2(const bf16* p, v4bh& a, v4bh& b) {
     const v8bh_l16 x = *reinterpret_cast<const v8bh_l16*>(p);
@@ -326,7 +336,7 @@ inline long g2_narrow_max_h() {
 inline bool g2_kp_layout(long H) {
     if (const char* e = g2_getenv("KDA_G2_KPERM_MAX_H")) return H <= atol(e);
     if (H <= g2_narrow_max_h() && g2_cur_gfx938()) return false;
-    return H <= 20;
+    return H <= (g2_cur_gfx946() ? 24 : 20);
 }
 
 
@@ -340,6 +350,23 @@ __device__ __forceinline__ T* g2_glb(T* x) {
 // kra P-938o2: CTA visiting order on a (NT, H) grid (wu's P-95 orders, shared).  Bitwise-neutral: every CTA is
 // independent.  0 = chunk-fastest (blockIdx.x = chunk); 1 = head-fastest; 2 = diagonal (i = (L/H + hh) % NT);
 // 3 = M adjacent heads per chunk (M | H).
+// gfx946 (2 XCDs, 48 CUs/XCD): hardware SPI maps workgroup (bx, by) to XCD = (bx ^ by) & 1.
+// For kernels whose gridDim.x is even (2, 4, 8 V-slabs sharing per-head K-side operands),
+// remap adjacent row pairs (2p, 2p+1) so ALL V-slabs of row 2p land on XCD 0 and ALL V-slabs
+// of row 2p+1 land on XCD 1, dispatched consecutively in lockstep on the same XCD L2.
+__device__ __forceinline__ void g2_xcd_coloc(int& bx, int& by) {
+#if G2_ARCH_946
+    const int nh = (int)gridDim.y;
+    if (((int)gridDim.x & 1) == 0 && by < (nh & ~1)) {
+        const int xcd = (bx ^ by) & 1;
+        const int new_by = (by & ~1) | xcd;
+        const int new_bx = (bx & ~1) | (by & 1);
+        bx = new_bx;
+        by = new_by;
+    }
+#endif
+}
+
 __device__ __forceinline__ void g2_cta_order(int order, int m, int H, int NT, int& i, int& hh) {
     const int L = blockIdx.y * gridDim.x + blockIdx.x;
     if (order == 0) { i = blockIdx.x; hh = blockIdx.y; }
