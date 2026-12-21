@@ -1,0 +1,366 @@
+{
+  "16384x32": {
+    "fwd_bytes": 2528934080.0,
+    "bwd_bytes": 8845296896.0,
+    "tot_bytes": 11374230976.0,
+    "fwd_us": 2840.5370000000003,
+    "bwd_us": 6561.1720000000005,
+    "tot_us": 9401.709,
+    "kernels": [
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g22r420g2_fwd_prep_a_kernelILi1ELb0ELb1EEEvNS0_11PrepAParamsE",
+        "time_us": 1511.31,
+        "rd_bytes": 552738304.0,
+        "wr_bytes": 952109632.0,
+        "bytes": 1504847936.0,
+        "l2_hit_pct": 71.91
+      },
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g220g2_fwd_h_v8o4_kernelILb0ELi5ELb1ELb1ELb0ELb0ELb0ELb0ELb0EEEvNS_10FwdOParamsE",
+        "time_us": 1329.227,
+        "rd_bytes": 621432064.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 1024086144.0,
+        "l2_hit_pct": 81.48
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g224g2_wu_946_4cta_fg_kernelILb0ELb1EEEvNS_10WuFgParamsE",
+        "time_us": 944.579,
+        "rd_bytes": 953841152.0,
+        "wr_bytes": 947928960.0,
+        "bytes": 1901770112.0,
+        "l2_hit_pct": 67.89
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g213g2_dav_kernelILb0ELb1EEEvNS_9DavParamsE",
+        "time_us": 392.728,
+        "rd_bytes": 339454720.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 742108800.0,
+        "l2_hit_pct": 67.55
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g219g2_dhu_v8b4w_kernelILb0EEEvNS_10BwdNParamsE",
+        "time_us": 1268.266,
+        "rd_bytes": 680606208.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 1083260288.0,
+        "l2_hit_pct": 71.53
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4a_946_kernelILb0EEEvNS_11WyS4AParamsE",
+        "time_us": 861.377,
+        "rd_bytes": 818254848.0,
+        "wr_bytes": 411042688.0,
+        "bytes": 1229297536.0,
+        "l2_hit_pct": 63.83
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4b_946_kernelILb0ELb1EEEvNS_11WyS4BParamsE",
+        "time_us": 2484.77,
+        "rd_bytes": 2100225024.0,
+        "wr_bytes": 675289728.0,
+        "bytes": 2775514752.0,
+        "l2_hit_pct": 42.69
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g218g2_bwd_tail_kernelILb0EEEvNS_10TailParamsE",
+        "time_us": 583.772,
+        "rd_bytes": 810997760.0,
+        "wr_bytes": 298099456.0,
+        "bytes": 1109097216.0,
+        "l2_hit_pct": 63.82
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g225g2_bwd_tail_reduce_kernelENS_10TailParamsE",
+        "time_us": 25.68,
+        "rd_bytes": 4230656.0,
+        "wr_bytes": 17536.0,
+        "bytes": 4248192.0,
+        "l2_hit_pct": 75.18
+      }
+    ]
+  },
+  "16384x48": {
+    "fwd_bytes": 3813695424.0,
+    "bwd_bytes": 13296462656.0,
+    "tot_bytes": 17110158080.0,
+    "fwd_us": 3775.5950000000003,
+    "bwd_us": 9054.023,
+    "tot_us": 12829.617999999999,
+    "kernels": [
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g22r420g2_fwd_prep_a_kernelILi1ELb0ELb1EEEvNS0_11PrepAParamsE",
+        "time_us": 2277.405,
+        "rd_bytes": 829858048.0,
+        "wr_bytes": 1428164416.0,
+        "bytes": 2258022464.0,
+        "l2_hit_pct": 71.89
+      },
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g220g2_fwd_h_v8o4_kernelILb0ELi5ELb1ELb1ELb0ELb0ELb0ELb0ELb0EEEvNS_10FwdOParamsE",
+        "time_us": 1498.19,
+        "rd_bytes": 951692288.0,
+        "wr_bytes": 603980672.0,
+        "bytes": 1555672960.0,
+        "l2_hit_pct": 80.52
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g224g2_wu_946_4cta_fg_kernelILb0ELb1EEEvNS_10WuFgParamsE",
+        "time_us": 1399.149,
+        "rd_bytes": 1487715072.0,
+        "wr_bytes": 1421904256.0,
+        "bytes": 2909619328.0,
+        "l2_hit_pct": 67.25
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g213g2_dav_kernelILb0ELb1EEEvNS_9DavParamsE",
+        "time_us": 573.052,
+        "rd_bytes": 507252480.0,
+        "wr_bytes": 603980672.0,
+        "bytes": 1111233152.0,
+        "l2_hit_pct": 67.58
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g219g2_dhu_v8b4w_kernelILb0EEEvNS_10BwdNParamsE",
+        "time_us": 1280.906,
+        "rd_bytes": 1015877376.0,
+        "wr_bytes": 603980672.0,
+        "bytes": 1619858048.0,
+        "l2_hit_pct": 71.59
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4a_946_kernelILb0EEEvNS_11WyS4AParamsE",
+        "time_us": 1250.825,
+        "rd_bytes": 1217201152.0,
+        "wr_bytes": 616563584.0,
+        "bytes": 1833764736.0,
+        "l2_hit_pct": 63.96
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4b_946_kernelILb0ELb1EEEvNS_11WyS4BParamsE",
+        "time_us": 3658.233,
+        "rd_bytes": 3115320576.0,
+        "wr_bytes": 1013080640.0,
+        "bytes": 4128401216.0,
+        "l2_hit_pct": 42.75
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g218g2_bwd_tail_kernelILb0EEEvNS_10TailParamsE",
+        "time_us": 865.698,
+        "rd_bytes": 1216590592.0,
+        "wr_bytes": 470625536.0,
+        "bytes": 1687216128.0,
+        "l2_hit_pct": 62.53
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g225g2_bwd_tail_reduce_kernelENS_10TailParamsE",
+        "time_us": 26.16,
+        "rd_bytes": 6344192.0,
+        "wr_bytes": 25856.0,
+        "bytes": 6370048.0,
+        "l2_hit_pct": 75.37
+      }
+    ]
+  },
+  "65536x12": {
+    "fwd_bytes": 3821217920.0,
+    "bwd_bytes": 13257716608.0,
+    "tot_bytes": 17078934528.0,
+    "fwd_us": 4878.259,
+    "bwd_us": 9987.800000000001,
+    "tot_us": 14866.059000000001,
+    "kernels": [
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g22r420g2_fwd_prep_a_kernelILi1ELb0ELb1EEEvNS0_11PrepAParamsE",
+        "time_us": 2207.085,
+        "rd_bytes": 820913408.0,
+        "wr_bytes": 1428163264.0,
+        "bytes": 2249076672.0,
+        "l2_hit_pct": 70.33
+      },
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g221g2_fwd_h_v8o4w_kernelILb0ELi5ELi1ELb0EEEvNS_10FwdOParamsE",
+        "time_us": 2671.174,
+        "rd_bytes": 929584128.0,
+        "wr_bytes": 642557120.0,
+        "bytes": 1572141248.0,
+        "l2_hit_pct": 90.09
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g224g2_wu_946_4cta_fg_kernelILb0ELb1EEEvNS_10WuFgParamsE",
+        "time_us": 1390.188,
+        "rd_bytes": 1449881600.0,
+        "wr_bytes": 1421928832.0,
+        "bytes": 2871810432.0,
+        "l2_hit_pct": 67.45
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g213g2_dav_kernelILb0ELb1EEEvNS_9DavParamsE",
+        "time_us": 576.412,
+        "rd_bytes": 508888576.0,
+        "wr_bytes": 603980672.0,
+        "bytes": 1112869248.0,
+        "l2_hit_pct": 67.55
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g222g2_dhu_v8b4_n16_kernelILi1ELb1ELb0EEEvNS_10BwdNParamsE",
+        "time_us": 2188.764,
+        "rd_bytes": 1020214272.0,
+        "wr_bytes": 603980672.0,
+        "bytes": 1624194944.0,
+        "l2_hit_pct": 87.61
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4a_946_kernelILb0EEEvNS_11WyS4AParamsE",
+        "time_us": 1251.785,
+        "rd_bytes": 1217037312.0,
+        "wr_bytes": 616563584.0,
+        "bytes": 1833600896.0,
+        "l2_hit_pct": 62.08
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4b_946_kernelILb0ELb1EEEvNS_11WyS4BParamsE",
+        "time_us": 3646.233,
+        "rd_bytes": 3133724928.0,
+        "wr_bytes": 1013157504.0,
+        "bytes": 4146882432.0,
+        "l2_hit_pct": 41.05
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g218g2_bwd_tail_kernelILb0EEEvNS_10TailParamsE",
+        "time_us": 854.497,
+        "rd_bytes": 1246397440.0,
+        "wr_bytes": 415609856.0,
+        "bytes": 1662007296.0,
+        "l2_hit_pct": 63.36
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g225g2_bwd_tail_reduce_kernelENS_10TailParamsE",
+        "time_us": 79.921,
+        "rd_bytes": 6344192.0,
+        "wr_bytes": 7168.0,
+        "bytes": 6351360.0,
+        "l2_hit_pct": 75.17
+      }
+    ]
+  },
+  "8192x64": {
+    "fwd_bytes": 2586067584.0,
+    "bwd_bytes": 9127451456.0,
+    "tot_bytes": 11713519040.0,
+    "fwd_us": 2516.53,
+    "bwd_us": 6184.8460000000005,
+    "tot_us": 8701.376,
+    "kernels": [
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g22r420g2_fwd_prep_a_kernelILi1ELb0ELb1EEEvNS0_11PrepAParamsE",
+        "time_us": 1502.19,
+        "rd_bytes": 553123328.0,
+        "wr_bytes": 952109824.0,
+        "bytes": 1505233152.0,
+        "l2_hit_pct": 71.9
+      },
+      {
+        "direction": "fwd",
+        "raw_name": "_ZN2g221g2_fwd_h_v8o4w_kernelILb0ELi5ELi4ELb0EEEvNS_10FwdOParamsE",
+        "time_us": 1014.34,
+        "rd_bytes": 678180352.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 1080834432.0,
+        "l2_hit_pct": 70.05
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g224g2_wu_946_4cta_fg_kernelILb0ELb1EEEvNS_10WuFgParamsE",
+        "time_us": 942.499,
+        "rd_bytes": 1004465152.0,
+        "wr_bytes": 947940480.0,
+        "bytes": 1952405632.0,
+        "l2_hit_pct": 67.04
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g213g2_dav_kernelILb0ELb1EEEvNS_9DavParamsE",
+        "time_us": 365.848,
+        "rd_bytes": 336685568.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 739339648.0,
+        "l2_hit_pct": 67.63
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g218g2_dhu_v8b4_kernelILi0ELb1ELb0EEEvNS_10BwdNParamsE",
+        "time_us": 957.059,
+        "rd_bytes": 898247168.0,
+        "wr_bytes": 402654080.0,
+        "bytes": 1300901248.0,
+        "l2_hit_pct": 76.21
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4a_946_kernelILb0EEEvNS_11WyS4AParamsE",
+        "time_us": 844.897,
+        "rd_bytes": 812296704.0,
+        "wr_bytes": 411042688.0,
+        "bytes": 1223339392.0,
+        "l2_hit_pct": 63.95
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g220p3_wy_s4b_946_kernelILb0ELb1EEEvNS_11WyS4BParamsE",
+        "time_us": 2468.93,
+        "rd_bytes": 2091006208.0,
+        "wr_bytes": 675312896.0,
+        "bytes": 2766319104.0,
+        "l2_hit_pct": 42.64
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g218g2_bwd_tail_kernelILb0EEEvNS_10TailParamsE",
+        "time_us": 588.572,
+        "rd_bytes": 812486656.0,
+        "wr_bytes": 328394944.0,
+        "bytes": 1140881600.0,
+        "l2_hit_pct": 59.43
+      },
+      {
+        "direction": "bwd",
+        "raw_name": "_ZN2g225g2_bwd_tail_reduce_kernelENS_10TailParamsE",
+        "time_us": 17.041,
+        "rd_bytes": 4230656.0,
+        "wr_bytes": 34176.0,
+        "bytes": 4264832.0,
+        "l2_hit_pct": 75.69
+      }
+    ]
+  }
+}
