@@ -152,6 +152,19 @@ __device__ __forceinline__ void g2_mls_wait() {
 // Hardware-verified on gfx946 (0/512 mismatches for both bps=0 and bps=1):
 //   odd2k = (lds_byte_offset >> 11) & 1
 //   sr = r ^ (odd2k << 1) ^ (r >> 4),  sc4 = (c >> 2) ^ ((r >> 2) & 3)
+#if G2_ARCH_946 && __has_builtin(__builtin_hcu_matrix_store_32x32_b16_lds)
+__device__ __forceinline__ void g2_mstore_tile_lds(void* dst, int stride_b16, const void* lds_tile) {
+    typedef int v4i_t __attribute__((ext_vector_type(4)));
+    const uint64_t a = reinterpret_cast<uint64_t>(dst) & 0xffffffffffffull;
+    v4i_t r;
+    r[0] = __builtin_amdgcn_readfirstlane((int)(uint32_t)a);
+    r[1] = __builtin_amdgcn_readfirstlane((int)(uint32_t)(a >> 32));
+    r[2] = __builtin_amdgcn_readfirstlane(stride_b16);
+    r[3] = 0;
+    const int so = __builtin_amdgcn_readfirstlane((int)(size_t)lds_tile);
+    __builtin_hcu_matrix_store_32x32_b16_lds(r, (__attribute__((address_space(3))) short*)(so), 0, false, false, true, true);
+}
+#endif
 __device__ __forceinline__ int g2_mls_off_f(int r, int c, int odd2k = 0) {
 #if G2_MLS946_SWIZZLE
     const int sr  = r ^ (odd2k << 1) ^ (r >> 4);
@@ -231,6 +244,15 @@ __device__ __forceinline__ float bf2f(short s) { return __uint_as_float(((uint32
 // P3's output-column permutation: lane index n reads source column 4*(n&3) + (n>>2).
 __device__ __forceinline__ int pi16(int n) { return 4 * (n & 3) + (n >> 2); }
 #if G2_ARCH_946
+// gfx946 hardware LIT=1 output layouts (verified 256/256 bit-exact on live silicon, 0 cycle penalty):
+//   mmac_row4 (LIT=1, LTS=0): lane (q4, m) holds row m, contiguous cols {4*q4 .. 4*q4+3}
+//   mmac_col4 (LIT=1, LTS=1): lane (q4, m) holds col m, contiguous rows {4*q4 .. 4*q4+3}
+__device__ __forceinline__ f4 mmac_row4(v4bh a, v4bh b, f4 c) {
+    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, true, false);
+}
+__device__ __forceinline__ f4 mmac_col4(v4bh a, v4bh b, f4 c) {
+    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, true, true);
+}
 // Transpose a 16x16 bf16 MMAC C-fragment (lane (q4,m) holds row m, cols {q4, q4+4, q4+8, q4+12})
 // into contiguous row-major quads: lane (q4,m) holds row m, cols {4*g_col .. 4*g_col+3}
 // where g_col = ((q4 & 1) << 1) | (q4 >> 1) (q4=0->0, 1->2, 2->1, 3->3).

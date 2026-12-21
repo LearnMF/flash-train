@@ -566,7 +566,11 @@ __global__ void __launch_bounds__(512) g2_dhu_v8b_kernel(BwdNParams p) {
 // (H=96, 384 CTAs) latency hiding is WORSE (0.961x) -> host auto-selects by CTA
 // count; KDA_G2_R1A_DHU=0/1 forces the 8-wave/4-wave form.
 template <int MODE = 0, bool LIN = false, bool ST = false>
+#if G2_ARCH_946
+__global__ void __launch_bounds__(256) __attribute__((hcu_enable_v_mmac_cluster)) g2_dhu_v8b4_kernel(BwdNParams p) {
+#else
 __global__ void __launch_bounds__(256) g2_dhu_v8b4_kernel(BwdNParams p) {
+#endif
     // kra P-10: MODE 1 = production output set (HbN + ANv2; dv2 and dh null) as compile-time
     // constants -- runtime-optional VMEM ops make the waitcnt pass count the skip path.
     const bool hasBN = MODE == 0 ? p.HbN != nullptr : true;

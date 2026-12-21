@@ -1172,18 +1172,16 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                 f4 oa = f4{0.f,0.f,0.f,0.f};
                 #pragma unroll
                 for (int st = 0; st < 4; ++st)
-                    oa = mmac(aqf[st], ld8(vB + m * kPadT + 16 * st + q4 * 4), oa);
+                    oa = mmac_row4(aqf[st], ld8(vB + m * kPadT + 16 * st + q4 * 4), oa);
                 if (hasO) {
                     const int orow = 16 * r1 + m;
                     if (g2_row_ok<VL ? 2 : 0>(orow, olen)) {
                         const size_t obase = (size_t)(otok + orow) * rowT + (size_t)bh * kK + BVW * vs;
-                        #pragma unroll
-                        for (int e = 0; e < 4; ++e) p.O[obase + q4 + 4 * e] = oa[e];
+                        *reinterpret_cast<f4*>(p.O + obase + 4 * q4) = oa;
                     }
                 } else {
                     bf16* os = oStage[wv];
-                    *reinterpret_cast<v4bh*>(os + os16(m, g2_cfrag_gcol_946(q4) << 2)) =
-                        g2_cfrag_to_row4_946(g2_pack4_bf(oa[0], oa[1], oa[2], oa[3]));
+                    *reinterpret_cast<v4bh*>(os + os16(m, q4 << 2)) = g2_pack4_bf(oa[0], oa[1], oa[2], oa[3]);
                     r1a_o_wave_order();
                     const int r_o = l >> 2, c4 = (l & 3) * 4;
                     const int orow = 16 * r1 + r_o;
@@ -1198,24 +1196,21 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                     f4 oa0 = f4{0.f,0.f,0.f,0.f}, oa1 = f4{0.f,0.f,0.f,0.f};
                     #pragma unroll
                     for (int st = 0; st < 4; ++st) {
-                        oa0 = mmac(aqf[st], ld8(vB + (16 * (2 * vp)     + m) * kPadT + 16 * st + q4 * 4), oa0);
-                        oa1 = mmac(aqf[st], ld8(vB + (16 * (2 * vp + 1) + m) * kPadT + 16 * st + q4 * 4), oa1);
+                        oa0 = mmac_row4(aqf[st], ld8(vB + (16 * (2 * vp)     + m) * kPadT + 16 * st + q4 * 4), oa0);
+                        oa1 = mmac_row4(aqf[st], ld8(vB + (16 * (2 * vp + 1) + m) * kPadT + 16 * st + q4 * 4), oa1);
                     }
                     if (hasO) {
                         const int orow = 16 * r1 + m;
                         if (g2_row_ok<VL ? 2 : 0>(orow, olen)) {
                             const size_t obase = (size_t)(otok + orow) * rowT + (size_t)bh * kK + BVW * vs + 32 * vp;
-                            #pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                p.O[obase + q4 + 4 * e]      = oa0[e];
-                                p.O[obase + 16 + q4 + 4 * e] = oa1[e];
-                            }
+                            *reinterpret_cast<f4*>(p.O + obase + 4 * q4)      = oa0;
+                            *reinterpret_cast<f4*>(p.O + obase + 16 + 4 * q4) = oa1;
                         }
                     } else {
                         bf16* os = oStage[wv];
-                        const int gcol4 = g2_cfrag_gcol_946(q4) << 2;
-                        *reinterpret_cast<v4bh*>(os + os32(m, 0  + gcol4)) = g2_cfrag_to_row4_946(g2_pack4_bf(oa0[0], oa0[1], oa0[2], oa0[3]));
-                        *reinterpret_cast<v4bh*>(os + os32(m, 16 + gcol4)) = g2_cfrag_to_row4_946(g2_pack4_bf(oa1[0], oa1[1], oa1[2], oa1[3]));
+                        const int gcol4 = q4 << 2;
+                        *reinterpret_cast<v4bh*>(os + os32(m, 0  + gcol4)) = g2_pack4_bf(oa0[0], oa0[1], oa0[2], oa0[3]);
+                        *reinterpret_cast<v4bh*>(os + os32(m, 16 + gcol4)) = g2_pack4_bf(oa1[0], oa1[1], oa1[2], oa1[3]);
                         r1a_o_wave_order();
                         const int r_o = l >> 2, c8 = (l & 3) * 8;
                         const int orow = 16 * r1 + r_o;
@@ -1330,7 +1325,11 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             for (int kt = 0; kt < 8; ++kt)
                 #pragma unroll
                 for (int v = 0; v < NVH; ++v)
+#if G2_ARCH_946
+                    oh[v] = mmac_row4(qgf[kt], ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4), oh[v]);
+#else
                     oh[v] = mmac(qgf[kt], ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4), oh[v]);
+#endif
         }
         lds_barrier();                                   // vB (v_new_i) ready
         if (hasO || hasOb) {
@@ -1339,19 +1338,17 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                 f4 oa = f4{0.f,0.f,0.f,0.f};
                 #pragma unroll
                 for (int st = 0; st < 4; ++st)
-                    oa = mmac(aqf[st], ld8(vB + m * kPadT + 16 * st + q4 * 4), oa);
+                    oa = mmac_row4(aqf[st], ld8(vB + m * kPadT + 16 * st + q4 * 4), oa);
                 const f4 o = oh[0] * p.scale + oa;
                 if (hasO) {
                     const int orow = 16 * r1 + m;
                     if (g2_row_ok<VL ? 2 : 0>(orow, olen)) {
                         const size_t obase = (size_t)(otok + orow) * rowT + (size_t)bh * kK + BVW * vs;
-                        #pragma unroll
-                        for (int e = 0; e < 4; ++e) p.O[obase + q4 + 4 * e] = o[e];
+                        *reinterpret_cast<f4*>(p.O + obase + 4 * q4) = o;
                     }
                 } else {
                     bf16* os = oStage[wv];
-                    *reinterpret_cast<v4bh*>(os + os16(m, g2_cfrag_gcol_946(q4) << 2)) =
-                        g2_cfrag_to_row4_946(g2_pack4_bf(o[0], o[1], o[2], o[3]));
+                    *reinterpret_cast<v4bh*>(os + os16(m, q4 << 2)) = g2_pack4_bf(o[0], o[1], o[2], o[3]);
                     r1a_o_wave_order();
                     const int r_o = l >> 2, c4 = (l & 3) * 4;
                     const int orow = 16 * r1 + r_o;
@@ -1366,8 +1363,8 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                     f4 oa0 = f4{0.f,0.f,0.f,0.f}, oa1 = f4{0.f,0.f,0.f,0.f};
                     #pragma unroll
                     for (int st = 0; st < 4; ++st) {
-                        oa0 = mmac(aqf[st], ld8(vB + (16 * (2 * vp)     + m) * kPadT + 16 * st + q4 * 4), oa0);
-                        oa1 = mmac(aqf[st], ld8(vB + (16 * (2 * vp + 1) + m) * kPadT + 16 * st + q4 * 4), oa1);
+                        oa0 = mmac_row4(aqf[st], ld8(vB + (16 * (2 * vp)     + m) * kPadT + 16 * st + q4 * 4), oa0);
+                        oa1 = mmac_row4(aqf[st], ld8(vB + (16 * (2 * vp + 1) + m) * kPadT + 16 * st + q4 * 4), oa1);
                     }
                     const f4 o0 = oh[2 * vp]     * p.scale + oa0;
                     const f4 o1 = oh[2 * vp + 1] * p.scale + oa1;
@@ -1375,17 +1372,14 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                         const int orow = 16 * r1 + m;
                         if (g2_row_ok<VL ? 2 : 0>(orow, olen)) {
                             const size_t obase = (size_t)(otok + orow) * rowT + (size_t)bh * kK + BVW * vs + 32 * vp;
-                            #pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                p.O[obase + q4 + 4 * e]      = o0[e];
-                                p.O[obase + 16 + q4 + 4 * e] = o1[e];
-                            }
+                            *reinterpret_cast<f4*>(p.O + obase + 4 * q4)      = o0;
+                            *reinterpret_cast<f4*>(p.O + obase + 16 + 4 * q4) = o1;
                         }
                     } else {
                         bf16* os = oStage[wv];
-                        const int gcol4 = g2_cfrag_gcol_946(q4) << 2;
-                        *reinterpret_cast<v4bh*>(os + os32(m, 0  + gcol4)) = g2_cfrag_to_row4_946(g2_pack4_bf(o0[0], o0[1], o0[2], o0[3]));
-                        *reinterpret_cast<v4bh*>(os + os32(m, 16 + gcol4)) = g2_cfrag_to_row4_946(g2_pack4_bf(o1[0], o1[1], o1[2], o1[3]));
+                        const int gcol4 = q4 << 2;
+                        *reinterpret_cast<v4bh*>(os + os32(m, 0  + gcol4)) = g2_pack4_bf(o0[0], o0[1], o0[2], o0[3]);
+                        *reinterpret_cast<v4bh*>(os + os32(m, 16 + gcol4)) = g2_pack4_bf(o1[0], o1[1], o1[2], o1[3]);
                         r1a_o_wave_order();
                         const int r_o = l >> 2, c8 = (l & 3) * 8;
                         const int orow = 16 * r1 + r_o;

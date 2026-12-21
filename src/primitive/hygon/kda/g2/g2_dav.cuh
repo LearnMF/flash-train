@@ -172,20 +172,19 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
                     #pragma unroll
                     for (int jt = 0; jt < 4; ++jt) {
                         const v8bh_l16 vn_pair = reinterpret_cast<const v8bh_l16*>(slab)[(4 * jt + vp) * 64 + l];
-                        acc[jt] = mmac(df0, __builtin_shufflevector(vn_pair, vn_pair, 0, 1, 2, 3), acc[jt]);
-                        acc[jt] = mmac(df1, __builtin_shufflevector(vn_pair, vn_pair, 4, 5, 6, 7), acc[jt]);
+                        acc[jt] = mmac_row4(df0, __builtin_shufflevector(vn_pair, vn_pair, 0, 1, 2, 3), acc[jt]);
+                        acc[jt] = mmac_row4(df1, __builtin_shufflevector(vn_pair, vn_pair, 4, 5, 6, 7), acc[jt]);
                     }
                 }
                 lds_barrier();
                 float* dAs = reinterpret_cast<float*>(slab);
                 #pragma unroll
                 for (int jt = 0; jt < 4; ++jt) {
-                    const int t = 16 * wv + (l & 15), j0 = 16 * jt + (l >> 4);
+                    const int t = 16 * wv + (l & 15), j0 = 16 * jt + ((l >> 4) << 2);
+                    f4 v4;
                     #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const float val = (t >= j0 + 4 * e) ? acc[jt][e] * p.scale : 0.f;
-                        dAs[iA(t, j0 + 4 * e)] = val;
-                    }
+                    for (int e = 0; e < 4; ++e) v4[e] = (t >= j0 + e) ? acc[jt][e] * p.scale : 0.f;
+                    *reinterpret_cast<f4*>(dAs + iA(t, j0)) = v4;
                 }
                 lds_barrier();
                 #pragma unroll

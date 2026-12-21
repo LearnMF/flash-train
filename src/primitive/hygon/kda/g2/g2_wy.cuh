@@ -1705,7 +1705,11 @@ __device__ __forceinline__ int s4a946_aix(int r, int c) { return r * 64 + (c ^ (
 __device__ __forceinline__ int s4a946_daix(int r, int c) { return r * 64 + (c ^ ((r & 15) << 2)); }
 
 template <bool VL>
+#if G2_ARCH_946
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3), hcu_enable_v_mmac_cluster))
+#else
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3)))
+#endif
 p3_wy_s4a_946_kernel(WyS4AParams p_) {
 #if G2_ARCH_946
     const WyS4AParams p{g2_glb(p_.kgb), g2_glb(p_.v_vb), g2_glb(p_.A), g2_glb(p_.h), g2_glb(p_.dv), g2_glb(p_.beta), g2_glb(p_.v_row), g2_glb(p_.dv2), g2_glb(p_.dwT), g2_glb(p_.dA), g2_glb(p_.db_part), p_.T, p_.H, p_.NT, g2_glb(p_.ctok), g2_glb(p_.clen), g2_glb(p_.dv2c), p_.hf};
@@ -1810,19 +1814,19 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         float db = 0.f;
         {
             const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
-            const int gcol4 = g2_cfrag_gcol_946(q) << 2;
+            const int gcol4 = q << 2;
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) {
                 f4 acc = {0.f, 0.f, 0.f, 0.f};
                 const v8bh_l16 b01 = __builtin_hcu_ds_read_m32x16_bf16(&sm.S[g2_hb_idx946(mr0, 16 * vt + 8 * (l & 1))]);
                 const v8bh_l16 b23 = __builtin_hcu_ds_read_m32x16_bf16(&sm.S[g2_hb_idx946(mr1, 16 * vt + 8 * (l & 1))]);
-                acc = mmac(aa[0], __builtin_shufflevector(b01, b01, 0, 1, 2, 3), acc);
-                acc = mmac(aa[1], __builtin_shufflevector(b01, b01, 4, 5, 6, 7), acc);
-                acc = mmac(aa[2], __builtin_shufflevector(b23, b23, 0, 1, 2, 3), acc);
-                acc = mmac(aa[3], __builtin_shufflevector(b23, b23, 4, 5, 6, 7), acc);
+                acc = mmac_row4(aa[0], __builtin_shufflevector(b01, b01, 0, 1, 2, 3), acc);
+                acc = mmac_row4(aa[1], __builtin_shufflevector(b01, b01, 4, 5, 6, 7), acc);
+                acc = mmac_row4(aa[2], __builtin_shufflevector(b23, b23, 0, 1, 2, 3), acc);
+                acc = mmac_row4(aa[3], __builtin_shufflevector(b23, b23, 4, 5, 6, 7), acc);
                 const int vix = s4a946_vix(tr, 16 * vt + gcol4);
-                const v4bh vv_c = g2_row4_to_cfrag_946(ld8(&sm.u0[vix]));
-                const v4bh o = g2_cfrag_to_row4_946(g2_pack4_bf(acc[0] * beta_t, acc[1] * beta_t, acc[2] * beta_t, acc[3] * beta_t));
+                const v4bh vv_c = ld8(&sm.u0[vix]);
+                const v4bh o = g2_pack4_bf(acc[0] * beta_t, acc[1] * beta_t, acc[2] * beta_t, acc[3] * beta_t);
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) db = __builtin_fmaf(acc[e], bf2f(vv_c[e]), db);
                 *reinterpret_cast<v4bh*>(&sm.u0[vix]) = o;
@@ -1928,17 +1932,16 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         f4 xc[4];
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) xc[ut] = f4{0.f, 0.f, 0.f, 0.f};
+        // V_MMAC LIT=1, LTS=1 (mmac_col4): hardware-transposed C[row=16*r+4*q+e, col=16*ut+m] -> 4x coalesced ds_write_b64 (kills 16 scalar b16 writes!)
         #pragma unroll
         for (int st = 0; st < 4; ++st)
             #pragma unroll
             for (int ut = 0; ut < 4; ++ut)
-                xc[ut] = mmac(da[st], ld8(&sm.As[g2_vb64_idx946(16 * ut + pm, 16 * st + 4 * q)]), xc[ut]);
+                xc[ut] = mmac_col4(da[st], ld8(&sm.As[g2_vb64_idx946(16 * ut + m, 16 * st + 4 * q)]), xc[ut]);
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) {
             const v4bh xp = g2_pack4_bf(xc[ut][0], xc[ut][1], xc[ut][2], xc[ut][3]);
-            #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                reinterpret_cast<short*>(sm.u0)[(16 * ut + 4 * q + e) * 72 + tr] = xp[e];
+            *reinterpret_cast<v4bh*>(&sm.u0[(16 * ut + m) * 72 + 16 * r + 4 * q]) = xp;
         }
         lds_barrier();
         float* const dA_stg = reinterpret_cast<float*>(sm.S);
@@ -1949,7 +1952,7 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         for (int st = 0; st < 4; ++st)
             #pragma unroll
             for (int ut = 0; ut < 4; ++ut)
-                acc4[ut] = mmac(aa[st], ld8(&sm.u0[(16 * ut + pm) * 72 + 16 * st + 4 * q]), acc4[ut]);
+                acc4[ut] = mmac_row4(aa[st], ld8(&sm.u0[(16 * ut + m) * 72 + 16 * st + 4 * q]), acc4[ut]);
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) {
             f4 dak;
