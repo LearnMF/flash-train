@@ -740,8 +740,10 @@ extern "C" int g2_bwd_tail2(const void* dq, const void* dk, const void* dg,
                      (float)lower_bound, (float)beta_scale,
                      use_l2, use_beta, H, NT, ctok, clen, gate_none, beta_f32};
     p.no_cast = (no_cast && !use_l2) ? 1 : 0;
-    // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0
-    p.order = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER", g2::g2_cur_gfx938() && H % 32 == 0 ? 1 : 0);
+    // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0;
+    // gfx946: head-fastest also wins on H=48 (+0.8% bwd on 32K/48 & 64K/48), enable for H >= 32.
+    p.order = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER",
+                                   (g2::g2_cur_gfx946() ? (H >= 32) : (g2::g2_cur_gfx938() && H % 32 == 0)) ? 1 : 0);
     p.order_m = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER_M", 4);
     if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
     const dim3 tgrid(NT, H);

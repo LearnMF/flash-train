@@ -1436,7 +1436,13 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
             else             hipLaunchKernelGGL((g2_dhu_v8b4_n16_kernel<0, false, true>), dim3(8, nseg * H), dim3(256), 0, s, p);
             return (int)hipGetLastError();
         }
-        if (is946 && prod && lin && (long)nseg * H >= g2_env_long("KDA_G2_DHU_WIDE_MIN_H", 96)) {
+        // gfx946 96-CU: 64-col wide (2 CTAs/head) eliminates 128-CTA tail quantization at H=32 (64 CTAs)
+        // and fills 1 exact wave at H=48 (96 CTAs) / 2 waves at H=96 (192 CTAs) while halving K-side reads;
+        // H=64 stays on 32-col dhu4 (256 CTAs vs 128-CTA 2-wave tail).
+        const long nh_946 = (long)nseg * H;
+        const long wmin_946 = g2_env_long("KDA_G2_DHU_WIDE_MIN_H", -1);
+        const bool use_dhu_wide = (wmin_946 >= 0) ? (nh_946 >= wmin_946) : ((nh_946 >= 32 && nh_946 <= 48) || nh_946 >= 96);
+        if (is946 && prod && lin && use_dhu_wide) {
             hipLaunchKernelGGL((g2_dhu_v8b4w_kernel<true>), dim3(2, nseg * H), dim3(256), 0, s, p);
             return (int)hipGetLastError();
         }
@@ -1455,7 +1461,10 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
         else             hipLaunchKernelGGL((g2_dhu_v8b4_n16_kernel<0, false>), dim3(8, nseg * H), dim3(256), 0, s, p);
         return (int)hipGetLastError();
     }
-    if (is946 && prod && lin && (long)nseg * H >= g2_env_long("KDA_G2_DHU_WIDE_MIN_H", 96)) {
+    const long nh_946 = (long)nseg * H;
+    const long wmin_946 = g2_env_long("KDA_G2_DHU_WIDE_MIN_H", -1);
+    const bool use_dhu_wide = (wmin_946 >= 0) ? (nh_946 >= wmin_946) : ((nh_946 >= 32 && nh_946 <= 48) || nh_946 >= 96);
+    if (is946 && prod && lin && use_dhu_wide) {
         hipLaunchKernelGGL((g2_dhu_v8b4w_kernel<false>), dim3(2, nseg * H), dim3(256), 0, s, p);
         return (int)hipGetLastError();
     }
