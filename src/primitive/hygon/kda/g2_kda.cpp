@@ -20,7 +20,7 @@ template<typename Problem>
 Result checkCommon(const Problem& problem, const Constraints& constraints,
                    std::initializer_list<std::pair<std::size_t, FTrainNumericType>> types) {
     if (!kda_g2::deviceSupported(constraints.getDeviceId())) {
-        return Result(FTRAIN_STATUS_UNSUPPORTED, "G2 KDA kernels target gfx936 only");
+        return Result(FTRAIN_STATUS_UNSUPPORTED, "G2 KDA kernels target gfx936/gfx938/gfx946 only");
     }
     const KdaShape& shape = problem.getShape();
     if (shape.key_dim != kHeadDim || shape.value_dim != kHeadDim) {

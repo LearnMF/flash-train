@@ -55,6 +55,10 @@ struct GateParams {
     int H;
     const int* ctok; const int* clen;   // varlen phase 2 (null = dense)
     int NT = 0, order = 0, order_m = 4; // kra P-938o2: CTA visiting order (g2_cta_order)
+    float* gn_raw = nullptr;
+    float* gn = nullptr;
+    float* gn_nat = nullptr;
+    int kp = 0;
 };
 
 // Lane c (0..63) owns columns 2c, 2c+1; quarter w (0..3) scans rows [16w, 16w+16)
@@ -67,12 +71,189 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
     // between the two instances on full chunks.  Pin contraction off for the whole body
     // so both instantiations emit identical arithmetic.
     #pragma clang fp contract(off)
+#if G2_ARCH_946
+    __shared__ __align__(16) float2 sTot[8][64];
+#else
     __shared__ float2 sTot[4][64];
+#endif
     int i, hh;
     g2_cta_order(p.order, p.order_m, p.H, p.NT, i, hh);   // kra P-938o2
     const int c = threadIdx.x & 63, w = threadIdx.x >> 6;
     const long t0 = g2_row_tok<VL>(p.ctok, i);
     const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) {
+        if (cl == 0) return;  // trailing slack chunk
+    }
+#if G2_ARCH_946
+    if constexpr (GATE == 1 && KDA_B1_SIG) {
+        // Bit-identical to g2_wu_946_4cta_fg_kernel Phase 0 (8-block x 8-row Kahan scan, 16B stores).
+        typedef float pf2 __attribute__((ext_vector_type(2)));
+        auto ps = [](pf2 a, pf2 b) {
+            #pragma clang fp contract(off)
+            return __builtin_elementwise_fma(b, pf2{-1.f, -1.f}, a);
+        };
+        const int tid = threadIdx.x;
+        const int c32 = tid & 31, b8 = tid >> 5, vq = c32 << 2, r0_ = b8 << 3;
+        const size_t rstride = (size_t)p.H * 128;
+        const size_t sbase = ((size_t)t0 * p.H + hh) * 128;
+        const uint32_t rs32 = (uint32_t)p.H * 128u;
+        const short* const g_raw = reinterpret_cast<const short*>(p.g_raw);
+        float* const g_out = p.g_out;
+        const float A_val = expf(p.A_log[hh]);
+        const f4 dt4 = ld16f(p.dt_bias + hh * 128 + vq);
+        const pf2 dt_lo = {dt4[0], dt4[1]}, dt_hi = {dt4[2], dt4[3]};
+        const pf2 mA_rln2 = {-A_val * 1.4426950408889634f, -A_val * 1.4426950408889634f};
+        const pf2 lb2 = {p.lower_bound, p.lower_bound};
+        const pf2 gsc2 = {p.scale, p.scale};
+        g2_vl_dispatch<VL>(cl, [&](auto mode_) {
+            constexpr int M = decltype(mode_)::value;
+            auto wa = [&](auto* base, int j, int vq_) {
+                using E = std::remove_pointer_t<decltype(base)>;
+                if constexpr (M == 2) return base + sbase + (size_t)j * rstride + vq_;
+                else return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base + sbase)
+                                                 + (uint32_t)((uint32_t)j * rs32 + (uint32_t)vq_) * (uint32_t)sizeof(E));
+            };
+            pf2 rn_lo = {0.f, 0.f}, cm_lo = {0.f, 0.f};
+            pf2 rn_hi = {0.f, 0.f}, cm_hi = {0.f, 0.f};
+            pf2 vp_lo[8], vp_hi[8];
+            #pragma unroll
+            for (int gh = 0; gh < 2; ++gh) {
+                v4bh gr[4];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int r = r0_ + 4 * gh + s;
+                    gr[s] = g2_row_ok<M>(r, cl) ? *reinterpret_cast<const v4bh*>(wa(g_raw, r, vq)) : v4bh{0, 0, 0, 0};
+                }
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    #pragma clang fp contract(off)
+                    const int u = 4 * gh + s;
+                    const pf2 g_lo = {bf2f(gr[s][0]), bf2f(gr[s][1])};
+                    const pf2 g_hi = {bf2f(gr[s][2]), bf2f(gr[s][3])};
+                    const pf2 e_lo = (g_lo + dt_lo) * mA_rln2;
+                    const pf2 e_hi = (g_hi + dt_hi) * mA_rln2;
+                    const pf2 ex_lo = pf2{__builtin_amdgcn_exp2f(e_lo.x), __builtin_amdgcn_exp2f(e_lo.y)} + 1.f;
+                    const pf2 ex_hi = pf2{__builtin_amdgcn_exp2f(e_hi.x), __builtin_amdgcn_exp2f(e_hi.y)} + 1.f;
+                    const pf2 gt_lo = lb2 * pf2{__builtin_amdgcn_rcpf(ex_lo.x), __builtin_amdgcn_rcpf(ex_lo.y)};
+                    const pf2 gt_hi = lb2 * pf2{__builtin_amdgcn_rcpf(ex_hi.x), __builtin_amdgcn_rcpf(ex_hi.y)};
+                    if constexpr (M == 2) {
+                        if (r0_ + u < cl) {
+                            {
+                                const pf2 y = ps(gt_lo, cm_lo), t = rn_lo + y;
+                                cm_lo = ps(ps(t, rn_lo), y); rn_lo = t;
+                            }
+                            {
+                                const pf2 y = ps(gt_hi, cm_hi), t = rn_hi + y;
+                                cm_hi = ps(ps(t, rn_hi), y); rn_hi = t;
+                            }
+                        }
+                        vp_lo[u] = ps(rn_lo, cm_lo);
+                        vp_hi[u] = ps(rn_hi, cm_hi);
+                    } else {
+                        {
+                            const pf2 y = ps(gt_lo, cm_lo), t = rn_lo + y;
+                            cm_lo = ps(ps(t, rn_lo), y); rn_lo = t; vp_lo[u] = ps(rn_lo, cm_lo);
+                        }
+                        {
+                            const pf2 y = ps(gt_hi, cm_hi), t = rn_hi + y;
+                            cm_hi = ps(ps(t, rn_hi), y); rn_hi = t; vp_hi[u] = ps(rn_hi, cm_hi);
+                        }
+                    }
+                }
+            }
+            const pf2 tot_lo = ps(rn_lo, cm_lo);
+            const pf2 tot_hi = ps(rn_hi, cm_hi);
+            f4* const sT = reinterpret_cast<f4*>(sTot);
+            sT[b8 * 32 + c32] = f4{tot_lo.x, tot_lo.y, tot_hi.x, tot_hi.y};
+            lds_barrier();
+            const int last_b = (M == 2 ? (cl - 1) : 63) >> 3;
+            pf2 cy_lo = {0.f, 0.f}, cq_lo = {0.f, 0.f};
+            pf2 cy_hi = {0.f, 0.f}, cq_hi = {0.f, 0.f};
+            pf2 carry_lo = {0.f, 0.f}, carry_hi = {0.f, 0.f};
+            if constexpr (M == 2) {
+                for (int b = 0; b <= last_b; ++b) {
+                    #pragma clang fp contract(off)
+                    const pf2 c_lo = ps(cy_lo, cq_lo);
+                    const pf2 c_hi = ps(cy_hi, cq_hi);
+                    if (b == b8) {
+                        carry_lo = c_lo;
+                        carry_hi = c_hi;
+                    }
+                    const f4 st = sT[b * 32 + c32];
+                    if (b == last_b) {
+                        cy_lo = (pf2{st[0], st[1]} + c_lo) * gsc2;
+                        cy_hi = (pf2{st[2], st[3]} + c_hi) * gsc2;
+                        break;
+                    }
+                    {
+                        const pf2 y = ps(pf2{st[0], st[1]}, cq_lo), t = cy_lo + y;
+                        cq_lo = ps(ps(t, cy_lo), y); cy_lo = t;
+                    }
+                    {
+                        const pf2 y = ps(pf2{st[2], st[3]}, cq_hi), t = cy_hi + y;
+                        cq_hi = ps(ps(t, cy_hi), y); cy_hi = t;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    #pragma clang fp contract(off)
+                    const pf2 c_lo = ps(cy_lo, cq_lo);
+                    const pf2 c_hi = ps(cy_hi, cq_hi);
+                    if (b == b8) {
+                        carry_lo = c_lo;
+                        carry_hi = c_hi;
+                    }
+                    const f4 st = sT[b * 32 + c32];
+                    if (b == 7) {
+                        cy_lo = (pf2{st[0], st[1]} + c_lo) * gsc2;
+                        cy_hi = (pf2{st[2], st[3]} + c_hi) * gsc2;
+                    } else {
+                        {
+                            const pf2 y = ps(pf2{st[0], st[1]}, cq_lo), t = cy_lo + y;
+                            cq_lo = ps(ps(t, cy_lo), y); cy_lo = t;
+                        }
+                        {
+                            const pf2 y = ps(pf2{st[2], st[3]}, cq_hi), t = cy_hi + y;
+                            cq_hi = ps(ps(t, cy_hi), y); cy_hi = t;
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                #pragma clang fp contract(off)
+                const int j = r0_ + u;
+                if (g2_row_ok<M>(j, cl)) {
+                    const pf2 glo = (vp_lo[u] + carry_lo) * gsc2;
+                    const pf2 ghi = (vp_hi[u] + carry_hi) * gsc2;
+                    *reinterpret_cast<f4*>(wa(g_out, j, vq)) = f4{glo.x, glo.y, ghi.x, ghi.y};
+                }
+            }
+            if (b8 == 7 && p.gn != nullptr) {
+                const f4 gl_reg = {cy_lo.x, cy_lo.y, cy_hi.x, cy_hi.y};
+                const size_t gn_base = ((size_t)hh * p.NT + i) * 128;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int d = vq + e;
+                    const float x = gl_reg[e];
+                    const float ev = exp2f(x);
+                    const int a = d >> 4, b_ = (d >> 2) & 3, cc = d & 3;
+                    const size_t go = gn_base + (size_t)a * 16 + cc * 4 + b_;
+                    p.gn[go] = ev;
+                    if (p.kp) {
+                        const size_t gj = gn_base + d;
+                        p.gn_nat[gj] = ev;
+                        p.gn_raw[gj] = x;
+                    } else {
+                        p.gn_raw[go] = x;
+                    }
+                }
+            }
+        });
+        return;
+    }
+#endif
     const size_t step = (size_t)p.H * 128;
     const size_t base = ((size_t)t0 * p.H + hh) * 128 + 2 * c;
     float A = 0.f, dt0 = 0.f, dt1 = 0.f;
@@ -152,12 +333,39 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
         cc.y = (ty - carry.y) - yy; carry.y = ty;
     }
     carry = float2{carry.x - cc.x, carry.y - cc.y};
+    const int last_r = VL ? cl - 1 : 63;
+    float2 last_out = float2{0.f, 0.f};
     #pragma unroll
     for (int u = 0; u < 16; ++u) {
         const int r = r0 + u;
-        if (!VL || r < cl)
-            *reinterpret_cast<float2*>(p.g_out + base + (size_t)r * step) =
-                float2{(v[u].x + carry.x) * p.scale, (v[u].y + carry.y) * p.scale};
+        if (!VL || r < cl) {
+            const float2 out = float2{(v[u].x + carry.x) * p.scale, (v[u].y + carry.y) * p.scale};
+            *reinterpret_cast<float2*>(p.g_out + base + (size_t)r * step) = out;
+            if constexpr (VL) {
+                if (r == last_r) last_out = out;
+            } else if (u == 15) {
+                last_out = out;
+            }
+        }
+    }
+    if (p.gn != nullptr && last_r >= r0 && last_r < r0 + 16) {
+        const size_t gn_base = ((size_t)hh * p.NT + i) * 128;
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int d = 2 * c + e;
+            const float x = e == 0 ? last_out.x : last_out.y;
+            const float ev = exp2f(x);
+            const int a = d >> 4, b_ = (d >> 2) & 3, cc = d & 3;
+            const size_t go = gn_base + (size_t)a * 16 + cc * 4 + b_;
+            p.gn[go] = ev;
+            if (p.kp) {
+                const size_t gj = gn_base + d;
+                p.gn_nat[gj] = ev;
+                p.gn_raw[gj] = x;
+            } else {
+                p.gn_raw[go] = x;
+            }
+        }
     }
 }
 
@@ -185,15 +393,16 @@ extern "C" int g2_head_l2n2(const void* q, const void* k, void* qn, void* kn, vo
 }
 
 // NT chunks x H heads; dense (ctok == null): chunk i = rows [64i, 64i+64).
-extern "C" int g2_head_gate(const void* g_raw, const void* A_log, const void* dt_bias,
-                            void* g_out, double lower_bound, double scale, int gate, int NT,
-                            int H, const int* ctok, const int* clen, hipStream_t s) {
+extern "C" int g2_head_gate2(const void* g_raw, const void* A_log, const void* dt_bias,
+                             void* g_out, double lower_bound, double scale, int gate, int NT,
+                             int H, const int* ctok, const int* clen,
+                             void* gn_raw, void* gn, void* gn_nat, int kp, hipStream_t s) {
     if (NT <= 0) return 0;
     if ((ctok == nullptr) != (clen == nullptr)) return -1;
     g2::GateParams p{g_raw, (const float*)A_log, (const float*)dt_bias, (float*)g_out,
                      (float)lower_bound, (float)scale, H, ctok, clen};
     p.NT = NT;
-    // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0 (1.4-2.1x at H = 32 / 64)
+    p.gn_raw = (float*)gn_raw; p.gn = (float*)gn; p.gn_nat = (float*)gn_nat; p.kp = kp;
     p.order = (int)g2::g2_env_long("KDA_G2_GATE_ORDER", g2::g2_cur_gfx938() && H % 32 == 0 ? 1 : 0);
     p.order_m = (int)g2::g2_env_long("KDA_G2_GATE_ORDER_M", 4);
     if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
@@ -207,6 +416,14 @@ extern "C" int g2_head_gate(const void* g_raw, const void* A_log, const void* dt
     }
     return (int)hipGetLastError();
 }
+
+extern "C" int g2_head_gate(const void* g_raw, const void* A_log, const void* dt_bias,
+                            void* g_out, double lower_bound, double scale, int gate, int NT,
+                            int H, const int* ctok, const int* clen, hipStream_t s) {
+    return g2_head_gate2(g_raw, A_log, dt_bias, g_out, lower_bound, scale, gate, NT, H, ctok, clen,
+                         nullptr, nullptr, nullptr, 0, s);
+}
+
 
 extern "C" int g2_head_beta_sigmoid(const void* x, int x_bf16, void* y, double scale, long n,
                                     hipStream_t s) {

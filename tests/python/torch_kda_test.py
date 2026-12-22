@@ -19,10 +19,10 @@ import flash_train.torch as ft
 def _gfx936():
     if not torch.cuda.is_available():
         return False
-    return getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith(("gfx936", "gfx938"))
+    return getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith(("gfx936", "gfx938", "gfx946"))
 
 
-pytestmark = pytest.mark.skipif(not _gfx936(), reason="the G2 KDA kernels target gfx936 / gfx938")
+pytestmark = pytest.mark.skipif(not _gfx936(), reason="the G2 KDA kernels target gfx936 / gfx938 / gfx946")
 
 TOL = {"o": 2e-2, "q": 4e-2, "k": 4e-2, "v": 4e-2, "g": 6e-2, "beta": 6e-2, "A_log": 6e-2, "dt_bias": 6e-2}
 
@@ -223,17 +223,20 @@ def _spy_saves(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("H,policy,want", [
-    (4, None, (False, True, True)),    # measured policy: save h at <= 64 heads
-    (4, True, (False, True, True)),
-    (4, False, (False, True, False)),  # minimal set: no h
-    (64, None, (False, True, True)),
-    (68, None, (False, True, False)),  # > 64 heads: no h outside a checkpoint recompute
-    (68, True, (False, True, True)),
-])
-def test_disable_recompute_selects_the_saved_set(monkeypatch, H, policy, want):
+@pytest.mark.parametrize("case", ["small_auto", "small_true", "small_false", "at_limit", "over_limit_auto", "over_limit_true"])
+def test_disable_recompute_selects_the_saved_set(monkeypatch, case):
     """chunk_kda's disable_recompute (FLA's meaning) picks what the forward keeps; the result is
     bit-identical to the measured policy either way."""
+    import flash_train.torch.kda as kda_mod
+    limit = kda_mod._save_h_max_heads(torch.device("cuda"))
+    H, policy, want = {
+        "small_auto": (4, None, (False, True, True)),
+        "small_true": (4, True, (False, True, True)),
+        "small_false": (4, False, (False, True, False)),
+        "at_limit": (limit, None, (False, True, True)),
+        "over_limit_auto": (limit + 4, None, (False, True, False)),
+        "over_limit_true": (limit + 4, True, (False, True, True)),
+    }[case]
     seen = _spy_saves(monkeypatch)
     x = _fla_inputs(1, 128, H, seed=H)
     d_o = make_d_o(128, H, seed=H + 1).view(1, 128, H, 128)
@@ -281,8 +284,10 @@ def test_kernel_knobs_need_ftrain_kda_dev():
     """The G2 kernels' KDA_G2_* knobs (hip_kda research switches) are ignored unless FTRAIN_KDA_DEV
     is set: a hip_kda environment cannot change flash-train's kernel choice (each process reads
     the switch once, hence the subprocesses)."""
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
     base = _kernel_names()
-    knob = {"KDA_G2_S4A_AFS_MAXH": "0"}  # H = 4 <= 12 takes the AFS s4a instance by default
+    # gfx946 runs its own s4a kernel regardless of S4A_AFS_MAXH; flip NARROW_MAX_H=0 there instead.
+    knob = {"KDA_G2_NARROW_MAX_H": "0"} if arch.startswith("gfx946") else {"KDA_G2_S4A_AFS_MAXH": "0"}
     assert _kernel_names(**knob) == base
     assert _kernel_names(**knob, FTRAIN_KDA_DEV="0") == base
     assert _kernel_names(**knob, FTRAIN_KDA_DEV="1") != base

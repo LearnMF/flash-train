@@ -130,6 +130,10 @@ __global__ void g2_arch_probe_kernel(int* out) {
 #if defined(__gfx938__) && !(__has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts) && \
                              __has_builtin(__builtin_hcu_mmac_16x16x8_f32_lit_lts))
     *out = 0;
+#elif defined(__gfx946__) && !(__has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts) && \
+                               (__has_builtin(__builtin_hcu_mmac_16x16x4_f32_vstep_lts) || \
+                                __has_builtin(__builtin_hcu_mmac_16x16x4_f32)))
+    *out = 0;
 #else
     *out = 1;
 #endif

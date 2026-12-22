@@ -45,12 +45,13 @@ struct Ports {
     }
 };
 
-// The KDA primitives run on gfx936 and gfx938 (the latter through its native MMAC builtins).
+// The KDA primitives run on gfx936, gfx938, and gfx946 (latter two through native MMAC builtins).
 bool onSupportedArch() {
     int device = 0;
     hipDeviceProp_t prop;
     return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&prop, device) == hipSuccess &&
-           (std::strncmp(prop.gcnArchName, "gfx936", 6) == 0 || std::strncmp(prop.gcnArchName, "gfx938", 6) == 0);
+           (std::strncmp(prop.gcnArchName, "gfx936", 6) == 0 || std::strncmp(prop.gcnArchName, "gfx938", 6) == 0 ||
+            std::strncmp(prop.gcnArchName, "gfx946", 6) == 0);
 }
 
 constexpr FTrainKdaAttributes kGate{0.0883883F, -5.0F, 1, 1};

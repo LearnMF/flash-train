@@ -24,6 +24,22 @@ if(FTRAIN_BUILD_TORCH_BINDINGS)
                    "${_ftrain_c10_link_libraries}")
     endif()
   endif()
+  # DTK's MIOpen CMake config may reference /usr/lib/x86_64-linux-gnu/librt.so, which is absent
+  # on newer glibc distributions (librt is merged into libc / librt.a).
+  if(TARGET MIOpen)
+    get_target_property(_ftrain_miopen_libs MIOpen INTERFACE_LINK_LIBRARIES)
+    if(_ftrain_miopen_libs)
+      set(_ftrain_miopen_libs_clean "")
+      foreach(_lib IN LISTS _ftrain_miopen_libs)
+        if(_lib MATCHES "librt\\.so$" AND NOT EXISTS "${_lib}")
+          list(APPEND _ftrain_miopen_libs_clean rt)
+        else()
+          list(APPEND _ftrain_miopen_libs_clean "${_lib}")
+        endif()
+      endforeach()
+      set_property(TARGET MIOpen PROPERTY INTERFACE_LINK_LIBRARIES "${_ftrain_miopen_libs_clean}")
+    endif()
+  endif()
 
   # This HCU TorchConfig defines no torch_python imported target.
   find_library(FTRAIN_TORCH_PYTHON_LIBRARY torch_python HINTS "${TORCH_INSTALL_PREFIX}/lib")
