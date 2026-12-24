@@ -54,7 +54,7 @@ struct GateParams {
     float lower_bound, scale;
     int H;
     const int* ctok; const int* clen;   // varlen phase 2 (null = dense)
-    int NT = 0, order = 0, order_m = 4; // kra P-938o2: CTA visiting order (g2_cta_order)
+    int NT = 0, order = 0, order_m = 4;
     // Optional fused chunk-end Gn emission (replaces separate kda_gn_all launch in backward)
     float* gn_raw = nullptr;
     float* gn = nullptr;
@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
     #pragma clang fp contract(off)
     __shared__ float2 sTot[4][64];
     int i, hh;
-    g2_cta_order(p.order, p.order_m, p.H, p.NT, i, hh);   // kra P-938o2
+    g2_cta_order(p.order, p.order_m, p.H, p.NT, i, hh);
     const int c = threadIdx.x & 63, w = threadIdx.x >> 6;
     const long t0 = g2_row_tok<VL>(p.ctok, i);
     const int cl = g2_row_len<VL>(p.clen, i);
@@ -90,84 +90,6 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
         dt0 = d2.x; dt1 = d2.y;
     }
     const int r0 = 16 * w;
-#if defined(__gfx938__)
-    // gfx938: 32-bit saddr offsets + packed fp32 Kahan scan/carry + optional fused Gn emission (bit-identical)
-    const uint32_t step32 = (uint32_t)p.H * 128u, lo = 2u * (uint32_t)c;
-    const size_t cb = ((size_t)t0 * p.H + hh) * 128;
-    const char* g_in_b = reinterpret_cast<const char*>(
-        GATE == 1 ? static_cast<const void*>(reinterpret_cast<const short*>(p.g_raw) + cb)
-                  : static_cast<const void*>(reinterpret_cast<const float*>(p.g_raw) + cb));
-    char* g_out_b = reinterpret_cast<char*>(p.g_out + cb);
-    if constexpr (GATE == 1 && KDA_B1_SIG) {
-        uint32_t gr[16];
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-            const int r = r0 + u;
-            const bool ok = !VL || r < cl;
-            const uint32_t o = lo + (uint32_t)r * step32;
-            gr[u] = ok ? *reinterpret_cast<const uint32_t*>(g_in_b + o * 2u) : 0u;
-        }
-        const f2 dt2 = {dt0, dt1};
-        f2 rn = {0.f, 0.f}, cm = {0.f, 0.f};
-        f2 v[16];
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-            const f2 e = -(A * (g2_bf2f2(gr[u]) + dt2)) * 1.4426950408889634f;
-            const f2 ex = f2{__builtin_amdgcn_exp2f(e.x), __builtin_amdgcn_exp2f(e.y)} + 1.f;
-            f2 gt = p.lower_bound * f2{__builtin_amdgcn_rcpf(ex.x), __builtin_amdgcn_rcpf(ex.y)};
-            if (VL && r0 + u >= cl) gt = f2{0.f, 0.f};
-            const f2 y = g2_pk_sub(gt, cm), t = rn + y;
-            cm = g2_pk_sub(g2_pk_sub(t, rn), y); rn = t;
-            v[u] = rn;
-        }
-        const f2 tot = g2_pk_sub(rn, cm);
-        sTot[w][c] = float2{tot.x, tot.y};
-        lds_barrier();
-        f2 cy = {0.f, 0.f}, cq = {0.f, 0.f};
-        for (int b = 0; b < w; ++b) {
-            const float2 s = sTot[b][c];
-            const f2 y = g2_pk_sub(f2{s.x, s.y}, cq), t = cy + y;
-            cq = g2_pk_sub(g2_pk_sub(t, cy), y); cy = t;
-        }
-        const f2 carry = g2_pk_sub(cy, cq);
-        const int last_r = VL ? cl - 1 : 63;
-        f2 last_out = {0.f, 0.f};
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-            const int r = r0 + u;
-            if (!VL || r < cl) {
-                const f2 out = (v[u] + carry) * p.scale;
-                const uint32_t o = lo + (uint32_t)r * step32;
-                *reinterpret_cast<float2*>(g_out_b + o * 4u) = float2{out.x, out.y};
-                if constexpr (VL) {
-                    if (r == last_r) last_out = out;
-                } else if (u == 15) {
-                    last_out = out;
-                }
-            }
-        }
-        if (p.gn != nullptr && last_r >= r0 && last_r < r0 + 16) {
-            const size_t gn_base = ((size_t)hh * p.NT + i) * 128;
-            #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int d = 2 * c + e;
-                const float x = e == 0 ? last_out.x : last_out.y;
-                const float ev = exp2f(x);
-                const int a = d >> 4, b_ = (d >> 2) & 3, cc = d & 3;
-                const size_t go = gn_base + (size_t)a * 16 + cc * 4 + b_;
-                p.gn[go] = ev;
-                if (p.kp) {
-                    const size_t gj = gn_base + d;
-                    p.gn_nat[gj] = ev;
-                    p.gn_raw[gj] = x;
-                } else {
-                    p.gn_raw[go] = x;
-                }
-            }
-        }
-        return;
-    }
-#endif
     float2 v[16];
     #pragma unroll
     for (int u = 0; u < 16; ++u) {                      // independent loads first (ILP)
@@ -189,31 +111,10 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
     // the row index (FLA's tl.cumsum tree is O(log n)); the compensation rides along into
     // the carry so every prefix is the correctly-rounded-ish sum of its gates.
     float2 run = float2{0.f, 0.f}, cmp = float2{0.f, 0.f};
-#if G2_SIGFAST
-    bool fast = false;                                  // kra P-938sg (gfx938): range-free sigmoid when proven
-    if constexpr (GATE == 1 && !KDA_B1_SIG) {           // kra P-938sd: B1 never reads the range test
-        float mx = 0.f, sx = 0.f;
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) { g2_sig_acc(A * v[u].x, mx, sx); g2_sig_acc(A * v[u].y, mx, sx); }
-        fast = g2_sig_fast(mx, sx);
-    }
-#endif
     #pragma unroll
     for (int u = 0; u < 16; ++u) {
         float2 gt = v[u];
         if constexpr (GATE == 1) {
-#if G2_SIGFAST
-#if KDA_B1_SIG
-            if (true) {
-                gt.x = p.lower_bound * g2_sig_b1(A * gt.x);
-                gt.y = p.lower_bound * g2_sig_b1(A * gt.y);
-            } else
-#endif
-            if (fast) {
-                gt.x = p.lower_bound * rcp1(1.f + expf_core(-(A * gt.x)));
-                gt.y = p.lower_bound * rcp1(1.f + expf_core(-(A * gt.y)));
-            } else
-#endif
             {
             gt.x = p.lower_bound * (1.f / (1.f + expf(-(A * gt.x))));
             gt.y = p.lower_bound * (1.f / (1.f + expf(-(A * gt.y))));
@@ -309,8 +210,7 @@ extern "C" int g2_head_gate2(const void* g_raw, const void* A_log, const void* d
                      (float)lower_bound, (float)scale, H, ctok, clen};
     p.NT = NT;
     p.gn_raw = gn_raw; p.gn = gn; p.gn_nat = gn_nat; p.kp = kp;
-    // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0 (1.4-2.1x at H = 32 / 64)
-    p.order = (int)g2::g2_env_long("KDA_G2_GATE_ORDER", g2::g2_cur_gfx938() && H % 32 == 0 ? 1 : 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_GATE_ORDER", 0);
     p.order_m = (int)g2::g2_env_long("KDA_G2_GATE_ORDER_M", 4);
     if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
     const dim3 grid(NT, H), blk(256);
