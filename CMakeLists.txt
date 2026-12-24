@@ -25,7 +25,7 @@ option(FTRAIN_BUILD_TORCH_BINDINGS "Build the flash_train.torch PyTorch binding"
 option(FTRAIN_ENABLE_MOE "Build the in-tree MoE communication-fused operators (no Torch)" ON)
 option(FTRAIN_PLATFORM_HYGON_HIP "flash_train for hygon hip platform" OFF)
 set(FTRAIN_HYGON_HIP_ARCHS
-    "gfx936;gfx938"
+    "gfx938"
     CACHE STRING
           "Hygon hip architectures; used only when FTRAIN_PLATFORM_HYGON_HIP=ON"
 )

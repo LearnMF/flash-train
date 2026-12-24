@@ -3,7 +3,7 @@
 //
 // Vendored from the hip_kda G2 kernels (csrc/g2); kept byte-aligned with upstream.
 // clang-format off
-// G2 engine P1 (forward state recurrence) + P2 (reverse state recurrence), gfx936.
+// G2 engine P1 (forward state recurrence) + P2 (reverse state recurrence), gfx938.
 //
 // Verbatim extraction of the two verified prototypes:
 //   deepseek/handoff_20260925_G2_integration/src/prototypes/g2_engine.hip
@@ -319,7 +319,6 @@ __global__ void __launch_bounds__(512) g2_dhu_v8b_kernel(BwdNParams p) {
         st[0] = f4{0.f, 0.f, 0.f, 0.f};
         st[1] = st[0];
     }
-#if defined(__gfx938__)
     // gfx938 Wave 3b: zero-spill 1-step prefetch (116 VGPR <= 128, SCR=0), zero-redundancy
     // end-of-segment guard (nxt >= c0 -> kills dead c0 reloads & final write_dh), and
     // s == 0 && !ST zero-state skip (skips KgA/Gn loads, dhB writes/reads, and 8 GEMM-A MMACs
@@ -440,116 +439,6 @@ __global__ void __launch_bounds__(512) g2_dhu_v8b_kernel(BwdNParams p) {
         if (has_nxt) loadQW(nxt);
         if (has_nxt || hasDH) write_dh();
     }
-#else
-    v4bh ka[8], qb[4], wb[4], dof, dvf; f4 gl;       // dof: this wave's 1/8 of dO^T
-    auto loadKA = [&](int i) {
-        const bf16* src = dga(KgAc, ((i * 4 + r1) * 8) * 256 + l * 8);      // kra L16: paired
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) ld16x2(src + j * 512, ka[2 * j], ka[2 * j + 1]);
-    };
-    auto loadDV = [&](int i) { dvf = ld8(dga(dvc, ((i * 4 + r1) * 8 + 2 * vs + v1) * 256 + l * 4)); };
-    auto loadG = [&](int i) { gl = *reinterpret_cast<const f4*>(dga(Gnc, (i * 8 + wv) * 16 + (l >> 4) * 4)); };
-    auto loadQW = [&](int i) {
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {                    // kra L16: paired
-            ld16x2(dga(Qgc, ((i * 8 + wv) * 4) * 256 + j * 512 + l * 8), qb[2 * j], qb[2 * j + 1]);
-            ld16x2(dga(Wbc, ((i * 8 + wv) * 4) * 256 + j * 512 + l * 8), wb[2 * j], wb[2 * j + 1]);
-        }
-    };
-    auto loadDO = [&](int i) {
-        dof = ld8(dga(dOTc, ((i * 8 + 2 * vs + (wv >> 2)) * 4 + (wv & 3)) * 256 + l * 4));
-    };
-    v4bh hx[2];
-    auto write_dh = [&]() {
-        #pragma unroll
-        for (int vt = 0; vt < 2; ++vt)
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                hx[vt][e] = bf_rne_int(st[vt][e]);
-                reinterpret_cast<short*>(dhB)[(16 * vt + c_row(l)) * kPadK + 16 * wv + c_col(l, e)] = hx[vt][e];
-            }
-    };
-    const int last = c1 - 1;                             // dh = 0 at the segment end
-    loadKA(last); loadDV(last); loadG(last); loadQW(last); loadDO(last);
-    write_dh();
-    for (int s = 0; s < c1 - c0; ++s) {
-        const int i = last - s, nxt = i > c0 ? i - 1 : c0;
-        if (hasDH) {
-            #pragma unroll
-            for (int vt = 0; vt < 2; ++vt)
-                *reinterpret_cast<v4bh*>(p.dh + (((chunk + i) * 8 + 2 * vs + vt) * 8 + wv) * 256 + l * 4) = hx[vt];
-        }
-        dOs[s & 1][wv * 64 + l] = dof;                   // publish chunk i's dO^T slice
-        loadDO(nxt);                                     // a full step ahead of its publish
-        lds_barrier();                                   // dhB (entry state of chunk i) + dOs ready
-        // bN(dh) emit: slot (kt=wv, vt, l, e) = dh[16*wv + pi(m)][16*(2*vs+vt) + 4*(l>>4) + e]
-        if (hasBN) {
-            const int q4_ = l >> 4, m_ = l & 15;
-            const bf16* hbn_i = p.HbN + ((size_t)i * p.H + bh) * 16384;
-            #pragma unroll
-            for (int vt = 0; vt < 2; ++vt) {
-                v4bh val;
-                #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    val[e] = reinterpret_cast<const short*>(dhB)[(16 * vt + 4 * q4_ + e) * kPadK + 16 * wv + pi16(m_)];
-                *const_cast<v4bh*>(reinterpret_cast<const v4bh*>(dga(hbn_i, (wv * 8 + 2 * vs + vt) * 256 + l * 4))) = val;
-            }
-        }
-        f4 acc = f4{0.f, 0.f, 0.f, 0.f};
-        #pragma unroll
-        for (int kt = 0; kt < 8; ++kt)
-            acc = mmac(ka[kt], ld8(dhB + (16 * v1 + (l & 15)) * kPadK + 16 * kt + (l >> 4) * 4), acc);
-        loadKA(nxt);
-        {
-            v4bh x;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const float d = acc[e] + __uint_as_float(((uint32_t)(unsigned short)dvf[e]) << 16);
-                x[e] = bf_rne_int(d);
-                reinterpret_cast<short*>(vB)[(16 * v1 + c_col(l, e)) * kPadT + 16 * r1 + c_row(l)] = x[e];
-            }
-            if (hasDV2)  // T9b: the global dV2n write is optional; the
-                *reinterpret_cast<v4bh*>(dga(dv2c, ((i * 4 + r1) * 8 + 2 * vs + v1) * 256 + l * 4)) = x;
-            if (hasAN2 && !LIN)  // aN(dv2): same C-frag swap as the engines' aN emits
-                #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    reinterpret_cast<short*>(p.ANv2)[((size_t)i * p.H + bh) * 8192 + (8 * r1 + 2 * vs + v1) * 256
-                           + (l >> 4) + 4 * (l & 15) + 64 * e] = x[e];
-        }
-        loadDV(nxt);
-        {
-            f4 d;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) d[e] = g2_vcopy(gl[e]);   // kra P-52: Gn = exp2f(G)
-            st[0] *= d; st[1] *= d;
-        }
-        loadG(nxt);
-        lds_barrier();                                   // vB ready, dhB reads done
-        if (hasAN2 && LIN) {   // kra P-22c/d: aN(dv2) as linear 8 B stores gathered from the staged vB tile
-            bf16* anv2_i = p.ANv2 + ((size_t)i * p.H + bh) * 8192;
-            #pragma unroll
-            for (int v1g = v1; v1g < v1 + 1; ++v1g) {
-                v4bh an;
-                #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    an[e] = reinterpret_cast<const short*>(vB)[(16 * v1g + 4 * (l >> 4) + e) * kPadT + 16 * r1 + (l & 15)];
-                *reinterpret_cast<v4bh*>(dga(anv2_i, (8 * r1 + 2 * vs + v1g) * 256 + l * 4)) = an;
-            }
-        }
-        #pragma unroll
-        for (int vt = 0; vt < 2; ++vt) {
-            f4 qd = f4{0.f, 0.f, 0.f, 0.f}, wd = f4{0.f, 0.f, 0.f, 0.f};
-            #pragma unroll
-            for (int rt = 0; rt < 4; ++rt) {
-                qd = mmac(dOs[s & 1][(vt * 4 + rt) * 64 + l], qb[rt], qd);
-                wd = mmac(ld8(vB + (16 * vt + (l & 15)) * kPadT + 16 * rt + (l >> 4) * 4), wb[rt], wd);
-            }
-            st[vt] += qd * p.scale - wd;
-        }
-        loadQW(nxt);
-        write_dh();
-    }
-#endif
     if constexpr (ST)
         if (p.DH0) g2_state_store(p.DH0, sg, p.H, bh, wv, vs, l, st);
 }
@@ -788,18 +677,10 @@ __global__ void __launch_bounds__(256) g2_dhu_v8b4_n16_kernel(BwdNParams p) {
     };
     v4bh hx0, hx1;
     auto write_dh = [&](int kb, f4 st, v4bh& hx) {
-#if defined(__gfx938__)
         hx = g2_bf_pack4(st);
         #pragma unroll
         for (int e = 0; e < 4; ++e)
             reinterpret_cast<short*>(dhB)[c_row(l) * kPadK + 16 * kb + c_col(l, e)] = hx[e];
-#else
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            hx[e] = bf_rne_int(st[e]);
-            reinterpret_cast<short*>(dhB)[c_row(l) * kPadK + 16 * kb + c_col(l, e)] = hx[e];
-        }
-#endif
     };
     auto bN_emit = [&](int i, int kb) {
         if (hasBN) {
@@ -809,11 +690,7 @@ __global__ void __launch_bounds__(256) g2_dhu_v8b4_n16_kernel(BwdNParams p) {
             for (int e = 0; e < 4; ++e)
                 val[e] = reinterpret_cast<const short*>(dhB)[(4 * q4_ + e) * kPadK + 16 * kb + pi16(m_)];
             const size_t off = ((((size_t)i * p.H + bh) * 8 + kb) * 8 + vidx) * 256 + l * 4;
-#if defined(__gfx938__)
             st8_nt(const_cast<bf16*>(p.HbN + off), val);
-#else
-            *const_cast<v4bh*>(reinterpret_cast<const v4bh*>(p.HbN + off)) = val;
-#endif
         }
     };
     const int last = c1 - 1;
@@ -839,7 +716,6 @@ __global__ void __launch_bounds__(256) g2_dhu_v8b4_n16_kernel(BwdNParams p) {
             acc0 = mmac(ka[kt], ld8(dhB + (l & 15) * kPadK + 16 * kt + (l >> 4) * 4), acc0);
         if (i > c0) loadKA(nxt);
         {
-#if defined(__gfx938__)
             const u2x du = __builtin_bit_cast(u2x, dvf0);
             const u2x xu{g2_bf_rne2(f2{acc0[0], acc0[1]} + g2_bf2f2(du[0])),
                          g2_bf_rne2(f2{acc0[2], acc0[3]} + g2_bf2f2(du[1]))};
@@ -847,14 +723,6 @@ __global__ void __launch_bounds__(256) g2_dhu_v8b4_n16_kernel(BwdNParams p) {
             #pragma unroll
             for (int e = 0; e < 4; ++e)
                 reinterpret_cast<short*>(vB)[c_col(l, e) * kPadT + 16 * r1 + c_row(l)] = x[e];
-#else
-            v4bh x;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                x[e] = bf_rne_int(acc0[e] + __uint_as_float(((uint32_t)(unsigned short)dvf0[e]) << 16));
-                reinterpret_cast<short*>(vB)[c_col(l, e) * kPadT + 16 * r1 + c_row(l)] = x[e];
-            }
-#endif
             if (hasDV2)
                 *reinterpret_cast<v4bh*>(p.dv2 + (((chunk + i) * 4 + r1) * 8 + vidx) * 256 + l * 4) = x;
             if (hasAN2 && !LIN)
@@ -932,22 +800,18 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
     int dhu4 = (ctas >= 96 && ctas <= g2_env_long("KDA_G2_DHU4_MAX_CTAS", 127)) ? 1 : 0;
     // kra P-938cp2: gfx938's CP summary pass (dh0 only, no hand-off written) stays on the 8-wave form -- 16K, H = 24
     // (96 CTAs): 0.85 -> 0.78 ms; the 4-wave form also loses at 48 CTAs (0.49 -> 0.60) and 192 (1.45 -> 1.77).
-    if (HbN == nullptr && ANv2 == nullptr && dv2 == nullptr && g2_cur_gfx938()) dhu4 = 0;
+    if (HbN == nullptr && ANv2 == nullptr && dv2 == nullptr) dhu4 = 0;
     if (const char* e = g2::g2_getenv("KDA_G2_R1A_DHU")) dhu4 = atoi(e);
-    // kra P-24: at deep saturation cap dhu at 1 CTA/CU (33 KB LDS per CTA): the operands shared
-    // by a head's 4 V-slab CTAs then stay in L2.
     // kra P-938dt2: with st8_nt on HbN (bypassing L2) and 100-VGPR dhu_v8b, throttling to 1 CTA/CU (33 KB LDS)
     // hurts every dense H>=48 grid on gfx938 (4K/64 -82us, 8K/64 -170us, 16K/64 -212us, 16K/48 -172us).
-    // Keep dthrottle on gfx936; default off on gfx938 (overridable via KDA_G2_DHU_THROTTLE_MIN_NT).
+    // Default off on gfx938 (overridable via KDA_G2_DHU_THROTTLE_MIN_NT).
     const long avg_nt = (T / kBT) / (nseg > 0 ? nseg : 1);
     const bool dthrottle = ctas >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_CTAS", 192) &&
-                           (!g2_cur_gfx938() || avg_nt >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_NT", 1 << 30));
+                           avg_nt >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_NT", 1 << 30);
     auto dyn = [&](auto kern) -> size_t { return dthrottle ? g2_lds_topup(kern, 33 * 1024) : 0; };
-    // kra P-22d: linear aN(dv2) emit only in the latency-bound regime (few CTAs); at deep saturation
-    // the scattered stores pace the loads (R21).  KDA_G2_DHU_LIN=0/1 forces it.
     // kra P-938l: on gfx938 the linear emit wins at every grid (dhu 1.25x at 128 CTAs, 1.33x at 256, neutral at 32-64):
     // the scattered 2 B stores' issue stalls (SQTT: ~17% of dhu at 8192/64) cost more than the vB re-read
-    bool lin = ctas <= 96 || g2_cur_gfx938();
+    bool lin = true;
     if (const char* e = g2::g2_getenv("KDA_G2_DHU_LIN")) lin = atoi(e) != 0;
     // kra P-10: the production output set gets the compile-time instance
     const bool prod = HbN != nullptr && ANv2 != nullptr && dv2 == nullptr;
@@ -961,7 +825,7 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
         else      hipLaunchKernelGGL((g2_dhu_v8b_kernel<0, false, true>), dim3(kK / kBV, nseg * H), dim3(512), dyn((g2_dhu_v8b_kernel<0, false, true>)), s, p);
         return (int)hipGetLastError();
     }
-    if (g2_cur_gfx938() && (long)nseg * H <= g2_env_long("KDA_G2_DHU_N16_MAX_H", 8)) {
+    if ((long)nseg * H <= g2_env_long("KDA_G2_DHU_N16_MAX_H", 8)) {
         if (prod && lin) hipLaunchKernelGGL((g2_dhu_v8b4_n16_kernel<1, true>), dim3(8, nseg * H), dim3(256), 0, s, p);
         else if (prod)   hipLaunchKernelGGL((g2_dhu_v8b4_n16_kernel<1, false>), dim3(8, nseg * H), dim3(256), 0, s, p);
         else if (lin)    hipLaunchKernelGGL((g2_dhu_v8b4_n16_kernel<0, true>), dim3(8, nseg * H), dim3(256), 0, s, p);

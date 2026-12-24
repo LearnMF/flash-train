@@ -28,40 +28,44 @@ typedef float f2 __attribute__((ext_vector_type(2)));
 typedef uint32_t u2x __attribute__((ext_vector_type(2)));
 typedef __hip_bfloat16 bf16;
 
-#if defined(__gfx938__)
 // Shared gfx938 packed fp32 / bf16 helpers (100% bit-identical to scalar ops).
 // gfx938 v_pk_add_f32 has no neg modifier and LLVM splits packed fsub/fma(-1) into 2 scalar v_sub_f32;
 // emit native 1-cycle v_pk_fma_f32(b, {-1,-1}, a) directly (exact * -1 -> bit-identical to a - b).
 __device__ __forceinline__ f2 g2_pk_sub(f2 a, f2 b) {
+#if defined(__gfx938__)
     const f2 m1 = {-1.f, -1.f};
     f2 r;
     asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(r) : "v"(b), "v"(m1), "v"(a));
     return r;
+#else
+    return f2{a.x - b.x, a.y - b.y};
+#endif
 }
 __device__ __forceinline__ f2 g2_bf2f2(uint32_t w) { return f2{__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)}; }
 __device__ __forceinline__ uint32_t g2_bf_rne2(f2 x) {
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
     return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x.x, 0, x.y, false);
+#else
+    __builtin_trap();
+    return 0u;
+#endif
 }
 __device__ __forceinline__ v4bh g2_bf_pack4(f4 x) {
     u2x u{g2_bf_rne2(f2{x[0], x[1]}), g2_bf_rne2(f2{x[2], x[3]})};
     return __builtin_bit_cast(v4bh, u);
 }
-#endif
 
 __device__ __forceinline__ int c_row(int l) { return l & 15; }
-// C-fragment column mapping of the 16x16x16 MMAC on gfx936 (validated at runtime by
-// the prototype selftest): element e of lane l sits at column (l >> 4) + 4 * e.
+// C-fragment column mapping of the 16x16x16 MMAC on gfx938:
+// element e of lane l sits at column (l >> 4) + 4 * e.
 __device__ __forceinline__ int c_col(int l, int e) { return (l >> 4) + 4 * e; }
 
 __device__ __forceinline__ f4 mmac(v4bh a, v4bh b, f4 c) {
-#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
-    return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
-#elif defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
-    // gfx938's native MMAC builtin with lit = lts = false: the same operation as gfx936's
-    // v_mmac (bit-identical); the generic amdgcn builtin lowers with lit / lts set on gfx938.
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
+    // gfx938's native MMAC builtin with lit = lts = false.
     return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, false, false);
 #else
-    __builtin_trap();  // gfx936-only matrix instruction: the KDA Primitives reject other archs
+    __builtin_trap();  // gfx938-only matrix instruction: the KDA Primitives reject other archs
     return c;
 #endif
 }
@@ -80,8 +84,6 @@ __device__ __forceinline__ v4bh ld8(const bf16* p) {  // 4 consecutive bf16 (8-b
 }
 __device__ __forceinline__ f4 ld16f(const float* p) { return *reinterpret_cast<const f4*>(p); }
 
-#if defined(__gfx938__)
-#define G2_SIGFAST 1
 // kra P-938sg: the sigmoid's expf and divide without their range handling, valid where proven exhaustively on gfx938
 // (rcp_exh.hip / exp_exh.hip): expf_core == expf for every fp32 |x| <= 87 and every NaN (the ocml sequence of the
 // prep_a ISA minus the overflow / underflow selects); rcp1 == 1.f / d for every fp32 d in [1, 2^126) (the divide
@@ -118,14 +120,12 @@ __device__ __forceinline__ bool g2_sig_fast(float mx, float sx) { return __all(m
 __device__ __forceinline__ float g2_sig_b1(float x) {
     return __builtin_amdgcn_rcpf(1.f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
 }
-#endif
 
 // kra P-938t: gfx938 MLS as a tile copier: one wave instruction moves 32 rows x 64 B (row stride stride_b16 2-byte
 // elements) from memory into 2 KB of contiguous LDS, no VGPRs, 0.29x the TA work per byte of per-lane loads
 // (ta_forms.hip).  Tracked by vmcnt.
-#if defined(__gfx938__) && __has_builtin(__builtin_hcu_matrix_load_32x32_b16)
-#define G2_MLS938 1
 __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void* lds) {
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_matrix_load_32x32_b16)
     typedef int v4i_t __attribute__((ext_vector_type(4)));
     const uint64_t a = reinterpret_cast<uint64_t>(g) & 0xffffffffffffull;
     v4i_t r;
@@ -135,10 +135,11 @@ __device__ __forceinline__ void g2_mls_tile(const void* g, int stride_b16, void*
     r[3] = 0;
     const int so = __builtin_amdgcn_readfirstlane((int)(size_t)lds);
     __builtin_hcu_matrix_load_32x32_b16(r, (__attribute__((address_space(3))) short*)(so), 0, 0, 0, 0, 0);
-}
 #else
-#define G2_MLS938 0
+    (void)g; (void)stride_b16; (void)lds;
+    __builtin_trap();
 #endif
+}
 // kra L16 paired native layout (Wn Wb Un Kn KgA Qn QgA AqkA): inside every 512-element group
 // the two 256-element sub-blocks are interleaved per lane (o = 256s + 4l + e -> 8l + 4s + e),
 // so a lane's fragments of sub-blocks 2j and 2j+1 are ONE aligned 16 B load (a dwordx2 costs
@@ -152,7 +153,6 @@ typedef short v8bh_l16 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ void st16x2(void* p, v4bh a, v4bh b) {
     *reinterpret_cast<v8bh_l16*>(p) = __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7);
 }
-#if defined(__gfx938__)
 __device__ __forceinline__ void st16x2_nt(void* p, v4bh a, v4bh b) {
     __builtin_nontemporal_store(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7),
                                 reinterpret_cast<v8bh_l16*>(p));
@@ -160,7 +160,6 @@ __device__ __forceinline__ void st16x2_nt(void* p, v4bh a, v4bh b) {
 __device__ __forceinline__ void st8_nt(void* p, v4bh a) {
     __builtin_nontemporal_store(a, reinterpret_cast<v4bh*>(p));
 }
-#endif
 // fragments of sub-blocks 2j, 2j+1: p = base(512-aligned) + 512*j + 8*lane
 __device__ __forceinline__ void ld16x2(const bf16* p, v4bh& a, v4bh& b) {
     const v8bh_l16 x = *reinterpret_cast<const v8bh_l16*>(p);
@@ -175,9 +174,8 @@ __device__ __forceinline__ short bf_rne(float x) {
     // instead of three.
     return (short)(uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x, 0, x, false);
 #else
-    uint32_t u = __float_as_uint(x);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (short)(u >> 16);
+    __builtin_trap();
+    return 0;
 #endif
 }
 // The integer RNE sequence on every arch.  Kept where gfx938's v_cvt_pk_bf16_f32 does not pay: the
@@ -205,7 +203,6 @@ __device__ __forceinline__ float msum(float x) {        // sum over the 16 lanes
     x += __shfl_xor(x, 1, 64); x += __shfl_xor(x, 2, 64); x += __shfl_xor(x, 4, 64); x += __shfl_xor(x, 8, 64);
     return x;
 }
-#if defined(__gfx938__)
 // Fast 32-lane xor-tree reduction (off = 1, 2, 4, 8, 16) via DPP + ds_swizzle BitMode (bit15=0);
 // used on non-LDS-saturated kernels (bwd_tail) where eliminating ds_bpermute saves VGPRs and ALU.
 __device__ __forceinline__ float g2_sum32_dpp(float x) {
@@ -222,7 +219,6 @@ template <int J>
 __device__ __forceinline__ float g2_bcast_m(float x) {
     return __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), (J << 5) | 0x10));
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // The ONE native-layout addressing authority (REVIEW_S3-12 §1).  Three rounds
@@ -260,22 +256,11 @@ inline long g2_env_long(const char* name, long dflt) {
     const char* e = g2_getenv(name);
     return e ? atol(e) : dflt;
 }
-// kra P-938z: is the current device a gfx938 (BW1102)?  Cached per device (host side, launch decisions only).
-inline bool g2_cur_gfx938() {
-    static int known[64] = {};   // 0 unknown, 1 gfx938, 2 other
-    int d = 0;
-    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= 64) return false;
-    if (known[d] == 0) {
-        hipDeviceProp_t prop;
-        known[d] = (hipGetDeviceProperties(&prop, d) == hipSuccess && strncmp(prop.gcnArchName, "gfx938", 6) == 0) ? 1 : 2;
-    }
-    return known[d] == 1;
-}
-// kra P-61e / P-938z: the lane-permuted Kn / natural-k Gn layout (kp) for H <= 20; on gfx938 not at H <= 8, where the
-// 16-column fwd_h slabs (8 CTAs per head, P-938z) need the plain layout.  One rule for every producer / consumer.
+// kra P-61e / P-938z: the lane-permuted Kn / natural-k Gn layout (kp) for 8 < H <= 20; on gfx938 not at H <= 8,
+// where the 16-column fwd_h slabs (8 CTAs per head, P-938z) need the plain layout.  One rule for every producer / consumer.
 inline bool g2_kp_layout(long H) {
     if (const char* e = g2_getenv("KDA_G2_KPERM_MAX_H")) return H <= atol(e);
-    if (H <= 8 && g2_cur_gfx938()) return false;
+    if (H <= 8) return false;
     return H <= 20;
 }
 
@@ -352,13 +337,8 @@ __device__ __forceinline__ void g2_vl_dispatch_m2(int len, F&& body) {
     if constexpr (VL == 0) {
         body(g2_mode<0>{});
     } else {
-#if defined(__gfx938__)
         (void)len;
         body(g2_mode<2>{});
-#else
-        if (len == 64) body(g2_mode<1>{});
-        else body(g2_mode<2>{});
-#endif
     }
 }
 

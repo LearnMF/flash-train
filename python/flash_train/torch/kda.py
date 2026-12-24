@@ -31,7 +31,7 @@ DECAY_LOWER_BOUND = -5.0
 
 # Saved-h (the forward saves the recurrent state h, 512 B per token and head, and the backward runs
 # no recurrence) is the default up to this many heads per call: measured faster than both the
-# backward recompute and the keep-state hand-over on gfx936 (H = 8 .. 64; at H = 64, Megatron-LM-k3
+# backward recompute and the keep-state hand-over on gfx938 (H = 8 .. 64; at H = 64, Megatron-LM-k3
 # TP1, 1.03-1.08x over T 1K-32K); at H = 96 the forward's extra h store does not pay and the backward
 # recomputes (or takes the keep-state hand-over).
 SAVE_H_MAX_HEADS = 64
@@ -147,7 +147,7 @@ def kimi_delta_attention(q, k, v, g, beta, *, cu_seqlens=None, scale=None, A_log
     activation-checkpoint recompute; True: always save h, the backward runs no recurrence;
     False: the minimal set (FLA's default memory), the backward recomputes the recurrence.
     Raises RuntimeError (FTRAIN_STATUS_UNSUPPORTED) for configurations no flash-train
-    implementation supports: the G2 kernels run on gfx936 / gfx938 with K = V = 128.
+    implementation supports: the G2 kernels run on gfx938 with K = V = 128.
     """
     q, k, v, g = (_thd(t, n) for t, n in ((q, "q"), (k, "k"), (v, "v"), (g, "g")))
     beta_in = _thd(beta.unsqueeze(-1), "beta").squeeze(-1) if beta.dim() == 3 else beta.contiguous()

@@ -13,9 +13,9 @@
 
 namespace ftrain {
 
-// The G2 KDA Primitives: handwritten gfx936 kernels (chunk 64, K = V = 128), validated
+// The G2 KDA Primitives: handwritten gfx938 kernels (chunk 64, K = V = 128), validated
 // against an FP64 reference with cuDNN-frontend PR #556 tolerances. Supported values:
-//   - device architecture gfx936;
+//   - device architecture gfx938;
 //   - K = V = 128; bf16 q, k, v, o (d_o, dq, dk, dv); fp32 post-activation beta (dbeta);
 //     g bf16 with gate_in_kernel (fp32 a_log [H], dt_bias [H*K], lower_bound in [-5, 0)),
 //     fp32 per-token log decay without it -- the decay must then stay >= -5 per token

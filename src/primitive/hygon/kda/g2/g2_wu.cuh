@@ -76,34 +76,20 @@ __device__ __forceinline__ size_t wu_vb_quad(int j, int vq, size_t nblk3) {
 constexpr int kPadJ2 = 68;
 constexpr int kPadA = 68;   // sA row stride (shorts): 136 B rows spread the MMAC A-fragment reads over all banks
 
-// kra P-938m (ds_read_m; semantics identical on gfx936 / gfx938, dsm16.hip): ds_read_m32x16_b16 -- in every 16-lane group, lane j receives element j % 8 of the
+// kra P-938m (ds_read_m): ds_read_m32x16_b16 -- in every 16-lane group, lane j receives element j % 8 of the
 // 16 B rows addressed by the group's source lanes (j / 8) + {0, 4, 8, 12, 2, 6, 10, 14} (verified on BW1102 with
 // random addresses).  The u phase stages vb in its natural [j][v] layout (one 8 B store per thread instead of
 // four transposed b16 stores) and reads each pair of MMAC B fragments (js = 2jp, 2jp + 1) with one instruction:
 // the same register values, the same per-accumulator MMAC order.
-// gfx938 only: on gfx936 the same layouts measured neutral (wu 144 vs 145 us), so its production path stays as is
 #if defined(__gfx938__) && __has_builtin(__builtin_hcu_ds_read_m32x16_bf16)
-#define G2_WU_MLS 1
+#define G2_DS_READ_M32X16_BF16(ptr) __builtin_hcu_ds_read_m32x16_bf16(ptr)
 #else
-#define G2_WU_MLS 0
+#define G2_DS_READ_M32X16_BF16(ptr) ([&]() -> v8bh_l16 { __builtin_trap(); return {}; }())
 #endif
-// kra P-938r (gfx938 only): A fragments in VGPRs (each wave reads only its own 16 rows of A; no sA: LDS 26880 ->
-// 18176 B) and no exp2f(g) / kg carried from phase 1 to phase 3 (phase 3 re-reads k / g, the same expressions).
-// Bandwidth for registers: wu 1.06-1.10x on gfx938, 0.86-0.95x on gfx936 (5 interleaved reps each), so gfx938 only.
-// A VGPR cap of 168 (3 CTAs per CU) spills and loses on both (0.82-0.90x).
-#if defined(__gfx938__)
-#define G2_WU_LEAN 1
-#else
-#define G2_WU_LEAN 0
-#endif
+// kra P-938r (gfx938): A fragments in VGPRs (each wave reads only its own 16 rows of A; no sA: LDS 26880 -> 18176 B).
 // kra P-938cg (gfx938): phase 1's exp2f(g) quads are carried to phase 3 (32 VGPRs) instead of phase 3 re-reading g.
 // R70: wu runs 3 CTAs per CU bound by its 18 KB LDS, not by VGPRs, so the registers P-938r saved are free again.
 // Same values (the same exp2f of the same g quad) -> bit-identical.
-#if G2_WU_LEAN && !defined(G2_WU_CARRYG)
-#define G2_WU_CARRYG 1
-#elif !defined(G2_WU_CARRYG)
-#define G2_WU_CARRYG 0
-#endif
 constexpr int kPadN = 136;   // natural vb row stride (shorts, 272 B): 64 x 136 = the slab's 128 x 68
 // The j row lane l addresses as an MLS source for B-fragment pair jp: source offset o (even part) feeds
 // output element ie = position of o in {0, 4, 8, 12, 2, 6, 10, 14}; ie < 4 -> js = 2jp, else js = 2jp + 1.
@@ -141,7 +127,6 @@ __device__ __forceinline__ int wu_nat(int j, int v) {
 //  tile: the 8 B granule of element e is XOR-ed with (e >> 10) & 7 (stays inside the
 //        8192-element block), spreading the B-form scalar stores (8-way -> 2-way) while
 //        the linear 8 B emit reads stay conflict-free.
-#if defined(__gfx938__)
 // kra P-938bc4 (gfx938 only; layout only, bit-identical).  slab (kbT): with padded rows (PJ 68) the granule XOR takes
 // 2 ((r >> 4) & 7) instead of r >> 3, so the 16 rows of an MMAC B read share one XOR value and their row shifts alone
 // spread them (2-way -> conflict-free) while the column fill keeps its 2-way minimum; unpadded rows (L16, PJ 64) XOR
@@ -158,15 +143,6 @@ __device__ __forceinline__ int wu_slab_col(int r, int j) {
 __device__ __forceinline__ int wu_tile_idx(int e) {
     return (((e >> 2) ^ ((e >> 10) & 7) ^ ((e >> 6) & 3)) << 2) | (e & 3);
 }
-#else
-template <bool L16 = false>
-__device__ __forceinline__ int wu_slab_col(int r, int j) {
-    return ((((j >> 2) ^ (r >> 3)) & 15) << 2) | (j & 3);
-}
-__device__ __forceinline__ int wu_tile_idx(int e) {
-    return (((e >> 2) ^ ((e >> 10) & 7)) << 2) | (e & 3);
-}
-#endif
 
 // VL (varlen phase 2): k/v/q/beta/A rows r >= clen read as 0 (the zero padding), g rows
 // are read from the CLAMPED row (address only, the value math is the dense code), incl.
@@ -214,18 +190,11 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
     // beta / the chunk-last g row read from global where used: 16384 B of LDS (the 4th CTA per CU fits).  Layout only.
     // On gfx938, natural vb [64][128] (16 KB) fits inside the 17.4 KB slab even when !L16, so PN = 128 always uses
     // the conflict-free wu_nat<128> XOR swizzle (kills u-phase 2-way bank conflicts while keeping sBeta/sGl in LDS).
-#if defined(__gfx938__)
     constexpr int PJ = L16 ? 64 : kPadJ2, PN = 128;
-#else
-    constexpr int PJ = L16 ? 64 : kPadJ2, PN = L16 ? 128 : kPadN;
-#endif
     __shared__ __align__(16) char wu_lds[L16 ? 128 * 64 * 2 : 128 * kPadJ2 * 2 + (kBT + kK) * 4];
     short* const slab = reinterpret_cast<short*>(wu_lds);
     float* const sBeta = reinterpret_cast<float*>(wu_lds + 128 * kPadJ2 * 2);   // unused when L16
     float* const sGl = sBeta + kBT;                    // chunk-last g row: kg = k * 2^(gl-g)
-#if !G2_WU_LEAN
-    __shared__ __align__(16) short sA[kBT * kPadA];
-#endif
     const int cl = g2_row_len<VL>(p.clen, i);
     if constexpr (VL) {
         if (cl == 0) return;  // trailing slack chunk: no valid rows, no downstream consumer
@@ -241,16 +210,9 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
         const uint32_t rs32 = (uint32_t)p.H * kK;
         auto wa = [&](auto* base, int j, int vq) {
             using E = std::remove_pointer_t<decltype(base)>;
-#if defined(__gfx938__)
             return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base + sbase)
                                         + ((uint32_t)j * rs32 + (uint32_t)vq) * (uint32_t)sizeof(E));
-#else
-            if constexpr (M == 2) return base + sbase + (size_t)j * rstride + vq;
-            else return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base + sbase)
-                                             + ((uint32_t)j * rs32 + (uint32_t)vq) * (uint32_t)sizeof(E));
-#endif
         };
-#if defined(__gfx938__)
         auto wat = [](auto* base, uint32_t e) {
             using E = std::remove_pointer_t<decltype(base)>;
             return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base)
@@ -259,7 +221,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
         const size_t bbase = (size_t)g2_row_tok<VL>(p.ctok, i) * p.H + hh;
         const size_t abase = g2_rm_tok(g2_row_tok<VL>(p.ctok, i), hh, p.H, kBT);
         const uint32_t rsa32 = (uint32_t)p.H * kBT;
-#endif
         const size_t nblk = (size_t)(hh * p.NT + i) * 8192;
         const size_t nblk3 = g2_nat_blk(i, hh, p.H, p.NT, true, 8192);   // P3's (i*H+hh)
         // 17.4KB union: transposed MMAC staging (kbT/vbT) OR the row-major gated tile
@@ -268,63 +229,27 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
 
         if constexpr (!L16) {
             if (tid < kBT)
-#if defined(__gfx938__)
                 sBeta[tid] = g2_row_ok<M>(tid, cl) ? *wat(p.beta + bbase, (uint32_t)tid * (uint32_t)p.H) : 0.f;
             if (tid < 32)                  // 128 floats = 32 f4 quads
                 reinterpret_cast<f4*>(sGl)[tid] = ld16f(wa(p.g, g2_row_g<M>(63, cl), 4 * tid));
-#else
-                sBeta[tid] = g2_row_ok<M>(tid, cl)
-                    ? p.beta[(size_t)(g2_row_tok<VL>(p.ctok, i) + tid) * p.H + hh] : 0.f;
-            if (tid < 32)                  // 128 floats = 32 f4 quads
-                reinterpret_cast<f4*>(sGl)[tid] =
-                    ld16f(p.g + sbase + g2_row_g<M>(63, cl) * rstride + 4 * tid);
-#endif
         }
         auto BETA = [&](int j) -> float {
-#if defined(__gfx938__)
             if constexpr (L16) return g2_row_ok<M>(j, cl) ? *wat(p.beta + bbase, (uint32_t)j * (uint32_t)p.H) : 0.f;
             else return sBeta[j];
-#else
-            if constexpr (L16) return g2_row_ok<M>(j, cl) ? p.beta[(size_t)(g2_row_tok<VL>(p.ctok, i) + j) * p.H + hh] : 0.f;
-            else return sBeta[j];
-#endif
         };
         auto GL = [&](int vq) -> f4 {
-#if defined(__gfx938__)
             if constexpr (L16) return ld16f(wa(p.g, g2_row_g<M>(63, cl), vq));
             else return *reinterpret_cast<const f4*>(sGl + vq);
-#else
-            if constexpr (L16) return ld16f(p.g + sbase + g2_row_g<M>(63, cl) * rstride + vq);
-            else return *reinterpret_cast<const f4*>(sGl + vq);
-#endif
         };
-#if G2_WU_LEAN
         v4bh aF[4];   // kra P-938r: this wave's A fragments (row 16 wv + (l & 15), columns 16 js + 4 (l >> 4))
         {
             const int r = 16 * wv + (l & 15);
             #pragma unroll
             for (int js = 0; js < 4; ++js)
-#if defined(__gfx938__)
                 aF[js] = g2_row_ok<M>(r, cl)
                     ? *reinterpret_cast<const v4bh*>(wat(p.A + abase, (uint32_t)r * rsa32 + (uint32_t)(16 * js + (l >> 4) * 4)))
                     : v4bh{0, 0, 0, 0};
-#else
-                aF[js] = g2_row_ok<M>(r, cl) ? *reinterpret_cast<const v4bh*>(
-                    p.A + g2_rm_tok(g2_row_tok<VL>(p.ctok, i) + r, hh, p.H, kBT) + 16 * js + (l >> 4) * 4)
-                    : v4bh{0, 0, 0, 0};
-#endif
         }
-#else
-        #pragma unroll   // kra P-34: all loads in flight before the first wait
-        for (int it_ = 0; it_ < 4; ++it_) {
-            const int t = tid + 256 * it_;          // sA: 64x64 bf16 row-major
-            const int r = t >> 4, c4 = (t & 15) << 2;
-            *reinterpret_cast<v4bh*>(sA + r * kPadA + c4) = g2_row_ok<M>(r, cl)
-                ? *reinterpret_cast<const v4bh*>(
-                      p.A + g2_rm_tok(g2_row_tok<VL>(p.ctok, i) + r, hh, p.H, kBT) + c4)
-                : v4bh{0, 0, 0, 0};
-        }
-#endif
         __syncthreads();   // sBeta/sGl/sA must land before the phase-1 fill reads them
 
         // ---- MMAC phase: A @ (B-side staged transposed in slab) -> emit from C frags.
@@ -339,34 +264,20 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             f4 acc[8];
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) acc[vt] = f4{0.f, 0.f, 0.f, 0.f};
-#if G2_WU_MLS
             if (stop_acc == 5) {   // kra P-938m: u phase, natural vb rows read by MLS
                 for (int jp = 0; jp < 2; ++jp) {
-#if G2_WU_LEAN
                     const v4bh af0 = aF[2 * jp], af1 = aF[2 * jp + 1];
-#else
-                    const v4bh af0 = *reinterpret_cast<const v4bh*>(
-                        sA + (size_t)(16 * wv + (l & 15)) * kPadA + 32 * jp + (l >> 4) * 4);
-                    const v4bh af1 = *reinterpret_cast<const v4bh*>(
-                        sA + (size_t)(16 * wv + (l & 15)) * kPadA + 32 * jp + 16 + (l >> 4) * 4);
-#endif
                     const int mr = wu_mls_row(l, jp);
                     #pragma unroll
                     for (int vt = 0; vt < 8; ++vt) {
-                        const v8bh_l16 r = __builtin_hcu_ds_read_m32x16_bf16(slab + wu_nat<PN>(mr, 16 * vt + 8 * (l & 1)));
+                        const v8bh_l16 r = G2_DS_READ_M32X16_BF16(slab + wu_nat<PN>(mr, 16 * vt + 8 * (l & 1)));
                         acc[vt] = mmac(af0, __builtin_shufflevector(r, r, 0, 1, 2, 3), acc[vt]);
                         acc[vt] = mmac(af1, __builtin_shufflevector(r, r, 4, 5, 6, 7), acc[vt]);
                     }
                 }
             } else
-#endif
             for (int js = 0; js < 4; ++js) {
-#if G2_WU_LEAN
                 const v4bh af = aF[js];
-#else
-                const v4bh af = *reinterpret_cast<const v4bh*>(
-                    sA + (size_t)(16 * wv + (l & 15)) * kPadA + 16 * js + (l >> 4) * 4);
-#endif
                 #pragma unroll
                 for (int vt = 0; vt < 8; ++vt) {
                     const int br = 16 * vt + (l & 15);
@@ -378,12 +289,7 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             v4bh we8[8];
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt)
-#if defined(__gfx938__)
                 we8[vt] = g2_bf_pack4(acc[vt]);
-#else
-                #pragma unroll
-                for (int e = 0; e < 4; ++e) we8[vt][e] = bf_rne(acc[vt][e]);
-#endif
             if (p.VnOut != nullptr && stop_acc == 2) {   // kra P-82: keep W for v_new
                 #pragma unroll
                 for (int vt = 0; vt < 8; ++vt) wA[vt] = we8[vt];
@@ -399,51 +305,28 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                         const int jj = tid + 256 * it;
                         const int ln = jj & 63, vt = (jj >> 6) & 1, kb = (jj >> 7) & 7, sp = jj >> 10;
                         const int vs = 2 * pr + sp;
-#if defined(__gfx938__)
                         const short* hbn_b = p.HbN + ((size_t)i * p.H + hh) * 16384;
                         const v4bh val = *reinterpret_cast<const v4bh*>(
                             wat(hbn_b, (uint32_t)((kb * 8 + (2 * vs + vt)) * 256 + ln * 4)));
-#else
-                        const v4bh val = *reinterpret_cast<const v4bh*>(
-                            p.HbN + ((((size_t)i * p.H + hh) * 8 + kb) * 8 + (2 * vs + vt)) * 256 + ln * 4);
-#endif
                         const int qq = ln >> 4, mm = ln & 15;
-#if G2_WU_MLS
                         *reinterpret_cast<v4bh*>(hb + wu_hbn_idx(sp, 16 * kb + pi16(mm), 16 * vt + 4 * qq)) = val;
-#else
-                        #pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            hb[sp * 32 * kPadK + (16 * vt + 4 * qq + e) * kPadK + 16 * kb + pi16(mm)] = val[e];
-#endif
                     }
                     __syncthreads();
                     #pragma unroll
                     for (int sp = 0; sp < 2; ++sp) {
                         const int vs = 2 * pr + sp;
                         f4 acc0 = f4{0.f, 0.f, 0.f, 0.f}, acc1 = f4{0.f, 0.f, 0.f, 0.f};
-#if G2_WU_MLS
                         #pragma unroll
                         for (int jp = 0; jp < 4; ++jp) {   // per accumulator: kt = 2jp then 2jp + 1, as before
                             const int kr = wu_mls_row(l, jp);
-                            const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(hb + wu_hbn_idx(sp, kr, 8 * (l & 1)));
-                            const v8bh_l16 r1 = __builtin_hcu_ds_read_m32x16_bf16(hb + wu_hbn_idx(sp, kr, 16 + 8 * (l & 1)));
+                            const v8bh_l16 r0 = G2_DS_READ_M32X16_BF16(hb + wu_hbn_idx(sp, kr, 8 * (l & 1)));
+                            const v8bh_l16 r1 = G2_DS_READ_M32X16_BF16(hb + wu_hbn_idx(sp, kr, 16 + 8 * (l & 1)));
                             acc0 = mmac(wA[2 * jp], __builtin_shufflevector(r0, r0, 0, 1, 2, 3), acc0);
                             acc1 = mmac(wA[2 * jp], __builtin_shufflevector(r1, r1, 0, 1, 2, 3), acc1);
                             acc0 = mmac(wA[2 * jp + 1], __builtin_shufflevector(r0, r0, 4, 5, 6, 7), acc0);
                             acc1 = mmac(wA[2 * jp + 1], __builtin_shufflevector(r1, r1, 4, 5, 6, 7), acc1);
                         }
-#else
-                        const short* hs = hb + sp * 32 * kPadK;
-                        #pragma unroll
-                        for (int kt = 0; kt < 8; ++kt) {
-                            const v4bh hbf0 = *reinterpret_cast<const v4bh*>(hs + (0 * 16 + m) * kPadK + 16 * kt + q4 * 4);
-                            const v4bh hbf1 = *reinterpret_cast<const v4bh*>(hs + (1 * 16 + m) * kPadK + 16 * kt + q4 * 4);
-                            acc0 = mmac(wA[kt], hbf0, acc0);
-                            acc1 = mmac(wA[kt], hbf1, acc1);
-                        }
-#endif
                         v4bh x0, x1;
-#if defined(__gfx938__)
                         {
                             const u2x uw0 = __builtin_bit_cast(u2x, we8[2 * vs]);
                             const u2x uw1 = __builtin_bit_cast(u2x, we8[2 * vs + 1]);
@@ -456,17 +339,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                         }
                         *reinterpret_cast<v4bh*>(wat(p.VnOut + nblk, (uint32_t)((8 * wv + 2 * vs + 0) * 256 + l * 4))) = x0;
                         *reinterpret_cast<v4bh*>(wat(p.VnOut + nblk, (uint32_t)((8 * wv + 2 * vs + 1) * 256 + l * 4))) = x1;
-#else
-                        #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const float u0 = __uint_as_float(((uint32_t)(unsigned short)we8[2 * vs][e]) << 16);
-                            const float u1 = __uint_as_float(((uint32_t)(unsigned short)we8[2 * vs + 1][e]) << 16);
-                            x0[e] = bf_rne(u0 - acc0[e]);
-                            x1[e] = bf_rne(u1 - acc1[e]);
-                        }
-                        *reinterpret_cast<v4bh*>(p.VnOut + nblk + (size_t)(8 * wv + 2 * vs + 0) * 256 + l * 4) = x0;
-                        *reinterpret_cast<v4bh*>(p.VnOut + nblk + (size_t)(8 * wv + 2 * vs + 1) * 256 + l * 4) = x1;
-#endif
                     }
                 }
                 __syncthreads();                         // slab reuse by the next phase
@@ -476,15 +348,9 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             // full 16 B store at nat16 position base(2j + 8wv) + 8l.
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-#if defined(__gfx938__)
                 const uint32_t pb32 = (uint32_t)((2 * j + 8 * wv) * 256 + 8 * l);
                 if (outC) st16x2(wat(outC + nblk, pb32), we8[2 * j], we8[2 * j + 1]);
                 if (outA) st16x2(wat(outA + nblk, pb32), we8[2 * j], we8[2 * j + 1]);
-#else
-                const size_t pb = nblk + (size_t)(2 * j + 8 * wv) * 256 + 8 * l;
-                if (outC) st16x2(outC + pb, we8[2 * j], we8[2 * j + 1]);
-                if (outA) st16x2(outA + pb, we8[2 * j], we8[2 * j + 1]);
-#endif
             }
             if (outB) { // B form, pi-staged: t = 16wv+l&15, v = 16vt+4(l>>4)+e
                 // kra L16: scalars -> LDS tile (the slab: every wave's MMAC reads are done
@@ -540,7 +406,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             f4 eg;
             #pragma unroll
             for (int dv = 0; dv < 4; ++dv) eg[dv] = __builtin_amdgcn_exp2f(gf[dv]);
-#if defined(__gfx938__)
             v4bh gv4, gkv4;
             {
                 const u2x ku = __builtin_bit_cast(u2x, kv);
@@ -564,43 +429,9 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                 gv4 = __builtin_bit_cast(v4bh, gvu);
                 gkv4 = __builtin_bit_cast(v4bh, gkvu);
             }
-#if !G2_WU_LEAN
-            kgr[it] = gkv4;
             egr[it] = eg;
-#elif G2_WU_CARRYG
-            egr[it] = eg;
-#endif
             *reinterpret_cast<v4bh*>(wat(p.kgB + nblk3, (uint32_t)(4 * pi16(j & 15) + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4)))) = gv4;
             *reinterpret_cast<v4bh*>(wat(p.KgA + nblk, (uint32_t)nat16((size_t)(4 * (j & 15) + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4))))) = gkv4;
-#else
-            #pragma unroll
-            for (int dv = 0; dv < 4; ++dv) {
-                // kbT staged with pi16-permuted rows (C-pi): the w-MMAC C
-                // fragment then holds lane-contiguous native Wn columns.
-                const int vv = vq + dv;
-                const int sr = 16 * (vv >> 4) + pi16(vv & 15);
-                slab[(size_t)sr * PJ + wu_slab_col<L16>(sr, j)] =
-                    bf_rne(bf2f(kv[dv]) * b * eg[dv]);
-            }
-            short gv[4], gkv[4];
-            #pragma unroll
-            for (int dv = 0; dv < 4; ++dv) {
-                gv[dv] = bf_rne(bf2f(kv[dv]) * eg[dv]);
-                gkv[dv] = bf_rne(bf2f(kv[dv]) * __builtin_amdgcn_exp2f(gl[dv] - gf[dv]));
-            }
-#if !G2_WU_LEAN
-            kgr[it] = *reinterpret_cast<const v4bh*>(gkv);
-            egr[it] = eg;
-#elif G2_WU_CARRYG
-            egr[it] = eg;
-#endif
-            *reinterpret_cast<v4bh*>(p.kgB + wu_vb_quad(j, vq, nblk3)) =
-                *reinterpret_cast<const v4bh*>(gv);
-            // KgA: A form, plain row nibble, P1/P2 block order
-            *reinterpret_cast<v4bh*>(p.KgA + nat16(nblk + (size_t)(4 * (j & 15)
-                + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4)))) =
-                *reinterpret_cast<const v4bh*>(gkv);
-#endif
             // Kn (B form): emitted in phase 3 through the LDS tile (kra L16)
         }
         if (p.stop == 1) return;
@@ -618,18 +449,12 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             const v4bh vv = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(wa(p.v, j, vq))
                                                  : v4bh{0, 0, 0, 0};
             const float b = BETA(j);
-#if G2_WU_MLS
             {   // kra P-938m: natural [j][v] row, one 8 B store + packed bf16 conversion
                 const u2x vu = __builtin_bit_cast(u2x, vv);
                 const f2 b2 = {b, b};
                 const u2x xu{g2_bf_rne2(g2_bf2f2(vu[0]) * b2), g2_bf_rne2(g2_bf2f2(vu[1]) * b2)};
                 *reinterpret_cast<v4bh*>(slab + wu_nat<PN>(j, vq)) = __builtin_bit_cast(v4bh, xu);
             }
-#else
-            #pragma unroll
-            for (int dv = 0; dv < 4; ++dv)
-                slab[(size_t)(vq + dv) * PJ + wu_slab_col<L16>(vq + dv, j)] = bf_rne(bf2f(vv[dv]) * b);
-#endif
         }
         } else {
         #pragma unroll   // kra P-34: all loads in flight before the first wait
@@ -640,18 +465,12 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
             const v4bh vv = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(wa(p.v, j, vq))
                                                  : v4bh{0, 0, 0, 0};
             const float b = BETA(j);
-#if G2_WU_MLS
             {   // kra P-938m: natural [j][v] row, one 8 B store + packed bf16 conversion
                 const u2x vu = __builtin_bit_cast(u2x, vv);
                 const f2 b2 = {b, b};
                 const u2x xu{g2_bf_rne2(g2_bf2f2(vu[0]) * b2), g2_bf_rne2(g2_bf2f2(vu[1]) * b2)};
                 *reinterpret_cast<v4bh*>(slab + wu_nat<PN>(j, vq)) = __builtin_bit_cast(v4bh, xu);
             }
-#else
-            #pragma unroll
-            for (int dv = 0; dv < 4; ++dv)
-                slab[(size_t)(vq + dv) * PJ + wu_slab_col<L16>(vq + dv, j)] = bf_rne(bf2f(vv[dv]) * b);
-#endif
             if (p.vB != nullptr)   // kra P-17: production route reads v row-major in s4a instead
                 *reinterpret_cast<v4bh*>(p.vB + wu_vb_quad(j, vq, nblk3)) = vv;
         }
@@ -694,7 +513,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                     const v4bh qv = g2_row_ok<M>(j, cl)
                         ? *reinterpret_cast<const v4bh*>(wa(p.q, j, vq))
                         : v4bh{0, 0, 0, 0};
-#if G2_WU_LEAN
                     const size_t so = sbase + (size_t)j * rstride + vq;
                     const v4bh kv = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(wa(p.k, j, vq)) : v4bh{0, 0, 0, 0};
                     const f4 gf = ld16f(wa(p.g, g2_row_g<M>(j, cl), vq));
@@ -704,13 +522,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                     #pragma unroll
                     for (int dv = 0; dv < 4; ++dv)
                         tile[wu_tile_idx(ibn_of(tt) + 4 * dv)] = bf_rne(bf2f(kv[dv]) * __builtin_amdgcn_exp2f(gl[dv] - gf[dv]));
-#else
-                    #pragma unroll
-                    for (int dv = 0; dv < 4; ++dv) qst[it][dv] = bf_rne(bf2f(qv[dv]) * egr[it][dv]);
-                    #pragma unroll
-                    for (int dv = 0; dv < 4; ++dv)
-                        tile[wu_tile_idx(ibn_of(tt) + 4 * dv)] = kgr[it][dv];
-#endif
                 }
                 __syncthreads();
                 if (p.kp) wu_emit16s(p.Kn + nblk, tile, tid);   // kra P-61e
@@ -721,31 +532,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                     #pragma unroll
                     for (int dv = 0; dv < 4; ++dv) tile[wu_tile_idx(ibn_of(tid + 256 * it) + 4 * dv)] = qst[it][dv];
             } else if constexpr (QS) {   // kra P-84c: carried exp2f(g) (the Kn branch's expression), q quads first
-#if G2_WU_LEAN && !G2_WU_CARRYG
-                // kra P-938k: two halves of 4 q / g quads;
-                // the same values land in the same tile slots, so the Qn emit is unchanged
-                #pragma unroll 1   // kra P-938k: NOT unrolled -- the full unroll hoists all of phase 3's addresses /
-                                   // loads and was the kernel's VGPR peak (175 -> 128, no scratch: 3 CTAs per CU)
-                for (int h = 0; h < 2; ++h) {
-                    v4bh qvs[4];
-                    f4 gfs[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int tt = tid + 256 * (4 * h + i);
-                        const int j = tt >> 5, vq = (tt & 31) << 2;
-                        qvs[i] = g2_row_ok<M>(j, cl)
-                            ? *reinterpret_cast<const v4bh*>(wa(p.q, j, vq)) : v4bh{0, 0, 0, 0};
-                        gfs[i] = ld16f(wa(p.g, g2_row_g<M>(j, cl), vq));
-                    }
-                    if (h == 0) __syncthreads();            // every wave's u-MMAC slab reads done
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        #pragma unroll
-                        for (int dv = 0; dv < 4; ++dv)
-                            tile[wu_tile_idx(ibn_of(tid + 256 * (4 * h + i)) + 4 * dv)] =
-                                bf_rne(bf2f(qvs[i][dv]) * __builtin_amdgcn_exp2f(gfs[i][dv]));
-                }
-#else
                 v4bh qvs[8];
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
@@ -757,7 +543,6 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                 __syncthreads();                            // every wave's u-MMAC slab reads done
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
-#if defined(__gfx938__)
                     const u2x qu = __builtin_bit_cast(u2x, qvs[it]);
                     const uint32_t w0 = g2_bf_rne2(g2_bf2f2(qu[0]) * f2{egr[it][0], egr[it][1]});
                     const uint32_t w1 = g2_bf_rne2(g2_bf2f2(qu[1]) * f2{egr[it][2], egr[it][3]});
@@ -766,13 +551,7 @@ __global__ void __launch_bounds__(256) g2_wu_kernel(WuParams p_) {
                     tile[wu_tile_idx(ib + 4)] = (short)(w0 >> 16);
                     tile[wu_tile_idx(ib + 8)] = (short)w1;
                     tile[wu_tile_idx(ib + 12)] = (short)(w1 >> 16);
-#else
-                    #pragma unroll
-                    for (int dv = 0; dv < 4; ++dv)
-                        tile[wu_tile_idx(ibn_of(tid + 256 * it) + 4 * dv)] = bf_rne(bf2f(qvs[it][dv]) * egr[it][dv]);
-#endif
                 }
-#endif
             } else {
                 for (int t = tid; t < 2048; t += 256) {
                     short qgv[4];
@@ -809,7 +588,7 @@ extern "C" int g2_wu(const void* k, const void* v, const void* q, const void* be
     p.HbN = (const short*)hbn; p.VnOut = (short*)vn_out;      // kra P-82
     // kra P-95: the diagonal order whenever the chunk row stride H * 16 KiB is a multiple of 512 KiB
     // (H % 32 == 0): chunk-fastest CTAs then step through k / v / q / g / kgB in lock-step on the same
-    // HBM channels (measured on gfx936: wu 1.1-1.5x at H = 64 / 32, 0.85-1.0x at H = 16 / 8).
+    // HBM channels (wu 1.1-1.5x at H = 64 / 32, 0.85-1.0x at H = 16 / 8).
     // kra P-97: 4 adjacent heads per chunk for the remaining multiples of 8 (wu 1.06-1.09x at H = 16 / 48,
     // 1.01-1.03x at H = 8 / 24; 0.95-0.99x at H = 12 / 20 / 36 / 60, so not there).
     p.order = (int)g2::g2_env_long("KDA_G2_WU_ORDER", H % 32 == 0 ? 2 : (H % 8 == 0 ? 3 : 0));
@@ -821,17 +600,17 @@ extern "C" int g2_wu(const void* k, const void* v, const void* q, const void* be
     // 512+ CTAs it measured 0.97-0.98x, so the padded layout stays there)
     const bool l16 = (long)(T / 64) * H <= g2::g2_env_long("KDA_G2_WU_L16_MAX_CTAS", 288);
     if (ctok) {
-        if (ks && qs && Kn == nullptr && g2::g2_cur_gfx938() && l16)   // kra P-938w4
+        if (ks && qs && Kn == nullptr && l16)   // kra P-938w4
                       hipLaunchKernelGGL((g2::g2_wu_kernel<true, true, true, 0, true>), dim3(T / 64, H), dim3(256), 0, s, p);
-        else if (ks && qs && Kn == nullptr && g2::g2_cur_gfx938())   // kra P-938k
+        else if (ks && qs && Kn == nullptr)   // kra P-938k
                       hipLaunchKernelGGL((g2::g2_wu_kernel<true, true, true, 0>), dim3(T / 64, H), dim3(256), 0, s, p);
         else if (ks && qs) hipLaunchKernelGGL((g2::g2_wu_kernel<true, true, true>), dim3(T / 64, H), dim3(256), 0, s, p);
         else if (ks)  hipLaunchKernelGGL((g2::g2_wu_kernel<true, true>), dim3(T / 64, H), dim3(256), 0, s, p);
         else          hipLaunchKernelGGL(g2::g2_wu_kernel<true>, dim3(T / 64, H), dim3(256), 0, s, p);
     } else {
-        if (ks && qs && Kn == nullptr && g2::g2_cur_gfx938() && l16)   // kra P-938w4
+        if (ks && qs && Kn == nullptr && l16)   // kra P-938w4
                       hipLaunchKernelGGL((g2::g2_wu_kernel<false, true, true, 0, true>), dim3(T / 64, H), dim3(256), 0, s, p);
-        else if (ks && qs && Kn == nullptr && g2::g2_cur_gfx938())   // kra P-938k
+        else if (ks && qs && Kn == nullptr)   // kra P-938k
                       hipLaunchKernelGGL((g2::g2_wu_kernel<false, true, true, 0>), dim3(T / 64, H), dim3(256), 0, s, p);
         else if (ks && qs) hipLaunchKernelGGL((g2::g2_wu_kernel<false, true, true>), dim3(T / 64, H), dim3(256), 0, s, p);
         else if (ks)  hipLaunchKernelGGL((g2::g2_wu_kernel<false, true>), dim3(T / 64, H), dim3(256), 0, s, p);

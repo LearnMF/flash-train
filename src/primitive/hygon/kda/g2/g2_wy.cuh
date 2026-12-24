@@ -3,7 +3,7 @@
 //
 // Vendored from the hip_kda G2 kernels (csrc/g2); kept byte-aligned with upstream.
 // clang-format off
-// G2 engine P3 (chunk-parallel backward, FLA chunk_kda_bwd_wy_dqkg_fused role), gfx936.
+// G2 engine P3 (chunk-parallel backward, FLA chunk_kda_bwd_wy_dqkg_fused role), gfx938.
 //
 // Verbatim extraction of p3_wy12_kernel:
 //   deepseek/handoff_20260925_G2_integration/src/prototypes/p3_wy.hip lines 2650-2892
@@ -830,11 +830,6 @@ struct WyS4BParams {
     int vna = 0;                        // kra P-938va: vnc already holds A-form fragments (dav re-emitted them)
 };
 
-#if defined(__gfx938__)
-#define G2_S4A_LEAN 1   // kra P-938a
-#else
-#define G2_S4A_LEAN 0
-#endif
 // VL (varlen phase 2): the row tensors (v_row, A, beta, dv2 here; q_row, k, g, dAqk, dq,
 // dk, dg, db in B) are PACKED -- rows r >= clen read as 0 (g: clamped row) and are never
 // written.  The dA (dak) handoff between A and B is internal and stays chunk-padded.
@@ -844,17 +839,11 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
     // kra P-35: field-wise copy, pointers stamped global (global_* ops, not flat)
     const WyS4AParams p{g2_glb(p_.kgb), g2_glb(p_.v_vb), g2_glb(p_.A), g2_glb(p_.h), g2_glb(p_.dv), g2_glb(p_.beta), g2_glb(p_.v_row), g2_glb(p_.dv2), g2_glb(p_.dwT), g2_glb(p_.dA), g2_glb(p_.db_part), p_.T, p_.H, p_.NT, g2_glb(p_.ctok), g2_glb(p_.clen), g2_glb(p_.dv2c), p_.hf};
     __shared__ __align__(16) bf16 S[kD * kPT];      // dvT -> dwT (same buffer reuse as the fused kernel)
-#if G2_S4A_LEAN
     // kra P-938a (gfx938): dwT goes straight to HBM from pass W (no S staging), so S is free from pass W on and also
     // hosts the h double buffer + kgB tiles (pass W) and the dA-stage XC / A staging: LDS 30464 -> 17664 B
     bf16* const XT = S;                                 // XC / AFS A staging; h double buffer in pass W
     bf16* const KGB = S + 4096;                         // kgB tiles of steps kt (2 x 1024 shorts), pass W only
 #define G2_S4A_KG(slot) (KGB + (slot) * 1024)
-#else
-    __shared__ __align__(16) bf16 XT[kBT * kPT];    // dA-stage XC staging (dAT staging dropped)
-    __shared__ __align__(16) bf16 KGs[2][4 * 64 * 4];   // kra P-28: kgB tile of step kt (double buffer)
-#define G2_S4A_KG(slot) (&KGs[slot][0])                 // the original expression (gfx936 codegen unchanged)
-#endif
     __shared__ float BETAs[kBT];                        // kra P-28: masked beta of the chunk's rows
     const int tid = threadIdx.x, r = tid >> 6, l = tid & 63, m = l & 15, q = l >> 4, pm = pi16(m);
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
@@ -884,28 +873,19 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
         const bf16* dvN = p.dv + cA;
         const bf16* vBN = p.v_vb + cA;
         const bf16* kgB = p.kgb + cA;
-#if defined(__gfx938__)
         auto s4a_at = [](auto* base, uint32_t e) {
             using E = std::remove_pointer_t<decltype(base)>;
             return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base)
                                         + e * (uint32_t)sizeof(E));
         };
         auto aN = [&](const bf16* base, int vt) { return ld8(s4a_at(base, (uint32_t)(((r * 8 + vt) * 64 + l) * 4))); };
-#else
-        auto aN = [&](const bf16* base, int vt) { return ld8(base + ((r * 8 + vt) * 64 + l) * 4); };
-#endif
         const int ro = tr * R + 4 * q;
 
-#if defined(__gfx938__)
         const float beta_t = trok ? *s4a_at(beta_, (uint32_t)(tr * H)) : 0.f;
-#else
-        const float beta_t = trok ? beta_[tr * H] : 0.f;
-#endif
         // kra P-83 PF: the beta loads first, then every front-phase / pass-W operand in consumption order
         v4bh pav[4], pdva[8], pvrow[8], pkg[8];
         f4 phb[8];
         if constexpr (PF) {
-#if defined(__gfx938__)
             const float bts_ = (tid < kBT && g2_row_ok<M>(tid, cl)) ? *s4a_at(beta_, (uint32_t)(tid * H)) : 0.f;
             #pragma unroll
             for (int it_ = 0; it_ < 4; ++it_) {
@@ -924,26 +904,6 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
                 phb[kt] = *reinterpret_cast<const f4*>(s4a_at(hb, h_off0 + (uint32_t)(kt * 2048)));
                 pkg[kt] = ld8(s4a_at(kgB, kg_off0 + (uint32_t)(kt * 256)));
             }
-#else
-            const float bts_ = (tid < kBT && g2_row_ok<M>(tid, cl)) ? beta_[tid * H] : 0.f;
-            #pragma unroll
-            for (int it_ = 0; it_ < 4; ++it_) {
-                const int j = tid + 256 * it_, row = j >> 4, qc = j & 15;
-                pav[it_] = g2_row_ok<M>(row, cl)
-                    ? *reinterpret_cast<const v4bh*>(A_ + row * RA + 4 * qc) : v4bh{0, 0, 0, 0};
-            }
-            #pragma unroll
-            for (int vt = 0; vt < 8; ++vt) pdva[vt] = aN(dvN, vt);
-            #pragma unroll
-            for (int vt = 0; vt < 8; ++vt) pvrow[vt] = trok ? ld8(v_ + ro + 16 * vt) : v4bh{0, 0, 0, 0};
-            const bf16* hsrc0 = hb + 8 * tid;
-            const bf16* kgsrc0 = kgB + (((tid >> 6) * 8) * 64 + (tid & 63)) * 4;
-            #pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                phb[kt] = *reinterpret_cast<const f4*>(hsrc0 + kt * 2048);
-                pkg[kt] = ld8(kgsrc0 + kt * 256);
-            }
-#endif
             if (tid < kBT) BETAs[tid] = bts_;
         } else {
         if (tid < kBT) BETAs[tid] = g2_row_ok<M>(tid, cl) ? beta_[tid * H] : 0.f;   // kra P-28
@@ -970,11 +930,7 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
             #pragma unroll
             for (int it_ = 0; it_ < 4; ++it_) {
                 const int j = tid + 256 * it_, row = j >> 4, qc = j & 15;
-#if defined(__gfx938__)
                 *reinterpret_cast<v4bh*>(As + row * kPT + 4 * qc) = av_[it_];
-#else
-                *reinterpret_cast<v4bh*>(As + row * 64 + 4 * qc) = av_[it_];
-#endif
             }
             lds_barrier();                                                  // A block visible
             #pragma unroll
@@ -982,11 +938,7 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
                 #pragma unroll
                 for (int e = 0; e < 4; ++e)
                     aa[st][e] = g2_row_ok<M>(16 * st + 4 * q + e, cl)
-#if defined(__gfx938__)
                         ? As[(16 * st + 4 * q + e) * kPT + tr] : (short)0;
-#else
-                        ? As[(16 * st + 4 * q + e) * 64 + tr] : (short)0;
-#endif
             lds_barrier();                                                  // aa extracted (S -> dvT)
         }
         v4bh dva[8];
@@ -1007,16 +959,10 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
             const v4bh vv = PF ? pvrow[vt] : (trok ? ld8(v_ + ro + 16 * vt) : v4bh{0, 0, 0, 0});   // kra P-83
             vrow[vt] = vv;
             v4bh o;
-#if defined(__gfx938__)
             o = g2_bf_pack4(acc * f4{beta_t, beta_t, beta_t, beta_t});
             #pragma unroll
             for (int e = 0; e < 4; ++e) db = __builtin_fmaf(acc[e], bf2f(vv[e]), db);
             if (trok) *reinterpret_cast<v4bh*>(dv2_ + ro + 16 * vt) = o;
-#else
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) { o[e] = bfr(acc[e] * beta_t); db = __builtin_fmaf(acc[e], bf2f(vv[e]), db); }
-            if (trok) *reinterpret_cast<v4bh*>(dv2_ + ro + 16 * vt) = o;
-#endif
         }
         f4 dA[4];
         #pragma unroll
@@ -1031,13 +977,9 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
             // kra P-17: no vB copy -- the B fragment of (st, vt) is v[16*st + pi16(m)][16*vt+4q..+3],
             // i.e. the row-major quads the CTA just loaded; stage them in S ([64][136] = all of S,
             // free now that every wave finished reading dvT) and read the fragments from LDS.
-#if defined(__gfx938__)
             // 132 shorts = 66 dwords ≡ 2 (mod 32) -> all 16 bank pairs distinct on b64 write/read
             // (2 * kPT = 136 ≡ 4 mod 32 caused 2-way conflicts on every vrow write & read, 640 cycles/CTA).
             constexpr int kVS = 132;
-#else
-            constexpr int kVS = 2 * kPT;                            // 136-short rows
-#endif
             lds_barrier();                                          // dvT reads done
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt)
@@ -1052,9 +994,7 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
         lds_barrier();                                                      // dvT/v tile dead -> dwT
 
         const v4bh (&af)[8] = dva;   // V4 (kra P-3): dvN fragments are already in dva -- no reload
-#if G2_S4A_LEAN
         bf16* dwTg = p.dwT + g2_nat_blk(i, hh, H, 0, true, kD * kBT);
-#endif
         {   // pass W: -dw -> dwT (S), dA += (-dw) kg^T   [verbatim from the .inc]
             auto body = [&](int kt, const v4bh* bf) {
                 f4 a4[4];
@@ -1065,27 +1005,11 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
                 const f4 acc = (a4[0] + a4[1]) + (a4[2] + a4[3]);
                 const int kc = 16 * kt;
                 v4bh dwn;
-#if defined(__gfx938__)
                 dwn = g2_bf_pack4(f4{-acc[0], -acc[1], -acc[2], -acc[3]});
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-#if G2_S4A_LEAN
                     *reinterpret_cast<short*>(s4a_at(dwTg, (uint32_t)((kc + 4 * q + e) * kBT + tr))) = dwn[e];
-#else
-                    reinterpret_cast<short*>(S)[(kc + 4 * q + e) * kPT + tr] = dwn[e];
-#endif
                 }
-#else
-                #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    dwn[e] = bfr(-acc[e]);
-#if G2_S4A_LEAN
-                    reinterpret_cast<short*>(dwTg)[(kc + 4 * q + e) * kBT + tr] = dwn[e];   // [col][tr], pitch kBT
-#else
-                    reinterpret_cast<short*>(S)[(kc + 4 * q + e) * kPT + tr] = dwn[e];
-#endif
-                }
-#endif
                 #pragma unroll
                 for (int st = 0; st < 4; ++st) {
                     const v4bh kgb = ld8(G2_S4A_KG(kt & 1) + (st * 64 + l) * 4);   // kra P-28
@@ -1152,7 +1076,6 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
         v4bh da[4];
         #pragma unroll
         for (int st = 0; st < 4; ++st) {
-#if defined(__gfx938__)
             f4 dv_t;
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -1160,13 +1083,6 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
                 dv_t[e] = tr > s ? dA[st][e] * BETAs[s] : 0.f;
             }
             da[st] = g2_bf_pack4(dv_t);
-#else
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int s = 16 * st + 4 * q + e;
-                da[st][e] = bfr(tr > s ? dA[st][e] * BETAs[s] : 0.f);   // kra P-28: staged, same mask
-            }
-#endif
         }
         f4 xc[4];
         if constexpr (AFS) {   // kra P-28b/c: A block -> XT once per CTA (XT is free after pass W)
@@ -1200,14 +1116,9 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
         }
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) {
-#if defined(__gfx938__)
             const v4bh xcb = g2_bf_pack4(xc[ut]);
             #pragma unroll
             for (int e = 0; e < 4; ++e) reinterpret_cast<short*>(XT)[(16 * ut + 4 * q + e) * kPT + tr] = xcb[e];
-#else
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) reinterpret_cast<short*>(XT)[(16 * ut + 4 * q + e) * kPT + tr] = bfr(xc[ut][e]);
-#endif
         }
         lds_barrier();                                                      // XT (and dwT in S) complete
         #pragma unroll
@@ -1222,13 +1133,6 @@ p3_wy_s4a_kernel(WyS4AParams p_) {
         }
         // dwT: bulk copy S -> global [col][tr], pitch kBT.  The XT barrier above orders every
         // lane's pass-W S writes before these cross-lane reads.
-#if !G2_S4A_LEAN
-        bf16* dwTg = p.dwT + g2_nat_blk(i, hh, H, 0, true, kD * kBT);
-        for (int j = tid; j < kD * (kBT / 4); j += 256) {
-            const int col = j >> 4, tq = j & 15;
-            *reinterpret_cast<v4bh*>(dwTg + col * kBT + 4 * tq) = ld8(S + col * kPT + 4 * tq);
-        }
-#endif
         p.db_part[g2_nat_blk(i, hh, H, 0, true, 256) + tid] = db;
     });
 }
@@ -1252,14 +1156,9 @@ struct S4BSmem {
 // footprint are unchanged).  Bank model (§141): the b32 table stores and the b128 operand reads become conflict-free
 // (hipprof on 079f58b: 3136 conflict cycles per CTA, ~2700 of them in the 68-float tables).  Layout only.
 __device__ __forceinline__ int s4b_tix(int r, int c) {
-#if defined(__gfx938__)
     const int h = ((r & 1) << 2) ^ ((r >> 1) & 1) ^ (((r >> 2) & 1) << 1);
     return r * 64 + ((((c >> 2) ^ h) & 15) << 2) + (c & 3);
-#else
-    return r * ipi::TS + c;
-#endif
 }
-#if defined(__gfx938__)
 __device__ __forceinline__ int s4b_tix4(int r, int c4) {
     const int h = ((r & 1) << 2) ^ ((r >> 1) & 1) ^ (((r >> 2) & 1) << 1);
     return r * 16 + ((c4 ^ h) & 15);
@@ -1272,7 +1171,6 @@ __device__ __forceinline__ f4 s4b_ld128(const f4* base, int idx4) {
     asm("" : "+v"(raw));
     return __builtin_bit_cast(f4, raw);
 }
-#endif
 template <int A, int M, bool FAST = false>
 __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, const v4bh (&aa)[4],
                                          float db, float beta_t, long tok0, int cl) {
@@ -1281,14 +1179,10 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
     // inferring it from gridDim fell back to chunk-fastest whenever H == NT (e.g. T 4096 / H 64).
     const bool hf_ = p.hf != 0;
-#if defined(__gfx938__)
     // gfx938: non-trivial SGPR chunk-index select (hf == 2 dev switch) keeps k_/q_/dq_bf/dk_bf as CTA-uniform
     // SGPR loop-induction pointers (s_add_u32 += 32, 241 vs 249 VGPR, -40 v_add_co/v_addc_co -> -28..178 us).
     const int i = hf_ ? (p.hf == 2 ? p.NT - 1 - (int)blockIdx.y : (int)blockIdx.y) : (int)blockIdx.x;
     const int hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
-#else
-    const int i = hf_ ? (int)blockIdx.y : (int)blockIdx.x, hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
-#endif
     const int R = H * kD, RA = H * kBT;
     const size_t cb = g2_rm_tok(tok0, hh, H, kD), cbA = g2_rm_tok(tok0, hh, H, kBT);
     const size_t cbAp = g2_rm_tok((long)i * kBT, hh, H, kBT);   // dA handoff (chunk-padded)
@@ -1307,7 +1201,6 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
 
     f4 dak[4];
     f4 aqA[A + 1], aqB[4 - A], akB[4 - A];
-#if G2_MLS938
     // MLS reads whole 64 B row segments: only for 256 B-aligned tile bases (CTA-uniform); otherwise per-lane loads
     if (M != 2 && ((reinterpret_cast<uintptr_t>(dAg) | reinterpret_cast<uintptr_t>(aq_)) & 255) == 0) {
         // kra P-938t: full chunk.  dA and dAqk (64 x 64 fp32, row pitch RA) -> LDS by MLS once per CTA (the whole
@@ -1347,7 +1240,6 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
             }
         lds_barrier();
     } else
-#endif
     {
     #pragma unroll
     for (int ut = 0; ut < 4; ++ut) dak[ut] = ld16f(dAg + row * RA + 16 * ut + 4 * q);
@@ -1524,18 +1416,12 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         f4 cq0 = {0.f, 0.f, 0.f, 0.f}, cq1 = cq0, ck0 = cq0, ck1 = cq0, ct0 = cq0, ct1 = cq0;
         {
         const float gm_n = sm.gM[A][m];
-#if defined(__gfx938__)
         const f4* TA4 = reinterpret_cast<const f4*>(sm.TA);
         const f4* TQ4 = reinterpret_cast<const f4*>(sm.TQ);
         const f4* TK4 = reinterpret_cast<const f4*>(sm.TK);
-#endif
         #pragma unroll
         for (int b = 0; b <= A; ++b) {
-#if defined(__gfx938__)
             f4 t = s4b_ld128(TA4, s4b_tix4(m, 4 * b + q));
-#else
-            f4 t = *reinterpret_cast<const f4*>(&sm.TA[s4b_tix(m, 16 * b + 4 * q)]);
-#endif
             if (b < A) t *= ex2_diff(gm_n, sm.gM[b][m]);
             cq0 = mm8(lo2(aqA[b]), lo2(t), cq0);
             ck0 = mm8(lo2(dak[b]), lo2(t), ck0);
@@ -1544,14 +1430,9 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         }
         #pragma unroll
         for (int b = A; b < 4; ++b) {
-#if defined(__gfx938__)
             const int ix4 = s4b_tix4(m, 4 * b + q);
             f4 tq = s4b_ld128(TQ4, ix4);
             f4 tk = s4b_ld128(TK4, ix4);
-#else
-            f4 tq = *reinterpret_cast<const f4*>(&sm.TQ[s4b_tix(m, 16 * b + 4 * q)]);
-            f4 tk = *reinterpret_cast<const f4*>(&sm.TK[s4b_tix(m, 16 * b + 4 * q)]);
-#endif
             if (b > A) {
                 const float s = ex2_diff(sm.gM[b][m], gm_n);
                 tq *= s;
@@ -1593,7 +1474,6 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
         }
         dbacc += (dbp[0] + dbp[1]) + (dbp[2] + dbp[3]);
         if (rok) {
-#if defined(__gfx938__)
             // Full-64B-cacheline non-temporal stores prevent 400-800 MB write-only dq/dk/dg from evicting
             // h/dh/g/q/k/do/vnc out of L2 (64-bit off64 avoids saddr SGPR/TCP stalls on strided row stores).
             if (p.dq_bf != nullptr) {
@@ -1604,13 +1484,6 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
                 __builtin_nontemporal_store(ok, reinterpret_cast<f4*>(dk_ + ro + kc));
             }
             __builtin_nontemporal_store(og, reinterpret_cast<f4*>(dg_ + ro + kc));
-#else
-            {
-            *reinterpret_cast<f4*>(dq_ + ro + kc) = oq;
-            *reinterpret_cast<f4*>(dk_ + ro + kc) = ok;
-            }
-            *reinterpret_cast<f4*>(dg_ + ro + kc) = og;
-#endif
         }
         lds_barrier();                             // table WAR: kt's reads done before kt+1 writes
     }
@@ -1626,12 +1499,8 @@ p3_wy_s4b_kernel(WyS4BParams p) {
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
     // inferring it from gridDim fell back to chunk-fastest whenever H == NT (e.g. T 4096 / H 64).
     const bool hf_ = p.hf != 0;
-#if defined(__gfx938__)
     const int i = hf_ ? (p.hf == 2 ? p.NT - 1 - (int)blockIdx.y : (int)blockIdx.y) : (int)blockIdx.x;
     const int hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
-#else
-    const int i = hf_ ? (int)blockIdx.y : (int)blockIdx.x, hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
-#endif
     const int tr = 16 * r + m;
     const long tok0 = g2_row_tok<VL>(p.ctok, i);
         const int cl = g2_row_len<VL>(p.clen, i);
@@ -1699,14 +1568,13 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
                        ctok, clen, (const bf16*)dv2c};
         const dim3 s4grd = g2::g2_env_long("KDA_G2_S4_HF", 1) ? dim3(H, NT) : dim3(NT, H);   // kra P-88 (default on)
         pa.hf = g2::g2_env_long("KDA_G2_S4_HF", 1) != 0;   // kra P-96
-        // kra P-28c (H=24 measured mixed on gfx936: 1.036x at 8K, 0.94-0.97x at 32K-64K).  kra P-938s4: on gfx938 the
-        // staged form wins at every H (s4a 1.25x at 2048/16, 1.32x at 4096/32, 1.35x at 8192/64)
-        int afs_maxh = g2::g2_cur_gfx938() ? (1 << 30) : 12;
+        // kra P-938s4: on gfx938 the staged form wins at every H (s4a 1.25x at 2048/16, 1.32x at 4096/32, 1.35x at 8192/64)
+        int afs_maxh = 1 << 30;
         if (const char* e = g2::g2_getenv("KDA_G2_S4A_AFS_MAXH")) afs_maxh = atoi(e);
         const bool afs = H <= afs_maxh;
         const bool pf = g2::g2_env_long("KDA_G2_S4A_PF", 1) != 0;   // kra P-83 (default on)
         if (ctok) {
-            if (afs) { if (pf && g2::g2_cur_gfx938() && g2::g2_env_long("KDA_G2_S4A_AFSR", 1))
+            if (afs) { if (pf && g2::g2_env_long("KDA_G2_S4A_AFSR", 1))
                            hipLaunchKernelGGL((p3_wy_s4a_kernel<true, true, 2>), s4grd, dim3(256), 0, s, pa);
                        else if (pf) hipLaunchKernelGGL((p3_wy_s4a_kernel<true, true, 1>), s4grd, dim3(256), 0, s, pa);
                        else         hipLaunchKernelGGL((p3_wy_s4a_kernel<true, true>), s4grd, dim3(256), 0, s, pa); }
@@ -1733,7 +1601,7 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
         pb.hf = g2::g2_env_long("KDA_G2_S4_HF", 1) ? (g2::g2_env_long("KDA_G2_S4B_REV", 0) ? 2 : 1) : 0;   // kra P-96
         pb.dq_bf = (short*)dq_bf; pb.dk_bf = (short*)dk_bf;
         pb.vna = vna;
-        const bool fast938 = g2::g2_cur_gfx938() && do_ == nullptr && v_new == nullptr && vna != 0;
+        const bool fast938 = do_ == nullptr && v_new == nullptr && vna != 0;
         if (ctok) {
             if (fast938) hipLaunchKernelGGL((p3_wy_s4b_kernel<true, true>), s4grd, dim3(256), 0, s, pb);
             else         hipLaunchKernelGGL((p3_wy_s4b_kernel<true, false>), s4grd, dim3(256), 0, s, pb);

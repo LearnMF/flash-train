@@ -90,7 +90,6 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
         dt0 = d2.x; dt1 = d2.y;
     }
     const int r0 = 16 * w;
-#if defined(__gfx938__)
     // gfx938: 32-bit saddr offsets + packed fp32 Kahan scan/carry + optional fused Gn emission (bit-identical)
     const uint32_t step32 = (uint32_t)p.H * 128u, lo = 2u * (uint32_t)c;
     const size_t cb = ((size_t)t0 * p.H + hh) * 128;
@@ -167,7 +166,6 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
         }
         return;
     }
-#endif
     float2 v[16];
     #pragma unroll
     for (int u = 0; u < 16; ++u) {                      // independent loads first (ILP)
@@ -189,7 +187,6 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
     // the row index (FLA's tl.cumsum tree is O(log n)); the compensation rides along into
     // the carry so every prefix is the correctly-rounded-ish sum of its gates.
     float2 run = float2{0.f, 0.f}, cmp = float2{0.f, 0.f};
-#if G2_SIGFAST
     bool fast = false;                                  // kra P-938sg (gfx938): range-free sigmoid when proven
     if constexpr (GATE == 1 && !KDA_B1_SIG) {           // kra P-938sd: B1 never reads the range test
         float mx = 0.f, sx = 0.f;
@@ -197,23 +194,18 @@ __global__ void __launch_bounds__(256) g2_gate_kernel(GateParams p) {
         for (int u = 0; u < 16; ++u) { g2_sig_acc(A * v[u].x, mx, sx); g2_sig_acc(A * v[u].y, mx, sx); }
         fast = g2_sig_fast(mx, sx);
     }
-#endif
     #pragma unroll
     for (int u = 0; u < 16; ++u) {
         float2 gt = v[u];
         if constexpr (GATE == 1) {
-#if G2_SIGFAST
-#if KDA_B1_SIG
             if (true) {
                 gt.x = p.lower_bound * g2_sig_b1(A * gt.x);
                 gt.y = p.lower_bound * g2_sig_b1(A * gt.y);
             } else
-#endif
             if (fast) {
                 gt.x = p.lower_bound * rcp1(1.f + expf_core(-(A * gt.x)));
                 gt.y = p.lower_bound * rcp1(1.f + expf_core(-(A * gt.y)));
             } else
-#endif
             {
             gt.x = p.lower_bound * (1.f / (1.f + expf(-(A * gt.x))));
             gt.y = p.lower_bound * (1.f / (1.f + expf(-(A * gt.y))));
@@ -310,7 +302,7 @@ extern "C" int g2_head_gate2(const void* g_raw, const void* A_log, const void* d
     p.NT = NT;
     p.gn_raw = gn_raw; p.gn = gn; p.gn_nat = gn_nat; p.kp = kp;
     // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0 (1.4-2.1x at H = 32 / 64)
-    p.order = (int)g2::g2_env_long("KDA_G2_GATE_ORDER", g2::g2_cur_gfx938() && H % 32 == 0 ? 1 : 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_GATE_ORDER", H % 32 == 0 ? 1 : 0);
     p.order_m = (int)g2::g2_env_long("KDA_G2_GATE_ORDER_M", 4);
     if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
     const dim3 grid(NT, H), blk(256);

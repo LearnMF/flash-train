@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-// The G2 KDA device translation unit: the handwritten gfx936 kernels (g2/) plus the two
+// The G2 KDA device translation unit: the handwritten gfx938 kernels (g2/) plus the two
 // device-side helpers the host runner needs so that no step synchronizes with the host:
 // the varlen chunk tables built from cu_seqlens, and the chunk-end gate gather (Gn).
 #include "g2/g2_common.h"

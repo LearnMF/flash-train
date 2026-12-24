@@ -135,7 +135,6 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
             const int d0 = 2 * l;
             auto slot = [&](int col, int b_) { return ((col >> 6) * 4 + b_) * 64 + (col & 63); };
             const float2 dtb = *reinterpret_cast<const float2*>(p.dt_bias + (size_t)hh * kK + d0);
-#if defined(__gfx938__) && G2_SIGFAST && KDA_B1_SIG
             {   // kra P-938pk2: lane l's two columns (d0, d0 + 1) as ONE packed fp32 pair through the scan, the carry and
                 // the gate backward (v_pk_add / v_pk_mul / v_pk_fma_f32: one VALU op for both columns; exp2 / rcp stay per
                 // element).  Per column the same operations in the same order as the scalar path below; contraction is
@@ -194,7 +193,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                         const pf2 y = __builtin_elementwise_fma(bdg, gg, nC), tt = dAs + y;
                         nC = ps(y, ps(tt, dAs));  dAs = tt;
                     }
-                    const uint32_t b2 = (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, bdg.x, 0, bdg.y, false);  // bf_rne x2
+                    const uint32_t b2 = g2_bf_rne2(bdg);  // bf_rne x2
                     {   // ddt += bf2f(b16)
                         const pf2 y = ps(pf2{__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u)}, ddtC),
                                   tt = ddt + y;
@@ -213,106 +212,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 sDA[slot(d0, wv)] = dAs.x;
                 sDA[slot(d0 + 1, wv)] = dAs.y;
             }
-#else
-            float loc0[16], loc1[16], run0 = 0.f, run0C = 0.f, run1 = 0.f, run1C = 0.f;
-            #pragma unroll
-            for (int u = 0; u < 16; ++u) {
-                const int t = tb + 15 - u;
-                const float2 v = g2_row_ok<M>(t, cl)
-                    ? *reinterpret_cast<const float2*>(at(p.dg, eo(t, d0)))
-                    : float2{0.f, 0.f};
-#if defined(__gfx938__)
-                {   // kra P-938pk: both columns' Kahan step as packed fp32 add / sub (no fma here: bit-identical)
-                    typedef float pf2 __attribute__((ext_vector_type(2)));
-                    const pf2 vv = pf2{v.x, v.y}, rc = pf2{run0C, run1C}, rr = pf2{run0, run1};
-                    const pf2 y = vv - rc, tt = rr + y, cn = (tt - rr) - y;
-                    run0C = cn.x; run1C = cn.y; run0 = tt.x; run1 = tt.y;
-                    loc0[u] = run0; loc1[u] = run1;
-                }
-#else
-                {
-                    const float y = v.x - run0C;
-                    const float tt = run0 + y;
-                    run0C = (tt - run0) - y;  run0 = tt;
-                    loc0[u] = run0;
-                }
-                {
-                    const float y = v.y - run1C;
-                    const float tt = run1 + y;
-                    run1C = (tt - run1) - y;  run1 = tt;
-                    loc1[u] = run1;
-                }
-#endif
-            }
-            sBlk[slot(d0, wv)] = run0;                      // block totals
-            sBlk[slot(d0 + 1, wv)] = run1;
-            __syncthreads();
-            float carry0 = 0.f, carry0C = 0.f, carry1 = 0.f, carry1C = 0.f;   // blocks above
-            for (int b = wv + 1; b < 4; ++b) {
-                {
-                    const float y = sBlk[slot(d0, b)] - carry0C, tt = carry0 + y;
-                    carry0C = (tt - carry0) - y;  carry0 = tt;
-                }
-                {
-                    const float y = sBlk[slot(d0 + 1, b)] - carry1C, tt = carry1 + y;
-                    carry1C = (tt - carry1) - y;  carry1 = tt;
-                }
-            }
-            float dAs0 = 0.f, dAs0C = 0.f, ddt0 = 0.f, ddt0C = 0.f;
-            float dAs1 = 0.f, dAs1C = 0.f, ddt1 = 0.f, ddt1C = 0.f;
-            short b0[16], b1[16];
-            short2 gr2[16];                                 // kra P-54a: g_raw of both columns, 4 B per row
-            #pragma unroll
-            for (int u = 0; u < 16; ++u) {
-                const int t = tb + 15 - u;
-                gr2[u] = *reinterpret_cast<const short2*>(
-                    (M == 2 ? p.g_raw + ((size_t)(t0 + g2_row_g<M>(t, cl)) * p.H + hh) * kK + d0   // partial chunk: the clamped
-                         : at(p.g_raw, eo(t, d0))));                                      // row can be -1 (cl == 0)
-            }
-            // per column a separate straight-line block (the opaque branch keeps the SLP vectorizer from
-            // pairing the two columns into packed fp32 ops, which would un-fuse the production's fmas)
-            auto gate_col = [&](const float (&loc)[16], float carry, int j, float dtbj, short (&bo)[16],
-                                float& dAs, float& dAsC, float& ddt, float& ddtC) {
-                #pragma unroll
-                for (int u = 0; u < 16; ++u) {
-                    const int t = tb + 15 - u;
-                    const float suffix = loc[u] + carry;
-                    const float gg = bf2f(j ? gr2[u].y : gr2[u].x) + dtbj;   // kra P-54a
-#if G2_SIGFAST && KDA_B1_SIG
-                    const float sg = g2_sig_b1(A * gg);
-#else
-                    const float sg = 1.f / (1.f + expf(-(A * gg)));
-#endif
-                    float bdg = suffix * (p.lower_bound * (sg * (1.f - sg)));   // dyg*t1
-                    bdg *= A;
-                    {   // dAs += bdg * gg (compensated)
-                        const float y = bdg * gg - dAsC, tt = dAs + y;
-                        dAsC = (tt - dAs) - y;  dAs = tt;
-                    }
-                    const short b16 = bf_rne(bdg);          // round to g_raw dtype
-                    {   // ddt += bf2f(b16)
-                        const float y = bf2f(b16) - ddtC, tt = ddt + y;
-                        ddtC = (tt - ddt) - y;  ddt = tt;
-                    }
-                    bo[u] = b16;
-                }
-            };
-            gate_col(loc0, carry0, 0, dtb.x, b0, dAs0, dAs0C, ddt0, ddt0C);
-            if (__builtin_amdgcn_readfirstlane(p.NT) > 0)           // opaque, always true
-                gate_col(loc1, carry1, 1, dtb.y, b1, dAs1, dAs1C, ddt1, ddt1C);
-            #pragma unroll
-            for (int u = 0; u < 16; ++u) {
-                const int t = tb + 15 - u;
-                if (g2_row_ok<M>(t, cl))
-                    *reinterpret_cast<short2*>(at(p.dg_raw, eo(t, d0))) = short2{b0[u], b1[u]};
-            }
-            sDDt[slot(d0, wv)] = ddt0;                      // merged below in the production order
-            sDDt[slot(d0 + 1, wv)] = ddt1;
-            sDA[slot(d0, wv)] = dAs0;
-            sDA[slot(d0 + 1, wv)] = dAs1;
-#endif
         }
-#if defined(__gfx938__)
         if constexpr (GATE) {
             lds_barrier();
             if (tid < kK) {                     // fixed-order per-column
@@ -322,55 +222,22 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 for (int b = 0; b < 4; ++b) sd += sDDt[(c * 4 + b) * 64 + l2];
                 p.ddt_part[((size_t)(hh * kK + tid)) * p.NT + i] = sd;
             }
-#if KDA_B2_TREE
             if (tid < 64) {                     // kra P-938t2: fixed-order tree on wave 0
                 float s = 0.f;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) s += sDA[j * 64 + tid];
-#if defined(__gfx938__)
                 s += __shfl_xor(s, 32, 64);
                 s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x401F));
                 s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x201F));
                 s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x101F));
                 s += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(s), 0x4E, 0xf, 0xf, true));
                 s += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(s), 0xB1, 0xf, 0xf, true));
-#else
-                #pragma unroll
-                for (int off = 32; off > 0; off >>= 1) s += __shfl_xor(s, off, 64);   // a + b == b + a: lanes agree
-#endif
                 if (tid == 0) p.dA_part[(size_t)hh * p.NT + i] = s;
             }
-#else
-            if (tid == 0) {                     // fixed-order CTA sum
-                float s = 0.f;
-                #pragma unroll
-                for (int k = 0; k < 8 * 64; ++k) s += sDA[k];
-                p.dA_part[(size_t)hh * p.NT + i] = s;
-            }
-#endif
         }
-#else
-        __syncthreads();
-        if constexpr (GATE) {
-            if (tid < kK) {                     // fixed-order per-column
-                const int c = tid >> 6, l2 = tid & 63;           // merge of the 4 warps
-                float sd = 0.f;
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) sd += sDDt[(c * 4 + b) * 64 + l2];
-                p.ddt_part[((size_t)(hh * kK + tid)) * p.NT + i] = sd;
-            }
-            if (tid == 0) {                     // fixed-order CTA sum
-                float s = 0.f;
-                #pragma unroll
-                for (int k = 0; k < 8 * 64; ++k) s += sDA[k];
-                p.dA_part[(size_t)hh * p.NT + i] = s;
-            }
-        }
-#endif
 
         // ---- Phase B: l2norm backward, then the beta tail
         if constexpr (!L2N) {
-#if defined(__gfx938__)
             if (p.no_cast) {} else
             // kra P-938c: 16 B loads (4 columns of one of 2 rows per lane), 32-bit saddr + g2_bf_pack4, 8 B stores.
             {
@@ -398,24 +265,7 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                     }
                 }
             }
-#else
-            for (int which = 0; which < 2; ++which) {
-                const float* dy = which ? p.dk : p.dq;
-                short* out = which ? p.dko : p.dqo;
-                for (int r = wv; r < kBT; r += 4) {
-                    if (!g2_row_ok<M>(r, cl)) continue;           // wave-uniform
-                    const size_t so = ((size_t)(t0 + r) * p.H + hh) * kK;
-                    const int c2 = l * 2;
-                    const float2 dyv = *reinterpret_cast<const float2*>(dy + so + c2);
-                    short2 o;
-                    o.x = bf_rne(dyv.x);
-                    o.y = bf_rne(dyv.y);
-                    *reinterpret_cast<short2*>(out + so + c2) = o;
-                }
-            }
-#endif
         } else {
-#if defined(__gfx938__)
             // gfx938: 32 lanes/row (2 rows per wave: rh = l >> 5, cols 4*(l&31)..+3), 16B f4 + 8B v4bh loads/stores
             // via 32-bit saddr, 5-step shfl_xor tree (bit-identical to 64-lane 6-step tree: step 0 = p0 + p1 in-lane),
             // v_pk_fma_f32 + g2_bf_pack4.
@@ -491,58 +341,6 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                     }
                 }
             }
-#else
-            // kra P-54a: lane j (j < 16) of the warp holds rstd of row 16w + j; rows are broadcast with
-            // v_readlane (the per-row uniform-address VMEM loads go).  Rows past the end hold 0, as before.
-            float rsl[2];
-            {
-                const int jr = wv * 16 + (l & 15);
-                const bool okr = g2_row_ok<M>(jr, cl);
-                rsl[0] = okr ? p.q_rstd[(size_t)(t0 + jr) * p.H + hh] : 0.f;
-                rsl[1] = okr ? p.k_rstd[(size_t)(t0 + jr) * p.H + hh] : 0.f;
-            }
-            // q and k interleaved at the 4-row batch level: 8 row-loads in flight
-            for (int rb = 0; rb < 16; rb += 4) {
-                const int r0 = wv * 16 + rb;                // warp w owns rows [16w,16w+16)
-                if (!g2_row_ok<M>(r0, cl)) continue;       // wave-uniform; rows r0..r0+3
-                const long row = t0 + r0;
-                const size_t so = (size_t)row * p.H * kK + hh * kK;
-                const int c2 = l * 2;
-                float2 dyv[2][4]; short2 yv[2][4]; float r4[2][4];
-                #pragma unroll
-                for (int w2 = 0; w2 < 2; ++w2) {
-                    const float* dy = w2 ? p.dk : p.dq;
-                    const short* y = w2 ? p.kn : p.qn;
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        if (g2_row_ok<M>(r0 + u, cl)) {
-                            dyv[w2][u] = *reinterpret_cast<const float2*>(dy + so + u * (p.H * kK) + c2);
-                            yv[w2][u] = *reinterpret_cast<const short2*>(y + so + u * (p.H * kK) + c2);
-                            r4[w2][u] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(rsl[w2]), rb + u));
-                        } else {
-                            dyv[w2][u] = float2{0.f, 0.f}; yv[w2][u] = short2{0, 0}; r4[w2][u] = 0.f;
-                        }
-                    }
-                }
-                #pragma unroll
-                for (int w2 = 0; w2 < 2; ++w2) {
-                    short* out = w2 ? p.dko : p.dqo;
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        const float y0 = bf2f(yv[w2][u].x), y1 = bf2f(yv[w2][u].y);
-                        float dot = dyv[w2][u].x * y0 + dyv[w2][u].y * y1;
-                        #pragma unroll
-                        for (int off = 1; off < 64; off <<= 1)
-                            dot += __shfl_xor(dot, off, 64);    // fixed-order tree
-                        short2 o;
-                        o.x = bf_rne_int(dyv[w2][u].x * r4[w2][u] - dot * y0 * r4[w2][u]);
-                        o.y = bf_rne_int(dyv[w2][u].y * r4[w2][u] - dot * y1 * r4[w2][u]);
-                        if (g2_row_ok<M>(r0 + u, cl))
-                            *reinterpret_cast<short2*>(out + so + u * (p.H * kK) + c2) = o;
-                    }
-                }
-            }
-#endif
         }
         if (p.use_beta && tid < kBT && g2_row_ok<M>(tid, cl)) {   // fused_beta_sigmoid_bwd
             const size_t so = (size_t)(t0 + tid) * p.H + hh;
@@ -566,7 +364,6 @@ __global__ void g2_bwd_tail_reduce_kernel(TailParams p) {
         const float* src = p.ddt_part + (size_t)(hh * kK + tid) * NT;
         float s = 0.f, c = 0.f;                        // compensated (NT adds, exact sequential order)
         int i = 0;
-#if defined(__gfx938__)
         if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
             for (; i + 3 < NT; i += 4) {
                 const f4 v = *reinterpret_cast<const f4*>(src + i);
@@ -577,7 +374,6 @@ __global__ void g2_bwd_tail_reduce_kernel(TailParams p) {
                 }
             }
         }
-#endif
         for (; i < NT; ++i) {
             const float y = src[i] - c, tt = s + y;
             c = (tt - s) - y;  s = tt;
@@ -624,7 +420,7 @@ extern "C" int g2_bwd_tail2(const void* dq, const void* dk, const void* dg,
                      use_l2, use_beta, H, NT, ctok, clen, gate_none, beta_f32};
     p.no_cast = (no_cast && !use_l2) ? 1 : 0;
     // kra P-938o2 (gfx938): row-major in and out -> head-fastest at H % 32 == 0
-    p.order = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER", g2::g2_cur_gfx938() && H % 32 == 0 ? 1 : 0);
+    p.order = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER", H % 32 == 0 ? 1 : 0);
     p.order_m = (int)g2::g2_env_long("KDA_G2_TAIL_ORDER_M", 4);
     if (p.order == 3 && (p.order_m < 1 || H % p.order_m)) p.order = 0;
     const dim3 tgrid(NT, H);

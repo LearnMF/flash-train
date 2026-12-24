@@ -7,7 +7,7 @@
 
 namespace ftrain {
 
-// Registration order is the no-Finder preference: the G2 gfx936 implementation first.
+// Registration order is the no-Finder preference: the G2 gfx938 implementation first.
 std::vector<std::shared_ptr<const Primitive<KdaForwardProblem>>> KdaForwardFamily::makeRecords() {
     return {std::make_shared<G2KdaForward>()};
 }

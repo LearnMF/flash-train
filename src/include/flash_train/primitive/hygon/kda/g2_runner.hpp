@@ -11,7 +11,7 @@
 namespace ftrain {
 namespace kda_g2 {
 
-// The G2 KDA pipeline on gfx936: the kernel sequence of the hip_kda G2 engine (chunk 64,
+// The G2 KDA pipeline on gfx938: the kernel sequence of the hip_kda G2 engine (chunk 64,
 // K = V = 128, bf16, every head its own q/k/v), driven entirely from the host without
 // synchronization. Layout: packed THD rows [T, H, D]; cu_seqlens (int32 [N + 1], device)
 // splits them into independent sequences, null means one sequence of T rows.
@@ -140,7 +140,7 @@ std::uint64_t backwardWorkspaceBytes(const Shape& shape) noexcept;
 void forward(const Shape& shape, const ForwardArgs& args, void* workspace, FTrainStream stream);
 void backward(const Shape& shape, const BackwardArgs& args, void* workspace, FTrainStream stream);
 
-// True when the current HIP device is a gfx936 (the only architecture the kernels target).
+// True when the current HIP device is a gfx938 (the only architecture the kernels target).
 bool deviceSupported(FTrainDeviceId device) noexcept;
 
 }  // namespace kda_g2
