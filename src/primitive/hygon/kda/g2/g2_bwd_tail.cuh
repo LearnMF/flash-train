@@ -164,19 +164,37 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 }
                 sBlk[slot(d0, wv)] = run.x;                 // block totals
                 sBlk[slot(d0 + 1, wv)] = run.y;
+                uint32_t gw[16];                            // g_raw of both columns (bf16 pair, column d0 low)
+#if G2_AICC_946
+                // Varlen (VL=1): hoist g_raw loads before lds_barrier() so early-arriving warps hide HBM latency
+                // behind warp-skew barrier wait (+2.3%..+3.5% bwd_tail on SFT16/SFT24, bit-identical); dense (VL=0) unchanged.
+                if constexpr (VL) {
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        const int t = tb + 15 - u;
+                        gw[u] = *reinterpret_cast<const uint32_t*>(
+                            (M == 2 ? p.g_raw + ((size_t)(t0 + g2_row_g<M>(t, cl)) * p.H + hh) * kK + d0
+                                 : at(p.g_raw, eo(t, d0))));
+                    }
+                }
+#endif
                 G2_TAIL_SYNC();
                 pf2 carry = {0.f, 0.f}, carryC = {0.f, 0.f};      // blocks above
                 for (int b = wv + 1; b < 4; ++b) {
                     const pf2 y = ps(pf2{sBlk[slot(d0, b)], sBlk[slot(d0 + 1, b)]}, carryC), tt = carry + y;
                     carryC = ps(ps(tt, carry), y);  carry = tt;
                 }
-                uint32_t gw[16];                            // g_raw of both columns (bf16 pair, column d0 low)
-                #pragma unroll
-                for (int u = 0; u < 16; ++u) {
-                    const int t = tb + 15 - u;
-                    gw[u] = *reinterpret_cast<const uint32_t*>(
-                        (M == 2 ? p.g_raw + ((size_t)(t0 + g2_row_g<M>(t, cl)) * p.H + hh) * kK + d0   // partial chunk: the clamped
-                             : at(p.g_raw, eo(t, d0))));                                      // row can be -1 (cl == 0)
+#if G2_AICC_946
+                if constexpr (!VL)
+#endif
+                {
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        const int t = tb + 15 - u;
+                        gw[u] = *reinterpret_cast<const uint32_t*>(
+                            (M == 2 ? p.g_raw + ((size_t)(t0 + g2_row_g<M>(t, cl)) * p.H + hh) * kK + d0   // partial chunk: the clamped
+                                 : at(p.g_raw, eo(t, d0))));                                      // row can be -1 (cl == 0)
+                    }
                 }
                 const pf2 dt2 = {dtb.x, dtb.y};
                 // dAs's compensation is carried negated, nC = -dAsC, so its fma needs no fneg.  nC' = y - s rounds to
