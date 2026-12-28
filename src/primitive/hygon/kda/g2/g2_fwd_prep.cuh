@@ -287,6 +287,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     //   - Unsplit P1a (-4 barriers), 1-round G (-2 barriers), no REF overlap (-2 barriers)
     //   - Un-duplicated run_fused_b (~2.5x smaller code) + ds_swizzle 16x16 solve (j=1..14)
     __shared__ __align__(2048) float arena[10240]; // 40,960 B (2 KB aligned for matrix_store_32x32_b16_lds)
+    __shared__ float beta_lds[64];                  // +256 B -> 41,216 B (stays within 42 KB 3-CTA/CU budget)
     short* const Kb_T2 = reinterpret_cast<short*>(arena);           // [0 .. 16384 B)
     float* const smem  = arena + 4096;                              // [16384 .. 36864 B) (20 KB = 20 R blocks)
     float* const REF   = arena + 9216;                              // [36864 .. 40960 B) (4 KB = 8 REF slots)
@@ -321,15 +322,34 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     const int c32 = tid & 31, b8 = tid >> 5, vq = c32 << 2, r0_ = b8 << 3;
     GRaw<GATE> grw;
     v4bh gr8[8];
+    // Prefetch beta[0..63] once into LDS (kills 3x global beta loads in Phases 2/4a/4b)
+    float beta_pf = 0.f;
+    if (tid < 64) {
+        beta_pf = g2_row_ok<M>(tid, cl)
+            ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)tid * (uint32_t)p.H) : 0.f;
+    }
+    int tid0_b = tid;
+    if constexpr (VL) asm volatile("" : "+v"(tid0_b));
+    const int r16_b = tid0_b >> 4;
+    const int c16_b = tid0_b & 15;
+    const int c8_b  = c16_b * 8;
+    const short* const gc_raw_p = reinterpret_cast<const short*>(p.g_raw) + cta0;
+    auto ld_qk = [&](int rr_idx, int4& q_out, int4& k_out) {
+        const int row_i = rr_idx * 16 + r16_b;
+        const bool rok_i = g2_row_ok<M>(row_i, cl);
+        const uint32_t o_i = (uint32_t)(row_i * rs + c8_b);
+        q_out = rok_i ? *reinterpret_cast<const int4*>(pa(qc, o_i)) : int4{0, 0, 0, 0};
+        k_out = rok_i ? *reinterpret_cast<const int4*>(pa(kc, o_i)) : int4{0, 0, 0, 0};
+    };
+    // 2-row software-pipelined q/k prefetch (eliminates rr=0..3 load/store serialization without VMEM queue spike)
+    int4 q_cur, k_cur, q_nxt, k_nxt;
+    ld_qk(0, q_cur, k_cur);
+    ld_qk(1, q_nxt, k_nxt);
+    float A_log_pf = 0.f;
+    f4 dt4_pf = f4{0.f, 0.f, 0.f, 0.f};
     if constexpr (GATE == 1 && KDA_B1_SIG) {
-        const short* const gc_raw = reinterpret_cast<const short*>(p.g_raw) + cta0;
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int r = r0_ + u;
-            gr8[u] = g2_row_ok<M>(r, cl)
-                ? *reinterpret_cast<const v4bh*>(pa(gc_raw, (uint32_t)(r * rs + vq)))
-                : v4bh{0, 0, 0, 0};
-        }
+        A_log_pf = p.A_log[hh];
+        dt4_pf = ld16f(p.dt_bias + hh * 128 + vq);
     } else {
         gate_load<GATE, VL>(p, grw, hh, tok0, cl);
     }
@@ -338,19 +358,31 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     {
         int4* const Q_lds = reinterpret_cast<int4*>(arena);         // [0 .. 16384 B)
         int4* const K_lds = reinterpret_cast<int4*>(arena + 4096);  // [16384 .. 32768 B)
-        int tid0 = tid;
-        if constexpr (VL) asm volatile("" : "+v"(tid0));
-        const int r16 = tid0 >> 4;
-        const int c16 = tid0 & 15;
-        const int c8  = c16 * 8;
+        const int r16 = r16_b;
+        const int c16 = c16_b;
+        const int c8  = c8_b;
         const int swz = c16 ^ r16;
+        float* const q_rstd_base = p.q_rstd ? (p.q_rstd + g2_rm_tok(tok0, hh, p.H, 1)) : nullptr;
+        float* const k_rstd_base = p.k_rstd ? (p.k_rstd + g2_rm_tok(tok0, hh, p.H, 1)) : nullptr;
         #pragma unroll
         for (int rr = 0; rr < 4; ++rr) {
             const int row = rr * 16 + r16;
             const bool rok = g2_row_ok<M>(row, cl);
             const uint32_t o = (uint32_t)(row * rs + c8);
-            int4 q16 = rok ? *reinterpret_cast<const int4*>(pa(qc, o)) : int4{0, 0, 0, 0};
-            int4 k16 = rok ? *reinterpret_cast<const int4*>(pa(kc, o)) : int4{0, 0, 0, 0};
+            int4 q16 = q_cur;
+            int4 k16 = k_cur;
+            q_cur = q_nxt; k_cur = k_nxt;
+            if (rr < 2) ld_qk(rr + 2, q_nxt, k_nxt);
+            if constexpr (GATE == 1 && KDA_B1_SIG) {
+                #pragma unroll
+                for (int uu = 0; uu < 2; ++uu) {
+                    const int u = rr * 2 + uu;
+                    const int r = r0_ + u;
+                    gr8[u] = g2_row_ok<M>(r, cl)
+                        ? *reinterpret_cast<const v4bh*>(pa(gc_raw_p, (uint32_t)(r * rs + vq)))
+                        : v4bh{0, 0, 0, 0};
+                }
+            }
             v4bh q0 = __builtin_bit_cast(v4bh, make_int2(q16.x, q16.y));
             v4bh q1 = __builtin_bit_cast(v4bh, make_int2(q16.z, q16.w));
             v4bh k0 = __builtin_bit_cast(v4bh, make_int2(k16.x, k16.y));
@@ -373,9 +405,9 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 const float rq = rsqrtf(ssq + 1e-6f);
                 const float rk = rsqrtf(ssk + 1e-6f);
                 if (c16 == 0 && rok) {
-                    const size_t ri = g2_rm_tok(tok0 + row, hh, p.H, 1);
-                    p.q_rstd[ri] = rq;
-                    p.k_rstd[ri] = rk;
+                    const uint32_t ro = (uint32_t)row * (uint32_t)p.H;
+                    *pa(q_rstd_base, ro) = rq;
+                    *pa(k_rstd_base, ro) = rk;
                 }
                 q0 = g2_pack4_bf(bf2f(q0[0]) * rq, bf2f(q0[1]) * rq, bf2f(q0[2]) * rq, bf2f(q0[3]) * rq);
                 q1 = g2_pack4_bf(bf2f(q1[0]) * rq, bf2f(q1[1]) * rq, bf2f(q1[2]) * rq, bf2f(q1[3]) * rq);
@@ -399,8 +431,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             #pragma clang fp contract(off)
             return __builtin_elementwise_fma(b, pf2{-1.f, -1.f}, a);
         };
-        const float A_val = expf(p.A_log[hh]);
-        const f4 dt4 = ld16f(p.dt_bias + hh * 128 + vq);
+        const float A_val = expf(A_log_pf);
+        const f4 dt4 = dt4_pf;
         const pf2 dt_lo = {dt4[0], dt4[1]}, dt_hi = {dt4[2], dt4[3]};
         const pf2 mA_rln2 = {-A_val * 1.4426950408889634f, -A_val * 1.4426950408889634f};
         const pf2 lb2 = {p.lower_bound, p.lower_bound};
@@ -447,6 +479,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     } else {
         gate_scan<GATE, VL>(p, grw, graw, reinterpret_cast<float2*>(REF), hh, cl);
     }
+    if (tid < 64) beta_lds[tid] = beta_pf;
     lds_barrier();
 
     v4bh qv[4][2], kv[4][2];
@@ -561,19 +594,20 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
         gv[rb][0] = *reinterpret_cast<const f4*>(G + gsw(row, cbase));
         gv[rb][1] = *reinterpret_cast<const f4*>(G + gsw(row, cbase + 4));
     }
+    f4 gn_refv = f4{0.f, 0.f, 0.f, 0.f};
     if (rrow >= 0) {
-        const f4 refv = *reinterpret_cast<const f4*>(G + gsw(rrow, rc4));
-        *reinterpret_cast<f4*>(REF + rj * 128 + rc4) = refv;
-        if (rj == 7) {
-            float* gnp = p.Gn + g2_nat_blk(i, hh, p.H, p.NT, false, 128);
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int col = rc4 + e;
-                gnp[p.kp ? col : (col >> 4) * 16 + (col & 3) * 4 + ((col & 15) >> 2)] = exp2f(refv[e]);
-            }
-        }
+        gn_refv = *reinterpret_cast<const f4*>(G + gsw(rrow, rc4));
+        *reinterpret_cast<f4*>(REF + rj * 128 + rc4) = gn_refv;
     }
     lds_barrier();
+    if (rrow >= 0 && rj == 7) {
+        float* gnp = p.Gn + g2_nat_blk(i, hh, p.H, p.NT, false, 128);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int col = rc4 + e;
+            gnp[p.kp ? col : (col >> 4) * 16 + (col & 3) * 4 + ((col & 15) >> 2)] = exp2f(gn_refv[e]);
+        }
+    }
     if (p.stop == 3) return;
     auto Q = [&](int rb, int s) { return bf2f(qv[rb][s >> 2][s & 3]); };
     auto K = [&](int rb, int s) { return bf2f(kv[rb][s >> 2][s & 3]); };
@@ -598,7 +632,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             const int row = 16 * rb + m;
             const bool rok = g2_row_ok<M>(row, cl);
             const int lds_off = g2_hb_idx946(row, cbase);
-            const float bta = rok ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)row * (uint32_t)p.H) : 0.f;
+            const float bta = beta_lds[row];
 #if G2_PK2 & 2
             {
                 u2x qw[2], kw[2], tw_[2];
@@ -654,27 +688,31 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 const v2u_946 s1 = __builtin_hcu_permlane32_swap_b32(q0u[1], q1u[1], true, true);
                 const v4bh ev = __builtin_bit_cast(v4bh, u2x{s0[0], s1[0]});
                 const v4bh od = __builtin_bit_cast(v4bh, u2x{s0[1], s1[1]});
-                st16x2_nt(pa(p.QgA + nblk, (uint32_t)(2048 * rb + 512 * wv + 8 * l_qg)), ev, od);
+                st16x2(pa(p.QgA + nblk, (uint32_t)(2048 * rb + 512 * wv + 8 * l_qg)), ev, od);
             }
             __builtin_amdgcn_sched_barrier(0);
         }
         lds_barrier();
         {
             const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
+            v8bh_l16 rvs[4];
             #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int g = 4 * wv + it;
                 const int k_tile = g >> 1, jp = g & 1;
                 const int mr = jp ? mr1 : mr0;
-                const v8bh_l16 rv = __builtin_hcu_ds_read_m32x16_bf16(T2 + g2_hb_idx946(mr, 16 * k_tile + 8 * (l & 1)));
+                rvs[it] = __builtin_hcu_ds_read_m32x16_bf16(T2 + g2_hb_idx946(mr, 16 * k_tile + 8 * (l & 1)));
+            }
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int g = 4 * wv + it;
                 const int P = 64 * g + l;
                 const int P_dst = p.kp ? ((P & ~15) | pi16(P & 15)) : P;
-                st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)P_dst),
-                          __builtin_shufflevector(rv, rv, 0, 1, 2, 3),
-                          __builtin_shufflevector(rv, rv, 4, 5, 6, 7));
+                st16x2(pa(p.Kn + nblk, 8u * (uint32_t)P_dst),
+                       __builtin_shufflevector(rvs[it], rvs[it], 0, 1, 2, 3),
+                       __builtin_shufflevector(rvs[it], rvs[it], 4, 5, 6, 7));
             }
         }
-        lds_barrier();
     }
     if (p.stop == 4) return;
 
@@ -703,6 +741,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 acc[4 + rb] = mmac32(f2{K(rb, s0), K(rb, s1)} * eA, Bd, acc[4 + rb]);
             }
         }
+        // Deferred from Phase 2 Kn loop: T2 reads finished before writing R[0..7] (Kn stores overlapped P3a math)
+        lds_barrier();
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             switch ((wv + s) & 3) {
@@ -796,7 +836,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
 
         const int t = 16 * wv + m;
         const bool tok_ = g2_row_ok<M>(t, cl);
-        const float bm = tok_ ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)t * (uint32_t)p.H) : 0.f;
+        const float bm = beta_lds[t];
 
         // Stage Aqk/Akk into [32KB..40KB) (4 x 2KB 32x32 swizzled tiles for matrix_store_32x32_b16_lds when M!=2; 64x72 when M==2)
         short* const stage64 = reinterpret_cast<short*>(smem + 11 * kTile);
@@ -825,8 +865,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                     else *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * cb + 4 * q4) = aqkb[cb];
                 }
             }
-            st16x2_nt(p.AqkA + nblk64 + (size_t)(4 * wv + 0) * 256 + 8 * l, aqkb[0], aqkb[1]);
-            st16x2_nt(p.AqkA + nblk64 + (size_t)(4 * wv + 2) * 256 + 8 * l, aqkb[2], aqkb[3]);
+            st16x2(p.AqkA + nblk64 + (size_t)(4 * wv + 0) * 256 + 8 * l, aqkb[0], aqkb[1]);
+            st16x2(p.AqkA + nblk64 + (size_t)(4 * wv + 2) * 256 + 8 * l, aqkb[2], aqkb[3]);
         }
 
         // 16x16 lower-triangular solve: j=1..14, ds_swizzle BROADCAST for rj (kills 95.6% ds_bpermute!)
@@ -935,35 +975,19 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             else *reinterpret_cast<v4bh*>(stage64 + t * 72 + 16 * j + 4 * q4) = Aib[j];
         }
 
-        // Wn GEMM via hardware ds_read_m32x16_bf16 + V_MMAC LIT=1 (0 permlane/perm, 0% bank conflict!)
+        // Balanced Wn & Un GEMMs: pair (Row 0+3) and (Row 1+2) across 4 waves (20 MMACs & 8 ds_read_m32x16 per wave;
+        // eliminates 1:2:3:4 wave imbalance barrier stalls, hides p.v prefetch & Akk flush behind Wn GEMM).
         const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
-        {
-            #pragma unroll
-            for (int vh = 0; vh < 2; ++vh) {
-                f4 acc[4];
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) acc[k] = f4{0.f, 0.f, 0.f, 0.f};
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(Kb_T2 + g2_hb_idx946(mr0, 16 * (4 * vh + k) + 8 * (l & 1)));
-                    acc[k] = mmac_row4(Aib[0], __builtin_shufflevector(r0, r0, 0, 1, 2, 3), acc[k]);
-                    if (wv >= 1) acc[k] = mmac_row4(Aib[1], __builtin_shufflevector(r0, r0, 4, 5, 6, 7), acc[k]);
-                }
-                if (wv >= 2) {
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const v8bh_l16 r1 = __builtin_hcu_ds_read_m32x16_bf16(Kb_T2 + g2_hb_idx946(mr1, 16 * (4 * vh + k) + 8 * (l & 1)));
-                        acc[k] = mmac_row4(Aib[2], __builtin_shufflevector(r1, r1, 0, 1, 2, 3), acc[k]);
-                        if (wv >= 3) acc[k] = mmac_row4(Aib[3], __builtin_shufflevector(r1, r1, 4, 5, 6, 7), acc[k]);
-                    }
-                }
-                #pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    st16x2_nt(p.Wn + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l,
-                              pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
-            }
+        // Stage active Aib[0..wv] into dead D region smem[0..5120 B) (P starts at 5120 B, stage64 at 14080 B)
+        v4bh* const Aib_lds = reinterpret_cast<v4bh*>(smem);
+        const int my_aib_base = (wv * (wv + 1)) >> 1;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j <= wv) Aib_lds[(my_aib_base + j) * 64 + l] = Aib[j];
         }
-        // Prefetch p.v BEFORE lds_barrier + Akk flush (beta loaded in V_T2 loop -> frees VGPRs so VL <= 168!)
+        lds_barrier();
+
+        // 1. Hoist p.v prefetch FIRST (head of VMEM FIFO -> completes behind Wn GEMM)
         int4 v_pf[4];
         {
             int tid_v = tid;
@@ -977,9 +1001,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                     ? *reinterpret_cast<const int4*>(pa(vc, (uint32_t)(rr * rs + c8))) : int4{0, 0, 0, 0};
             }
         }
-        lds_barrier();
-
-        // Kb_T2 is now DEAD! Flush Akk via 1 matrix_store_32x32_b16_lds per wave (M!=2) while p.v prefetch completes!
+        // 2. Launch Akk flush early (stage64_ms/stage64 are read-only from here -> overlaps Wn GEMM)
         if constexpr (M != 2) {
             g2_mstore_tile_lds(p.Akk + g2_rm_tok(tok0 + (wv >> 1) * 32, hh, p.H, kBT) + (wv & 1) * 32,
                                p.H * kBT, stage64_ms + wv * 1024);
@@ -994,16 +1016,67 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 }
             }
         }
+        // 3. Load balanced paired Aib blocks: (Row 0+3) on wv 0/2, (Row 1+2) on wv 1/3 -> reused across Wn & Un
+        const int vh   = wv >> 1;
+        const int r_lo = wv & 1;
+        const int r_hi = 3 - r_lo;
+        const int b_lo = r_lo;
+        const int b_hi = r_lo ? 3 : 6;
+        const v4bh alo0 = Aib_lds[(b_lo + 0) * 64 + l];
+        const v4bh alo1 = r_lo ? Aib_lds[(b_lo + 1) * 64 + l] : v4bh{0, 0, 0, 0};
+        const v4bh ahi0 = Aib_lds[(b_hi + 0) * 64 + l];
+        const v4bh ahi1 = Aib_lds[(b_hi + 1) * 64 + l];
+        const v4bh ahi2 = Aib_lds[(b_hi + 2) * 64 + l];
+        const v4bh ahi3 = (!r_lo) ? Aib_lds[(b_hi + 3) * 64 + l] : v4bh{0, 0, 0, 0};
 
-        // Reuse Kb_T2 [0..16KB) as V_T2: unified 4x ds_write_b128 + ds_read_m32x16_bf16 for BOTH kp=0 and kp=1!
+        // 4. Balanced Wn GEMM (normal L2-warm stores for immediate fwd_h consumer; pipelined r1 reads)
+        {
+            f4 acc_lo[4], acc_hi[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                acc_lo[k] = f4{0.f, 0.f, 0.f, 0.f};
+                acc_hi[k] = f4{0.f, 0.f, 0.f, 0.f};
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(Kb_T2 + g2_hb_idx946(mr0, 16 * (4 * vh + k) + 8 * (l & 1)));
+                const v4bh x0 = __builtin_shufflevector(r0, r0, 0, 1, 2, 3);
+                const v4bh x1 = __builtin_shufflevector(r0, r0, 4, 5, 6, 7);
+                acc_lo[k] = mmac_row4(alo0, x0, acc_lo[k]);
+                if (r_lo) acc_lo[k] = mmac_row4(alo1, x1, acc_lo[k]);
+                acc_hi[k] = mmac_row4(ahi0, x0, acc_hi[k]);
+                acc_hi[k] = mmac_row4(ahi1, x1, acc_hi[k]);
+            }
+            v8bh_l16 r1s[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+                r1s[k] = __builtin_hcu_ds_read_m32x16_bf16(Kb_T2 + g2_hb_idx946(mr1, 16 * (4 * vh + k) + 8 * (l & 1)));
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                st16x2(p.Wn + nblk + (size_t)(2 * (2 * vh + j) + 8 * r_lo) * 256 + 8 * l,
+                       pack4(acc_lo[2 * j]), pack4(acc_lo[2 * j + 1]));
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const v4bh x2 = __builtin_shufflevector(r1s[k], r1s[k], 0, 1, 2, 3);
+                const v4bh x3 = __builtin_shufflevector(r1s[k], r1s[k], 4, 5, 6, 7);
+                acc_hi[k] = mmac_row4(ahi2, x2, acc_hi[k]);
+                if (!r_lo) acc_hi[k] = mmac_row4(ahi3, x3, acc_hi[k]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                st16x2(p.Wn + nblk + (size_t)(2 * (2 * vh + j) + 8 * r_hi) * 256 + 8 * l,
+                       pack4(acc_hi[2 * j]), pack4(acc_hi[2 * j + 1]));
+        }
+        lds_barrier();
+
+        // 5. Reuse Kb_T2 [0..16KB) as V_T2 (v_pf arrived during Wn GEMM; beta read from beta_lds)
         short* const V_T2 = Kb_T2;
         {
             const int r16 = tid >> 4, c8 = (tid & 15) * 8;
-            const float* __restrict__ bc = p.beta + g2_rm_tok(tok0, hh, p.H, 1);
             #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int rr = it * 16 + r16;
-                const float b = g2_row_ok<M>(rr, cl) ? *pa(bc, (uint32_t)rr * (uint32_t)p.H) : 0.f;
+                const float b = beta_lds[rr];
                 const v4bh v0 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].x, v_pf[it].y));
                 const v4bh v1 = __builtin_bit_cast(v4bh, make_int2(v_pf[it].z, v_pf[it].w));
                 const v4bh bv0 = g2_pack4_bf(bf2f(v0[0]) * b, bf2f(v0[1]) * b, bf2f(v0[2]) * b, bf2f(v0[3]) * b);
@@ -1012,39 +1085,46 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 *reinterpret_cast<int4*>(V_T2 + g2_hb_idx946(rr, c8)) = int4{b0i.x, b0i.y, b1i.x, b1i.y};
             }
             lds_barrier();
-            auto emit_un_946 = [&](auto use_row4_) {
+            auto emit_un_946_bal = [&](auto use_row4_) {
                 constexpr bool ROW4 = decltype(use_row4_)::value;
+                f4 acc_lo[4], acc_hi[4];
                 #pragma unroll
-                for (int vh = 0; vh < 2; ++vh) {
-                    f4 acc[4];
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) acc[k] = f4{0.f, 0.f, 0.f, 0.f};
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + g2_hb_idx946(mr0, 16 * (4 * vh + k) + 8 * (l & 1)));
-                        const v4bh b0 = __builtin_shufflevector(r0, r0, 0, 1, 2, 3);
-                        const v4bh b1 = __builtin_shufflevector(r0, r0, 4, 5, 6, 7);
-                        acc[k] = ROW4 ? mmac_row4(Aib[0], b0, acc[k]) : mmac(Aib[0], b0, acc[k]);
-                        if (wv >= 1) acc[k] = ROW4 ? mmac_row4(Aib[1], b1, acc[k]) : mmac(Aib[1], b1, acc[k]);
-                    }
-                    if (wv >= 2) {
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) {
-                            const v8bh_l16 r1 = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + g2_hb_idx946(mr1, 16 * (4 * vh + k) + 8 * (l & 1)));
-                            const v4bh b2 = __builtin_shufflevector(r1, r1, 0, 1, 2, 3);
-                            const v4bh b3 = __builtin_shufflevector(r1, r1, 4, 5, 6, 7);
-                            acc[k] = ROW4 ? mmac_row4(Aib[2], b2, acc[k]) : mmac(Aib[2], b2, acc[k]);
-                            if (wv >= 3) acc[k] = ROW4 ? mmac_row4(Aib[3], b3, acc[k]) : mmac(Aib[3], b3, acc[k]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j)
-                        st16x2_nt(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * wv) * 256 + 8 * l,
-                                  pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+                for (int k = 0; k < 4; ++k) {
+                    acc_lo[k] = f4{0.f, 0.f, 0.f, 0.f};
+                    acc_hi[k] = f4{0.f, 0.f, 0.f, 0.f};
                 }
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const v8bh_l16 r0 = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + g2_hb_idx946(mr0, 16 * (4 * vh + k) + 8 * (l & 1)));
+                    const v4bh b0 = __builtin_shufflevector(r0, r0, 0, 1, 2, 3);
+                    const v4bh b1 = __builtin_shufflevector(r0, r0, 4, 5, 6, 7);
+                    acc_lo[k] = ROW4 ? mmac_row4(alo0, b0, acc_lo[k]) : mmac(alo0, b0, acc_lo[k]);
+                    if (r_lo) acc_lo[k] = ROW4 ? mmac_row4(alo1, b1, acc_lo[k]) : mmac(alo1, b1, acc_lo[k]);
+                    acc_hi[k] = ROW4 ? mmac_row4(ahi0, b0, acc_hi[k]) : mmac(ahi0, b0, acc_hi[k]);
+                    acc_hi[k] = ROW4 ? mmac_row4(ahi1, b1, acc_hi[k]) : mmac(ahi1, b1, acc_hi[k]);
+                }
+                v8bh_l16 r1s[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    r1s[k] = __builtin_hcu_ds_read_m32x16_bf16(V_T2 + g2_hb_idx946(mr1, 16 * (4 * vh + k) + 8 * (l & 1)));
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    st16x2(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * r_lo) * 256 + 8 * l,
+                           pack4(acc_lo[2 * j]), pack4(acc_lo[2 * j + 1]));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const v4bh b2 = __builtin_shufflevector(r1s[k], r1s[k], 0, 1, 2, 3);
+                    const v4bh b3 = __builtin_shufflevector(r1s[k], r1s[k], 4, 5, 6, 7);
+                    acc_hi[k] = ROW4 ? mmac_row4(ahi2, b2, acc_hi[k]) : mmac(ahi2, b2, acc_hi[k]);
+                    if (!r_lo) acc_hi[k] = ROW4 ? mmac_row4(ahi3, b3, acc_hi[k]) : mmac(ahi3, b3, acc_hi[k]);
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    st16x2(p.Un + nblk + (size_t)(2 * (2 * vh + j) + 8 * r_hi) * 256 + 8 * l,
+                           pack4(acc_hi[2 * j]), pack4(acc_hi[2 * j + 1]));
             };
-            if (p.kp) emit_un_946(std::true_type{});
-            else      emit_un_946(std::false_type{});
+            if (p.kp) emit_un_946_bal(std::true_type{});
+            else      emit_un_946_bal(std::false_type{});
         }
     }
     }   // single-path VL
