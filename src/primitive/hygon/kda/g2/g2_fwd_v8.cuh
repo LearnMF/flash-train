@@ -956,8 +956,315 @@ __device__ __forceinline__ size_t g2w_state_off(int sg, int H, int bh, int kb, i
     return (((size_t)sg * H + bh) * kK + 16 * kb + c_col(l, e)) * kV + 16 * NVH * vs + 16 * vt + (l & 15);
 }
 
+
+#if G2_ARCH_946
+// gfx946 wide 64-col V-slab (NVH = 4, 2 CTAs/head) specialized for production MODE == 5 (!ST):
+// Eliminates v8o4's 20.4% W0/W1 starvation tail and halves K-side (Wn/QgA/AqkA/Kn) traffic;
+// splits GEMM1 vs oh via register-cached hbf[8][4] (16x ds_read2_b64 vs 64x), caches h4_row across bar0
+// for mid-step in-register mmac_row4 HbN emission (0 ds_read_u16/pack_h, hiding loadQg latency),
+// and fuses oa + GEMM2 with 8x ds_read_m32x16_bf16 + async oStage hidden behind GEMM2 (0 B scratch).
+template <bool VL>
+__device__ __forceinline__ void g2_fwd_h_v8o4w_946_super_m5(FwdOParams p) {
+    constexpr int NVH = 4, BVW = 64;
+    __shared__ __align__(16) bf16 hB[BVW * kPadK];
+    __shared__ __align__(16) bf16 vB[64 * BVW];
+    __shared__ __align__(16) bf16 oStage[4][16 * 32];
+    auto os32 = [](int r, int c) {
+        return (r << 5) | ((((c >> 3) ^ ((r >> 2) & 3)) & 3) << 3) | (c & 7);
+    };
+    const int tid = threadIdx.x, wv = __builtin_amdgcn_readfirstlane(tid >> 6), l = tid & 63;
+    int bx = (int)blockIdx.x, by = (int)blockIdx.y;
+    g2_xcd_coloc(bx, by);
+    const int vs = bx;
+    const int sg = by / p.H, bh = by - sg * p.H;
+    const int c0 = p.seg ? p.seg[sg] : 0, c1 = p.seg ? p.seg[sg + 1] : p.NT;
+    if (c0 >= c1) return;
+    const int r1 = wv, kb0 = wv, kb1 = wv + 4;
+    const int m = l & 15, q4 = l >> 4;
+    const size_t chunk = (size_t)bh * p.NT;
+    const uint32_t rowT32 = (uint32_t)p.H * kK;
+    auto fga = [](auto* base, uint32_t e) {
+        using E = std::remove_pointer_t<decltype(base)>;
+        return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base)
+                                    + e * (uint32_t)sizeof(E));
+    };
+    const bf16 *Wnc = p.Wn + chunk * 8192, *QgAc = p.QgA + chunk * 8192, *AqkAc = p.AqkA + chunk * 4096,
+               *Unc = p.Un + chunk * 8192, *Knc = p.Kn + chunk * 8192;
+    const float* Gnc = p.Gn + chunk * 128;
+
+    f4 ht0[NVH], ht1[NVH];
+    #pragma unroll
+    for (int v = 0; v < NVH; ++v) { ht0[v] = f4{0.f, 0.f, 0.f, 0.f}; ht1[v] = ht0[v]; }
+    v4bh wf[8], kf0[4], kf1[4], uf[NVH], qgf[8], aqf[4], hrow0[NVH], hrow1[NVH];
+    f4 gl0, gl1;
+
+    auto loadW = [&](int i) {
+        const bf16* src = fga(Wnc, (uint32_t)(((i * 4 + r1) * 8) * 256 + l * 8));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) ld16x2(src + j * 512, wf[2 * j], wf[2 * j + 1]);
+    };
+    auto loadQg = [&](int i) {
+        const bf16* src = fga(QgAc, (uint32_t)(((i * 4 + r1) * 8) * 256 + l * 8));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) ld16x2(src + j * 512, qgf[2 * j], qgf[2 * j + 1]);
+    };
+    auto loadAq = [&](int i) {
+        const bf16* src = fga(AqkAc, (uint32_t)(((i * 4 + r1) * 4) * 256 + l * 8));
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) ld16x2(src + j * 512, aqf[2 * j], aqf[2 * j + 1]);
+    };
+    auto loadU = [&](int i) {
+        #pragma unroll
+        for (int pr = 0; pr < 2; ++pr)
+            ld16x2(fga(Unc, (uint32_t)(((i * 4 + r1) * 8 + NVH * vs + 2 * pr) * 256 + l * 8)), uf[2 * pr], uf[2 * pr + 1]);
+    };
+    auto loadG = [&](int i, int kb, f4& gl) {
+        gl = *reinterpret_cast<const f4*>(fga(Gnc, (uint32_t)((i * 8 + kb) * 16 + q4 * 4)));
+    };
+    auto loadK = [&](int i, int kb, v4bh* kf) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            ld16x2(fga(Knc, (uint32_t)(((i * 8 + kb) * 4) * 256 + j * 512 + l * 8)), kf[2 * j], kf[2 * j + 1]);
+    };
+
+    typedef uint32_t g2_u2 __attribute__((ext_vector_type(2)));
+    auto make_bsel = [&]() -> v4bh {
+        v4bh b{};
+        const int gcol4_ = g2_cfrag_gcol_946(q4) << 2;
+        const int pm = pi16(m);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = (gcol4_ + j == pm) ? (short)0x3f80 : (short)0;
+        return b;
+    };
+
+    auto write_h = [&](int kb, f4* ht, v4bh* hdst) {
+        const int gcol4 = g2_cfrag_gcol_946(q4) << 2;
+        #pragma unroll
+        for (int vt = 0; vt < NVH; ++vt) {
+            const v4bh h4 = g2_pack4_bf(ht[vt][0], ht[vt][1], ht[vt][2], ht[vt][3]);
+            const v4bh hr = g2_cfrag_to_row4_946(h4);
+            *reinterpret_cast<v4bh*>(hB + (16 * vt + m) * kPadK + 16 * kb + gcol4) = hr;
+            hdst[vt] = hr;
+        }
+    };
+
+    auto bN_emit_reg = [&](int i2) {
+        const v4bh bsel = make_bsel();
+        auto emit_kb = [&](int kb, const v4bh* hsrc) {
+            f4 c[NVH];
+            #pragma unroll
+            for (int vt = 0; vt < NVH; ++vt)
+                c[vt] = mmac_row4(bsel, hsrc[vt], f4{-0.f, -0.f, -0.f, -0.f});
+            #pragma unroll
+            for (int vt = 0; vt < NVH; ++vt) {
+                const g2_u2 bv = {
+                    __builtin_amdgcn_perm(__float_as_uint(c[vt][1]), __float_as_uint(c[vt][0]), 0x07060302u),
+                    __builtin_amdgcn_perm(__float_as_uint(c[vt][3]), __float_as_uint(c[vt][2]), 0x07060302u)
+                };
+                const size_t off = ((((size_t)i2 * p.H + bh) * 8 + kb) * 8 + (NVH * vs + vt)) * 256 + l * 4;
+                __builtin_nontemporal_store(bv, reinterpret_cast<g2_u2*>(p.HbN + off));
+            }
+        };
+        emit_kb(kb0, hrow0);
+        emit_kb(kb1, hrow1);
+    };
+
+    // ---- Peel chunk c0 (h_0 == 0) ----
+    {
+        const long otok = g2_row_tok<VL>(p.ctok, c0);
+        const int olen = g2_row_len<VL>(p.clen, c0);
+        const bool has_more = (c0 + 1 < c1);
+        loadU(c0);
+        loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
+        loadAq(c0);
+        if (has_more) {
+            loadW(c0 + 1);
+            loadG(c0 + 1, kb0, gl0); loadG(c0 + 1, kb1, gl1);
+        }
+        {
+            bf16* hbn_i = p.HbN + ((size_t)c0 * p.H + bh) * 16384;
+            const v4bh z4 = v4bh{0, 0, 0, 0};
+            #pragma unroll
+            for (int vt = 0; vt < NVH; ++vt) {
+                st8_nt(fga(hbn_i, (uint32_t)((kb0 * 8 + (NVH * vs + vt)) * 256 + l * 4)), z4);
+                st8_nt(fga(hbn_i, (uint32_t)((kb1 * 8 + (NVH * vs + vt)) * 256 + l * 4)), z4);
+            }
+        }
+        {
+            const int gcol = g2_cfrag_gcol_946(q4);
+            #pragma unroll
+            for (int v = 0; v < NVH; ++v) {
+                const v4bh x = g2_pack4_bf(bf2f(uf[v][0]) - 0.f, bf2f(uf[v][1]) - 0.f, bf2f(uf[v][2]) - 0.f, bf2f(uf[v][3]) - 0.f);
+                *reinterpret_cast<v4bh*>(vB + g2_vb64_idx946(16 * r1 + m, 16 * v + (gcol << 2))) = g2_cfrag_to_row4_946(x);
+            }
+        }
+        if (has_more) loadU(c0 + 1);
+        lds_barrier();
+        {
+            const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
+            bf16* os = oStage[wv];
+            const int r_o = l >> 2, c8 = (l & 3) * 8;
+            const int orow = 16 * r1 + r_o;
+            #pragma unroll
+            for (int vp = 0; vp < 2; ++vp) {
+                const int v0 = 2 * vp, v1 = 2 * vp + 1;
+                const v8bh_l16 a01 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr0, 16 * v0 + 8 * (l & 1)));
+                const v8bh_l16 a23 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr1, 16 * v0 + 8 * (l & 1)));
+                const v8bh_l16 b01 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr0, 16 * v1 + 8 * (l & 1)));
+                const v8bh_l16 b23 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr1, 16 * v1 + 8 * (l & 1)));
+                const v4bh vb0[4] = {__builtin_shufflevector(a01,a01,0,1,2,3), __builtin_shufflevector(a01,a01,4,5,6,7),
+                                     __builtin_shufflevector(a23,a23,0,1,2,3), __builtin_shufflevector(a23,a23,4,5,6,7)};
+                const v4bh vb1[4] = {__builtin_shufflevector(b01,b01,0,1,2,3), __builtin_shufflevector(b01,b01,4,5,6,7),
+                                     __builtin_shufflevector(b23,b23,0,1,2,3), __builtin_shufflevector(b23,b23,4,5,6,7)};
+                f4 oa0 = f4{0.f, 0.f, 0.f, 0.f}, oa1 = oa0;
+                #pragma unroll
+                for (int st = 0; st < 4; ++st) {
+                    oa0 = mmac_row4(aqf[st], vb0[st], oa0);
+                    oa1 = mmac_row4(aqf[st], vb1[st], oa1);
+                }
+                *reinterpret_cast<v4bh*>(os + os32(m,  0 + (q4 << 2))) = g2_pack4_bf(oa0[0], oa0[1], oa0[2], oa0[3]);
+                *reinterpret_cast<v4bh*>(os + os32(m, 16 + (q4 << 2))) = g2_pack4_bf(oa1[0], oa1[1], oa1[2], oa1[3]);
+                {
+                    f4 u0 = f4{0.f, 0.f, 0.f, 0.f}, u1 = u0;
+                    #pragma unroll
+                    for (int rt = 0; rt < 4; ++rt) { u0 = mmac(vb0[rt], kf0[rt], u0); u1 = mmac(vb0[rt], kf1[rt], u1); }
+                    ht0[v0] += u0; ht1[v0] += u1;
+                }
+                r1a_o_wave_order();
+                const v8bh_l16 ov16 = *reinterpret_cast<const v8bh_l16*>(os + os32(r_o, c8));
+                {
+                    f4 u0 = f4{0.f, 0.f, 0.f, 0.f}, u1 = u0;
+                    #pragma unroll
+                    for (int rt = 0; rt < 4; ++rt) { u0 = mmac(vb1[rt], kf0[rt], u0); u1 = mmac(vb1[rt], kf1[rt], u1); }
+                    ht0[v1] += u0; ht1[v1] += u1;
+                }
+                bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + BVW * vs + 32 * vp;
+                if (g2_row_ok<VL ? 2 : 0>(orow, olen))
+                    __builtin_nontemporal_store(ov16, reinterpret_cast<v8bh_l16*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)c8)));
+            }
+        }
+        if (has_more) {
+            loadK(c0 + 1, kb0, kf0); loadK(c0 + 1, kb1, kf1);
+            write_h(kb0, ht0, hrow0);
+            write_h(kb1, ht1, hrow1);
+        }
+    }
+
+    for (int i = c0 + 1; i < c1; ++i) {
+        const long otok = g2_row_tok<VL>(p.ctok, i);
+        const int olen = g2_row_len<VL>(p.clen, i);
+        const int nxt = i + 1 < c1 ? i + 1 : i;
+        lds_barrier();
+        loadQg(i); loadAq(i);
+
+        // Phase 1: GEMM1 (single hB pass into register hbf[8][4], zero wait on qgf)
+        f4 acc[NVH];
+        v4bh hbf[8][NVH];
+        #pragma unroll
+        for (int v = 0; v < NVH; ++v) acc[v] = f4{0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            #pragma unroll
+            for (int v = 0; v < NVH; ++v) {
+                hbf[kt][v] = ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4);
+                acc[v] = mmac(wf[kt], hbf[kt][v], acc[v]);
+            }
+        }
+        loadW(nxt);
+        {
+            const int gcol = g2_cfrag_gcol_946(q4);
+            #pragma unroll
+            for (int v = 0; v < NVH; ++v) {
+                const v4bh x = g2_pack4_bf(
+                    bf2f(uf[v][0]) - acc[v][0], bf2f(uf[v][1]) - acc[v][1],
+                    bf2f(uf[v][2]) - acc[v][2], bf2f(uf[v][3]) - acc[v][3]);
+                *reinterpret_cast<v4bh*>(vB + g2_vb64_idx946(16 * r1 + m, 16 * v + (gcol << 2))) = g2_cfrag_to_row4_946(x);
+            }
+        }
+        loadU(nxt);
+        bN_emit_reg(i);
+        {
+            f4 d0, d1;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) { d0[e] = g2_vcopy(gl0[e]); d1[e] = g2_vcopy(gl1[e]); }
+            #pragma unroll
+            for (int v = 0; v < NVH; ++v) { ht0[v] *= d0; ht1[v] *= d1; }
+        }
+        loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1);
+
+        // Phase 2: oh (reuses hbf[8][4] after loadQg has been in flight across GEMM1 + bN_emit)
+        f4 oh[NVH];
+        #pragma unroll
+        for (int v = 0; v < NVH; ++v) oh[v] = f4{0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            #pragma unroll
+            for (int v = 0; v < NVH; ++v)
+                oh[v] = mmac_row4(qgf[kt], hbf[kt][v], oh[v]);
+        }
+        lds_barrier();
+
+        // Phase 3: Fused oa + GEMM2 via 8x ds_read_m32x16_bf16 + async oStage hidden behind GEMM2
+        {
+            const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
+            bf16* os = oStage[wv];
+            const int r_o = l >> 2, c8 = (l & 3) * 8;
+            const int orow = 16 * r1 + r_o;
+            #pragma unroll
+            for (int vp = 0; vp < 2; ++vp) {
+                const int v0 = 2 * vp, v1 = 2 * vp + 1;
+                const v8bh_l16 a01 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr0, 16 * v0 + 8 * (l & 1)));
+                const v8bh_l16 a23 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr1, 16 * v0 + 8 * (l & 1)));
+                const v8bh_l16 b01 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr0, 16 * v1 + 8 * (l & 1)));
+                const v8bh_l16 b23 = __builtin_hcu_ds_read_m32x16_bf16(vB + g2_vb64_idx946(mr1, 16 * v1 + 8 * (l & 1)));
+                const v4bh vb0[4] = {__builtin_shufflevector(a01,a01,0,1,2,3), __builtin_shufflevector(a01,a01,4,5,6,7),
+                                     __builtin_shufflevector(a23,a23,0,1,2,3), __builtin_shufflevector(a23,a23,4,5,6,7)};
+                const v4bh vb1[4] = {__builtin_shufflevector(b01,b01,0,1,2,3), __builtin_shufflevector(b01,b01,4,5,6,7),
+                                     __builtin_shufflevector(b23,b23,0,1,2,3), __builtin_shufflevector(b23,b23,4,5,6,7)};
+                f4 oa0 = f4{0.f, 0.f, 0.f, 0.f}, oa1 = oa0;
+                #pragma unroll
+                for (int st = 0; st < 4; ++st) {
+                    oa0 = mmac_row4(aqf[st], vb0[st], oa0);
+                    oa1 = mmac_row4(aqf[st], vb1[st], oa1);
+                }
+                const f4 o0 = oh[v0] * p.scale + oa0;
+                const f4 o1 = oh[v1] * p.scale + oa1;
+                *reinterpret_cast<v4bh*>(os + os32(m,  0 + (q4 << 2))) = g2_pack4_bf(o0[0], o0[1], o0[2], o0[3]);
+                *reinterpret_cast<v4bh*>(os + os32(m, 16 + (q4 << 2))) = g2_pack4_bf(o1[0], o1[1], o1[2], o1[3]);
+                {
+                    f4 u0 = f4{0.f, 0.f, 0.f, 0.f}, u1 = u0;
+                    #pragma unroll
+                    for (int rt = 0; rt < 4; ++rt) { u0 = mmac(vb0[rt], kf0[rt], u0); u1 = mmac(vb0[rt], kf1[rt], u1); }
+                    ht0[v0] += u0; ht1[v0] += u1;
+                }
+                r1a_o_wave_order();
+                const v8bh_l16 ov16 = *reinterpret_cast<const v8bh_l16*>(os + os32(r_o, c8));
+                {
+                    f4 u0 = f4{0.f, 0.f, 0.f, 0.f}, u1 = u0;
+                    #pragma unroll
+                    for (int rt = 0; rt < 4; ++rt) { u0 = mmac(vb1[rt], kf0[rt], u0); u1 = mmac(vb1[rt], kf1[rt], u1); }
+                    ht0[v1] += u0; ht1[v1] += u1;
+                }
+                bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + BVW * vs + 32 * vp;
+                if (g2_row_ok<VL ? 2 : 0>(orow, olen))
+                    __builtin_nontemporal_store(ov16, reinterpret_cast<v8bh_l16*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)c8)));
+            }
+        }
+        loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
+        write_h(kb0, ht0, hrow0);
+        write_h(kb1, ht1, hrow1);
+    }
+}
+#endif
+
 template <bool VL, int MODE = 0, int NVH = 4, bool ST = false>
 __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
+#if G2_ARCH_946
+    if constexpr (MODE == 5 && NVH == 4 && !ST) {
+        g2_fwd_h_v8o4w_946_super_m5<VL>(p);
+        return;
+    }
+#endif
     const bool hasO  = MODE == 0 ? p.O != nullptr : false;
     const bool hasOb = MODE == 0 ? p.Ob != nullptr : (MODE != 3 && MODE != 4 && MODE != 6);
     const bool hasBN = MODE == 0 ? p.HbN != nullptr : (MODE != 1 && MODE != 6);   // MODE 6: state only, as v8o4
@@ -1681,10 +1988,11 @@ extern "C" int g2_fwd_h_v8o2(const void* Wn, const void* Kn, const void* Un, con
     const bool narrow938 = r1a && !kp && wst && H <= g2_narrow_max_h() && g2_cur_gfx938();
     // kra P-938wd: gfx938 at H >= 64 (>= 128 wide CTAs): wide at every NT -- the hand-off-free ceiling showed fwd_h's
     // K-side reads at 30-55% of its time there; wide 1.04x (2K) .. 1.16x (16K).  At H = 32 (64 CTAs) it loses 0.74-0.79x.
-    const long wmin_nt = g2_env_long("KDA_G2_V8O4W_MIN_NT", g2_cur_gfx938() && H >= 64 ? 0 : 512);
-    // gfx946 96-CU: at H=48 wide 64-col launches only 2*48=96 CTAs (1 CTA/CU, 2x step latency), whereas 32-col v8o4
-    // launches 4*48=192 CTAs (2 CTAs/CU) and is 1.144x faster on 32K/48 & 64K/48; wide wins from H>=64 on.
-    const long wmin_h = g2_env_long("KDA_G2_V8O4W_MIN_H", is946 ? 64 : 40);
+    // gfx946 96-CU: super_m5 wide 64-col (NVH=4, 2 CTAs/head) halves K-side traffic, removes W0/W1 starvation,
+    // and wins by +8.4%..+23.2% across all H >= 32 and all NT (including 1K..32K and varlen) on MODE == 5 (!ST).
+    const bool super_w946 = is946 && mode == 5 && !st;
+    const long wmin_nt = g2_env_long("KDA_G2_V8O4W_MIN_NT", super_w946 ? 0 : (g2_cur_gfx938() && H >= 64 ? 0 : 512));
+    const long wmin_h = g2_env_long("KDA_G2_V8O4W_MIN_H", super_w946 ? 32 : (is946 ? 64 : 40));
     // gfx946 CP Fwd Summary (MODE 6): 64-col wide cuts Wn/Kn/Gn reads in half for [S_loc|M] (4*H CTAs) and S_loc (2*H CTAs).
     const long fsum_wmin = g2_env_long("KDA_G2_CP_FSUM_WIDE_MIN_H", is946 ? 96 : (1 << 30));
     const long fsum_aux_wmin = g2_env_long("KDA_G2_CP_FSUM_AUX_WIDE_MIN_H", is946 ? 48 : (1 << 30));
