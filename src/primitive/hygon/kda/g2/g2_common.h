@@ -467,8 +467,37 @@ __device__ __forceinline__ void g2_xcd_coloc(int& bx, int& by) {
 __device__ __forceinline__ void g2_cta_order(int order, int m, int H, int NT, int& i, int& hh) {
     const int L = blockIdx.y * gridDim.x + blockIdx.x;
     if (order == 0) { i = blockIdx.x; hh = blockIdx.y; }
+#if G2_ARCH_946
+    else if (order == 3) {
+        const int r = (m == 4) ? (L >> 2) : (L / m);
+        const int lm = (m == 4) ? (L & 3) : (L % m);
+        if ((NT & (NT - 1)) == 0) {
+            const int sh = __ffs(NT) - 1;
+            hh = (r >> sh) * m + lm;
+            i = r & (NT - 1);
+        } else {
+            const int q = r / NT;
+            hh = q * m + lm;
+            i = r - q * NT;
+        }
+    } else {
+        int q;
+        if ((H & (H - 1)) == 0) {
+            const int sh = __ffs(H) - 1;
+            hh = L & (H - 1);
+            q = L >> sh;
+        } else {
+            q = L / H;
+            hh = L - q * H;
+        }
+        if (order == 1) { i = q; }
+        else if ((NT & (NT - 1)) == 0) { i = (q + hh) & (NT - 1); }
+        else { i = (q + hh) % NT; }
+    }
+#else
     else if (order == 3) { const int r = L / m; hh = (r / NT) * m + L % m; i = r % NT; }
     else { hh = L % H; i = order == 1 ? L / H : (L / H + hh) % NT; }
+#endif
 }
 
 __device__ __forceinline__ size_t g2_nat_blk(int i, int hh, int H, int NT,

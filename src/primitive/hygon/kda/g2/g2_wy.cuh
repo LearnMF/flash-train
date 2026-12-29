@@ -1693,20 +1693,19 @@ p3_wy_s4b_kernel(WyS4BParams p) {
 }
 
 struct S4ASmem946 {
-    bf16 u0[8192];       // 16,384 B (64 x 128 bf16; tail u0[6144..6271] holds BETAs[64] during kt-loop & epilogue)
-    bf16 S[128 * 64];    // 16,384 B (128 x 64 bf16, XOR-swizzled 0% 64-bank conflict; aliases 64x64 float dA_stg)
-    bf16 As[4096];       //  8,192 B (64 x 64 bf16)
-};                       // 40,960 B == 40 KB EXACT -> 3 CTAs/CU on 128KB LDS!
-static_assert(sizeof(S4ASmem946) == 40960, "S4ASmem946 must be 40 KB exact for 3 CTAs/CU");
+    bf16 u0[8192];       // 16,384 B (v/dv2, h_stg+kg_stg+BETAs, epilogue As, then 64x64 float dA_stg)
+    bf16 S[128 * 64];    // 16,384 B (Ph0 As, Ph2 dv, kt-loop dwT, epilogue xc[64x72])
+};                       // 32,768 B == 32 KB EXACT -> 4 CTAs/CU on 128 KB LDS!
+static_assert(sizeof(S4ASmem946) == 32768, "S4ASmem946 must be 32 KB exact for 4 CTAs/CU");
 
 __device__ __forceinline__ int s4a946_vix(int r, int c) { return r * 128 + (c ^ ((r & 15) << 3)); }
 __device__ __forceinline__ int s4a946_six(int r, int c) { return r * 64 + (c ^ (((r >> 1) & 7) << 3)); }
 __device__ __forceinline__ int s4a946_aix(int r, int c) { return r * 64 + (c ^ ((r & 15) << 2)); }
-__device__ __forceinline__ int s4a946_daix(int r, int c) { return r * 64 + (c ^ ((r & 15) << 2)); }
+__device__ __forceinline__ int s4a946_daix(int r, int c) { return (r << 6) | (c ^ ((r & 15) << 2)); }
 
 template <bool VL>
 #if G2_ARCH_946
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3), hcu_enable_v_mmac_cluster))
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 4), hcu_enable_v_mmac_cluster))
 #else
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1, 3)))
 #endif
@@ -1766,12 +1765,13 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) dva[vt] = ld8(dvB + vt * 256);
         }
+        // 32 KB LDS (4 CTAs/CU): stage A into sm.S[0..4095] first; keep dva[8] in regs until Ph1 completes.
         {
             const int rb = tid >> 3, c8 = (tid & 7) * 8;
             #pragma unroll
             for (int it = 0; it < 2; ++it) {
                 const int rr = rb + 32 * it;
-                *reinterpret_cast<int4*>(&sm.As[g2_vb64_idx946(rr, c8)]) = a_pf[it];
+                *reinterpret_cast<int4*>(&sm.S[g2_vb64_idx946(rr, c8)]) = a_pf[it];
             }
         }
         {
@@ -1782,18 +1782,13 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 *reinterpret_cast<int4*>(&sm.u0[s4a946_vix(rr, c8)]) = v_pf[it];
             }
         }
-        {
-            #pragma unroll
-            for (int vt = 0; vt < 8; ++vt)
-                *reinterpret_cast<v4bh*>(&sm.S[g2_hb_idx946(tr, 16 * vt + 4 * q)]) = dva[vt];
-        }
         lds_barrier();
 
         v4bh aa[4];
         {
             const int mr0 = g2_mls_row946(l, 0), mr1 = g2_mls_row946(l, 1);
-            const v8bh_l16 a01 = __builtin_hcu_ds_read_m32x16_bf16(&sm.As[g2_vb64_idx946(mr0, 16 * r + 8 * (l & 1))]);
-            const v8bh_l16 a23 = __builtin_hcu_ds_read_m32x16_bf16(&sm.As[g2_vb64_idx946(mr1, 16 * r + 8 * (l & 1))]);
+            const v8bh_l16 a01 = __builtin_hcu_ds_read_m32x16_bf16(&sm.S[g2_vb64_idx946(mr0, 16 * r + 8 * (l & 1))]);
+            const v8bh_l16 a23 = __builtin_hcu_ds_read_m32x16_bf16(&sm.S[g2_vb64_idx946(mr1, 16 * r + 8 * (l & 1))]);
             aa[0] = __builtin_shufflevector(a01, a01, 0, 1, 2, 3);
             aa[1] = __builtin_shufflevector(a01, a01, 4, 5, 6, 7);
             aa[2] = __builtin_shufflevector(a23, a23, 0, 1, 2, 3);
@@ -1809,6 +1804,12 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             for (int st = 0; st < 4; ++st)
                 dA[st] = mmac(dva[vt], ld8(&sm.u0[s4a946_vix(16 * st + pm, 16 * vt + 4 * q)]), dA[st]);
 
+        lds_barrier();
+        {
+            #pragma unroll
+            for (int vt = 0; vt < 8; ++vt)
+                *reinterpret_cast<v4bh*>(&sm.S[g2_hb_idx946(tr, 16 * vt + 4 * q)]) = dva[vt];
+        }
         lds_barrier();
 
         float db = 0.f;
@@ -1832,19 +1833,24 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 *reinterpret_cast<v4bh*>(&sm.u0[vix]) = o;
             }
         }
+        // Pin & emit db_part immediately after Ph2 (prevents compiler sinking 31 FMAs to Ph14 -> -33 VGPRs & 0 endpgm stall).
+        asm volatile("" : "+v"(db));
+        p.db_part[g2_nat_blk(i, hh, H, 0, true, 256) + tid] = db;
+
         const bf16* kgsrc = kgB + (((tid >> 6) * 8) * 64 + (tid & 63)) * 4;
         v4bh kg0 = ld8(kgsrc);
         v4bh kg1 = ld8(kgsrc + 256);
         lds_barrier();
+
+        // Read dv2 from sm.u0 into regs first -> release sm.u0 -> overlap dv2 NT stores with hb MLS + reg-to-LDS BETAs!
+        typedef uint32_t g2_u4 __attribute__((ext_vector_type(4)));
+        g2_u4 dv2_r[4];
         {
-            typedef uint32_t g2_u4 __attribute__((ext_vector_type(4)));
             const int rb = tid >> 4, c8 = (tid & 15) * 8;
             #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int rr = rb + 16 * it;
-                if (g2_row_ok<M>(rr, cl))
-                    __builtin_nontemporal_store(*reinterpret_cast<const g2_u4*>(&sm.u0[s4a946_vix(rr, c8)]),
-                                                reinterpret_cast<g2_u4*>(pa(dv2_, (uint32_t)rr * R + (uint32_t)c8)));
+                dv2_r[it] = *reinterpret_cast<const g2_u4*>(&sm.u0[s4a946_vix(rr, c8)]);
             }
         }
         lds_barrier();
@@ -1861,13 +1867,23 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             g2_mls_tile(hb + 2048 + r * 1024, 32, h_stg + 2048 + r * 1024);
         }
         *reinterpret_cast<v4bh*>(kg_stg + 4 * tid) = kg0;
-        if (tid < kBT) reinterpret_cast<float*>(sm.u0 + 6144)[tid] = g2_row_ok<M>(tid, cl) ? *pa(beta_, (uint32_t)(tid * H)) : 0.f;
+        if (q == 0) reinterpret_cast<float*>(sm.u0 + 6144)[tr] = beta_t;
+        {
+            const int rb = tid >> 4, c8 = (tid & 15) * 8;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int rr = rb + 16 * it;
+                if (g2_row_ok<M>(rr, cl))
+                    __builtin_nontemporal_store(dv2_r[it],
+                                                reinterpret_cast<g2_u4*>(pa(dv2_, (uint32_t)rr * R + (uint32_t)c8)));
+            }
+        }
         g2_mls_wait();
         lds_barrier();
 
         const int dw_swz0 = tr ^ (((4 * q) >> 1) << 3);
         const int dw_swz1 = tr ^ (((4 * q + 2) >> 1) << 3);
-        #pragma unroll 1
+        #pragma unroll
         for (int kt = 0; kt < 8; ++kt) {
             const int buf = kt & 1, nxt = buf ^ 1;
             const bf16* hk = h_stg + buf * 2048;
@@ -1884,7 +1900,6 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 }
                 a4[vt & 3] = mmac(dva[vt], cur, a4[vt & 3]);
             }
-            // Preload kg_stg BEFORE sm.S writes so ds_write_b16 never blocks lgkmcnt for dA mmac!
             v4bh kgr[4];
             #pragma unroll
             for (int st = 0; st < 4; ++st)
@@ -1911,6 +1926,15 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 }
             }
         }
+        // Prefetch L2-hot A (2x16B) before bar12 so reload latency hides behind kt=7 + bar12 + dwTg store.
+        {
+            const int rb = tid >> 3, c8 = (tid & 7) * 8;
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int rr = rb + 32 * it;
+                a_pf[it] = g2_row_ok<M>(rr, cl) ? *reinterpret_cast<const int4*>(pa(A_, (uint32_t)rr * RA + (uint32_t)c8)) : int4{0, 0, 0, 0};
+            }
+        }
         lds_barrier();
         {
             bf16* dwTg = p.dwT + g2_nat_blk(i, hh, H, 0, true, kD * kBT);
@@ -1921,30 +1945,49 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
                 __builtin_nontemporal_store(*reinterpret_cast<const v8bh_l16*>(&sm.S[s4a946_six(row, c8)]), reinterpret_cast<v8bh_l16*>(dwTg + row * kBT + c8));
             }
         }
+        // Branchless 4x ds_read_b128 for BETAs + g2_pack4_bf (kills 16x s_and_saveexec + 16x serialized ds_read_b32).
         v4bh da[4];
-        #pragma unroll
-        for (int st = 0; st < 4; ++st)
+        {
+            const float* const betas = reinterpret_cast<const float*>(sm.u0 + 6144);
+            f4 bs[4];
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int s = 16 * st + 4 * q + e;
-                da[st][e] = bfr(tr > s ? dA[st][e] * reinterpret_cast<const float*>(sm.u0 + 6144)[s] : 0.f);
+            for (int st = 0; st < 4; ++st)
+                bs[st] = *reinterpret_cast<const f4*>(betas + 16 * st + 4 * q);
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const int s0 = 16 * st + 4 * q;
+                da[st] = g2_pack4_bf(
+                    tr > s0 + 0 ? dA[st][0] * bs[st][0] : 0.f,
+                    tr > s0 + 1 ? dA[st][1] * bs[st][1] : 0.f,
+                    tr > s0 + 2 ? dA[st][2] * bs[st][2] : 0.f,
+                    tr > s0 + 3 ? dA[st][3] * bs[st][3] : 0.f);
             }
+        }
+        // sm.u0[0..4095] is free (h_stg dead; BETAs sits at u0[6144..6271]); single barrier syncs both As write & dwTg read.
+        {
+            const int rb = tid >> 3, c8 = (tid & 7) * 8;
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int rr = rb + 32 * it;
+                *reinterpret_cast<int4*>(&sm.u0[g2_vb64_idx946(rr, c8)]) = a_pf[it];
+            }
+        }
+        lds_barrier();
         f4 xc[4];
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) xc[ut] = f4{0.f, 0.f, 0.f, 0.f};
-        // V_MMAC LIT=1, LTS=1 (mmac_col4): hardware-transposed C[row=16*r+4*q+e, col=16*ut+m] -> 4x coalesced ds_write_b64 (kills 16 scalar b16 writes!)
         #pragma unroll
         for (int st = 0; st < 4; ++st)
             #pragma unroll
             for (int ut = 0; ut < 4; ++ut)
-                xc[ut] = mmac_col4(da[st], ld8(&sm.As[g2_vb64_idx946(16 * ut + m, 16 * st + 4 * q)]), xc[ut]);
+                xc[ut] = mmac_col4(da[st], ld8(&sm.u0[g2_vb64_idx946(16 * ut + m, 16 * st + 4 * q)]), xc[ut]);
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) {
             const v4bh xp = g2_pack4_bf(xc[ut][0], xc[ut][1], xc[ut][2], xc[ut][3]);
-            *reinterpret_cast<v4bh*>(&sm.u0[(16 * ut + m) * 72 + 16 * r + 4 * q]) = xp;
+            *reinterpret_cast<v4bh*>(&sm.S[(16 * ut + m) * 72 + 16 * r + 4 * q]) = xp;
         }
         lds_barrier();
-        float* const dA_stg = reinterpret_cast<float*>(sm.S);
+        float* const dA_stg = reinterpret_cast<float*>(sm.u0);
         f4 acc4[4];
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) acc4[ut] = f4{0.f, 0.f, 0.f, 0.f};
@@ -1952,13 +1995,13 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
         for (int st = 0; st < 4; ++st)
             #pragma unroll
             for (int ut = 0; ut < 4; ++ut)
-                acc4[ut] = mmac_row4(aa[st], ld8(&sm.u0[(16 * ut + m) * 72 + 16 * st + 4 * q]), acc4[ut]);
+                acc4[ut] = mmac_row4(aa[st], ld8(&sm.S[(16 * ut + m) * 72 + 16 * st + 4 * q]), acc4[ut]);
         #pragma unroll
         for (int ut = 0; ut < 4; ++ut) {
             f4 dak;
             #pragma unroll
             for (int e = 0; e < 4; ++e) { const int u = 16 * ut + 4 * q + e; dak[e] = tr > u ? -acc4[ut][e] : 0.f; }
-            *reinterpret_cast<f4*>(&dA_stg[tr * 68 + 16 * ut + 4 * q]) = dak;
+            *reinterpret_cast<f4*>(&dA_stg[s4a946_daix(tr, 16 * ut + 4 * q)]) = dak;
         }
         lds_barrier();
         {
@@ -1967,11 +2010,10 @@ p3_wy_s4a_946_kernel(WyS4AParams p_) {
             #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int rr = dr + 16 * it;
-                __builtin_nontemporal_store(*reinterpret_cast<const f4*>(&dA_stg[rr * 68 + dc4]),
+                __builtin_nontemporal_store(*reinterpret_cast<const f4*>(&dA_stg[s4a946_daix(rr, dc4)]),
                                             reinterpret_cast<f4*>(pa(dAp, (uint32_t)rr * RA + (uint32_t)dc4)));
             }
         }
-        p.db_part[g2_nat_blk(i, hh, H, 0, true, 256) + tid] = db;
     });
 #endif
 }

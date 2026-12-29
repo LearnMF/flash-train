@@ -952,13 +952,8 @@ __global__ void __launch_bounds__(256) g2_wu_946_4cta_fg_kernel(WuFgParams fp_) 
     const float lower_bound = fp_.lower_bound;
     const float gscale = fp_.scale;
 
-    const int L_ = blockIdx.y * gridDim.x + blockIdx.x;
     int hh, i;
-    if (p.order == 0) { hh = (int)blockIdx.y; i = (int)blockIdx.x; }
-    else if (p.order == 3) {
-        const int M_ = p.order_m, r_ = L_ / M_;
-        hh = (r_ / p.NT) * M_ + L_ % M_; i = r_ % p.NT;
-    } else { hh = L_ % p.H; i = p.order == 1 ? L_ / p.H : (L_ / p.H + hh) % p.NT; }
+    g2_cta_order(p.order, p.order_m, p.H, p.NT, i, hh);
     const int tid = threadIdx.x;
     const int wv = __builtin_amdgcn_readfirstlane(tid >> 6), l = tid & 63;
     const int m = l & 15, q4 = l >> 4;
@@ -1108,6 +1103,9 @@ __global__ void __launch_bounds__(256) g2_wu_946_4cta_fg_kernel(WuFgParams fp_) 
             }
         }
         const f4 gl_reg = {cy_lo.x, cy_lo.y, cy_hi.x, cy_hi.y};
+        lds_barrier();   // sTot consumed; wu_lds (slab + tile_qn) free for Phase 1!
+        // Emit gn/gn_raw/gn_nat AFTER lds_barrier() (uses only register gl_reg, zero LDS access),
+        // eliminating ~2,425c barrier skew on waves 0..2 while keeping 125 VGPR (4 CTAs/CU).
         if (b8 == 7 && gn != nullptr) {
             const size_t gn_base = ((size_t)hh * p.NT + i) * 128;
             #pragma unroll
@@ -1127,7 +1125,7 @@ __global__ void __launch_bounds__(256) g2_wu_946_4cta_fg_kernel(WuFgParams fp_) 
                 }
             }
         }
-        lds_barrier();   // sTot consumed; wu_lds (slab + tile_qn) free for Phase 1!
+        __builtin_amdgcn_sched_barrier(0);
 
         // ---- Phase 1: 2x4 sub-batches using in-register gf (writes L.g via 16B NT store, 0 L.g read!)
         const float* const beta_base = p.beta + (size_t)tok0 * p.H + hh;
